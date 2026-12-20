@@ -7,6 +7,7 @@ import { useLocale } from '../i18n';
 interface Props {
   refreshTick: number;
   defaultRepos: { name: string; path: string }[];
+  hideHeaderDispatchButton?: boolean;
   onToast: (msg: string) => void;
 }
 
@@ -42,7 +43,7 @@ function sessLabel(st: string, en: boolean): string {
   }
 }
 
-export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) {
+export function MasterRelayPanel({ refreshTick, defaultRepos, hideHeaderDispatchButton = false, onToast }: Props) {
   const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
   const modalRef = useRef<HTMLDivElement>(null);
@@ -273,13 +274,15 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, onToast }: Props) 
           >
             <ShieldCheck size={12} /> {status?.auto_wake_enabled ? t('Pausar Watchdog', 'Pause Watchdog') : t('Ativar Watchdog', 'Enable Watchdog')}
           </button>
-          <button
-            type="button"
-            className="eq-btn primary sm"
-            onClick={() => setModalOpen(true)}
-          >
-            <Play size={12} /> {t('Abrir / Despachar Sessão', 'Open / Dispatch Session')}
-          </button>
+          {!hideHeaderDispatchButton && (
+            <button
+              type="button"
+              className="eq-btn primary sm"
+              onClick={() => setModalOpen(true)}
+            >
+              <Play size={12} /> {t('Abrir / Despachar Sessão', 'Open / Dispatch Session')}
+            </button>
+          )}
         </div>
       </div>
 

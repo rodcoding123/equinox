@@ -42,6 +42,7 @@ import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
 import {
   nextAi,
+  ProjectScope,
   providerName,
   resolveProviderQuotaSnapshot,
   savedUsd,
@@ -68,6 +69,7 @@ const AdaptivePanel = lazy(() =>
 );
 
 export type HealthDrawer =
+  | 'quality'
   | 'gateway'
   | 'filter'
   | 'waterfall'
@@ -81,6 +83,9 @@ export type HealthDrawer =
 interface Props {
   refreshTick: number;
   setup?: SetupStatus | null;
+  projectScope?: ProjectScope | null;
+  duplicateProjectNames?: Set<string>;
+  onClearProjectScope?: () => void;
   requestedDrawer: HealthDrawer;
   onClearRequestedDrawer: () => void;
   onToast: ShowToastFn;
@@ -199,6 +204,9 @@ function writeHealthSession(key: string, val: string) {
 export function HealthView({
   refreshTick,
   setup: setupProp,
+  projectScope,
+  duplicateProjectNames,
+  onClearProjectScope,
   requestedDrawer,
   onClearRequestedDrawer,
   onToast,
@@ -289,7 +297,10 @@ export function HealthView({
 
   useEffect(() => {
     if (requestedDrawer) {
-      if (requestedDrawer === 'economics') {
+      if (requestedDrawer === 'quality') {
+        setHealthMode('quality');
+        setDrawer(null);
+      } else if (requestedDrawer === 'economics') {
         setHealthMode('costs');
         setCostsFullOpen(true);
         setDrawer(null);
@@ -1231,6 +1242,9 @@ export function HealthView({
                   days={days}
                   refreshTick={refreshTick}
                   adaptive={adaptive}
+                  projectScope={projectScope}
+                  duplicateProjectNames={duplicateProjectNames}
+                  onClearProjectScope={onClearProjectScope}
                   onCurrencyChange={(nextCur) => {
                     setEconomics((prev) => (prev ? { ...prev, currency: nextCur } : prev));
                   }}

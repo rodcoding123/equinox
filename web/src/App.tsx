@@ -1,7 +1,11 @@
 import { Component, lazy, ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  Brain,
   Check,
+  ChevronDown,
   Copy,
+  FolderGit2,
   Globe,
   Keyboard,
   Moon,
@@ -39,7 +43,9 @@ import { useLocale } from './i18n';
 import {
   applySetupSnapshot,
   applySetupSseEvent,
+  buildDuplicateProjectNameSet,
   buildNeeds,
+  buildProjectCheckoutLabelMap,
   createDualLaneWatermark,
   createSetupSyncState,
   DualLaneWatermark,
@@ -47,6 +53,8 @@ import {
   isSetupSseConfigChanging,
   markSetupRefreshFailed,
   nextAi,
+  normalizeRepoKey,
+  ProjectScope,
   qrSvgToDataUri,
   reconcileSetupAndWatermark,
   SetupSyncState,
@@ -124,6 +132,33 @@ class ViewErrorBoundary extends Component<
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
+function readPersistedProjectScope(): ProjectScope | null {
+  try {
+    const raw = sessionStorage.getItem('eqx:scope:project');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ProjectScope>;
+    if (parsed && typeof parsed.key === 'string' && typeof parsed.name === 'string' && parsed.name.trim()) {
+      return {
+        key: parsed.key,
+        name: parsed.name,
+        repoPath: typeof parsed.repoPath === 'string' ? parsed.repoPath : null,
+      };
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return null;
+}
+
+function writePersistedProjectScope(scope: ProjectScope | null) {
+  try {
+    if (!scope) sessionStorage.removeItem('eqx:scope:project');
+    else sessionStorage.setItem('eqx:scope:project', JSON.stringify(scope));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 export default function App() {
   const { locale, toggle: toggleLocale, t, tn } = useLocale();
   const { isDark, toggle: toggleTheme } = useTheme();
@@ -148,9 +183,31 @@ export default function App() {
   const [qrLoading, setQrLoading] = useState(false);
   const [qrCopied, setQrCopied] = useState(false);
   const [requestedHealthDrawer, setRequestedHealthDrawer] = useState<HealthDrawer>(null);
+  const [requestedFlowSub, setRequestedFlowSub] = useState<'map' | 'runs' | 'automations' | null>(null);
+  const [requestedRunId, setRequestedRunId] = useState<string | null>(null);
+  const [requestedDispatchOpen, setRequestedDispatchOpen] = useState(false);
+  const [requestedHandoffOpen, setRequestedHandoffOpen] = useState(false);
   const [coordIntent, setCoordIntent] = useState<CoordinateIntent | null>(null);
   const clearCoordIntent = useCallback(() => setCoordIntent(null), []);
   const clearRequestedDrawer = useCallback(() => setRequestedHealthDrawer(null), []);
+  const clearRequestedFlow = useCallback(() => {
+    setRequestedFlowSub(null);
+    setRequestedRunId(null);
+  }, []);
+  const clearRequestedDispatch = useCallback(() => setRequestedDispatchOpen(false), []);
+  const clearRequestedHandoff = useCallback(() => setRequestedHandoffOpen(false), []);
+
+  // Cycle 3: Global persistent Project Switcher scope shared across Now, Flow, Health, Settings Memory & Ctrl+K
+  const [projectScope, setProjectScopeState] = useState<ProjectScope | null>(() => readPersistedProjectScope());
+  const setProjectScope = useCallback((next: ProjectScope | null) => {
+    setProjectScopeState(next);
+    writePersistedProjectScope(next);
+  }, []);
+  const [agoraLive, setAgoraLive] = useState<AgoraSnapshot | null>(() => getCached('agora'));
+  const [topoLive, setTopoLive] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const scopeTriggerRef = useRef<HTMLButtonElement>(null);
+  const scopeMenuRef = useRef<HTMLDivElement>(null);
 
   // Non-modal topbar `[⋯]` menu (no inert lock; Escape/Tab/outside click close; Arrow keys rove)
   const [menuOpen, setMenuOpen] = useState(false);
@@ -176,16 +233,171 @@ export default function App() {
     return () => window.removeEventListener('equinox:needs-count', onNeeds);
   }, []);
 
-  // Recompute urgent needs count whenever cache refreshes (C15-CL-M01: include adaptive + setup!)
+  // Recompute urgent needs count & live project switcher data whenever cache refreshes (P2-04: always honor TTL freshness)
   useEffect(() => {
     const ag = getCached<AgoraSnapshot>('agora');
     const tp = getCached<LiveTopologySnapshot>('topology');
     const ad = getCached<AdaptiveDashboard>('adaptive');
     if (ag) {
+      setAgoraLive(ag);
       const rec = nextAi(tp, setup, ag, ad);
       setUrgentNeedsCount(buildNeeds(ag, tp, rec, locale, ad, setup).urgentCount);
     }
+    if (tp) {
+      setTopoLive(tp);
+    }
+    let alive = true;
+    fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 20_000 })
+      .then((fresh) => {
+        if (!alive) return;
+        setAgoraLive(fresh);
+        const latestTp = getCached<LiveTopologySnapshot>('topology') ?? tp;
+        const latestAd = getCached<AdaptiveDashboard>('adaptive') ?? ad;
+        const rec = nextAi(latestTp, setup, fresh, latestAd);
+        setUrgentNeedsCount(buildNeeds(fresh, latestTp, rec, locale, latestAd, setup).urgentCount);
+      })
+      .catch(() => {});
+    fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 15_000 })
+      .then((freshTp) => {
+        if (!alive) return;
+        setTopoLive(freshTp);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
   }, [refreshTick, setup, locale, tab]);
+
+  // Also refresh live Agora + Topology whenever Ctrl+K opens (respecting short TTL so stale snapshots never stick)
+  useEffect(() => {
+    if (!cmdOpen) return;
+    let alive = true;
+    fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 10_000 })
+      .then((fresh) => {
+        if (alive) setAgoraLive(fresh);
+      })
+      .catch(() => {});
+    fetchCached('topology', () => api.orchestratorTopology(), { maxAgeMs: 10_000 })
+      .then((fresh) => {
+        if (alive) setTopoLive(fresh);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [cmdOpen]);
+
+  // Non-modal topbar Project Switcher keyboard/outside-click behavior + R2-P2-02 TTL refresh on open
+  useEffect(() => {
+    if (!scopeMenuOpen) return;
+    let alive = true;
+    fetchCached('agora', () => api.agoraGet(), { maxAgeMs: 12_000 })
+      .then((fresh) => {
+        if (alive) setAgoraLive(fresh);
+      })
+      .catch(() => {});
+    const unregister = registerNonModalOverlay();
+    const firstItem = scopeMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
+    firstItem?.focus();
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (scopeMenuRef.current?.contains(target) || scopeTriggerRef.current?.contains(target)) return;
+      setScopeMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const items = Array.from(
+        scopeMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []
+      );
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setScopeMenuOpen(false);
+        scopeTriggerRef.current?.focus();
+        return;
+      }
+      if (e.key === 'Tab') {
+        setScopeMenuOpen(false);
+        return;
+      }
+      if (!items.length) return;
+      const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        items[(curIdx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(curIdx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      alive = false;
+      unregister();
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  }, [scopeMenuOpen]);
+
+  const duplicateProjectNames = useMemo(
+    () => buildDuplicateProjectNameSet((agoraLive?.projects ?? []).filter((p) => p.project && p.project.toLowerCase() !== 'sessões gerais')),
+    [agoraLive]
+  );
+
+  const scopeProjects = useMemo<Array<ProjectScope & { label: string }>>(() => {
+    const raw = (agoraLive?.projects ?? []).filter(
+      (p) => p.project && p.project.toLowerCase() !== 'sessões gerais'
+    );
+    const sorted = [...raw].sort((a, b) => {
+      const aAct = a.sessions.some((s) => s.state === 'working' || s.state === 'needs_attention') ? 0 : 1;
+      const bAct = b.sessions.some((s) => s.state === 'working' || s.state === 'needs_attention') ? 0 : 1;
+      if (aAct !== bAct) return aAct - bAct;
+      return a.project.localeCompare(b.project);
+    });
+    const base = sorted.map((p) => ({
+      key: p.project_key || p.repo_path || p.project,
+      name: p.project,
+      repoPath: p.repo_path ?? null,
+    }));
+    const labelMap = buildProjectCheckoutLabelMap(base);
+    return base.map((item) => ({
+      ...item,
+      label: labelMap.get(item.key) ?? item.name,
+    }));
+  }, [agoraLive]);
+
+  // P1-04: Reconcile persisted projectScope against live Agora projects so renamed/relocated/removed
+  // checkouts never keep serving stale repo paths to Dispatch or Automations.
+  useEffect(() => {
+    if (!agoraLive || !projectScope) return;
+    const matchByKey = scopeProjects.find((p) => p.key === projectScope.key);
+    const sRepo = normalizeRepoKey(projectScope.repoPath);
+    const match =
+      matchByKey ??
+      (sRepo ? scopeProjects.find((p) => normalizeRepoKey(p.repoPath) === sRepo) : undefined);
+    if (!match) {
+      setProjectScope(null);
+      return;
+    }
+    if (
+      match.key !== projectScope.key ||
+      match.name !== projectScope.name ||
+      (match.repoPath ?? null) !== (projectScope.repoPath ?? null)
+    ) {
+      setProjectScope({ key: match.key, name: match.name, repoPath: match.repoPath });
+    }
+  }, [agoraLive, scopeProjects, projectScope, setProjectScope]);
+
+  const activeScopeLabel = useMemo(() => {
+    if (!projectScope) return '';
+    return scopeProjects.find((p) => p.key === projectScope.key)?.label ?? projectScope.name;
+  }, [projectScope, scopeProjects]);
 
   // Non-modal menu keyboard, outside-click, and focus-trap registration
   useEffect(() => {
@@ -424,12 +636,13 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setMenuOpen(false);
+        setScopeMenuOpen(false);
         setCmdOpen((v) => !v);
         return;
       }
       // Suspend global single-key navigation (`1`/`2`/`3`/`?`) whenever ANY modal, drawer, palette, or menu holds focus!
       const tag = (e.target as HTMLElement | null)?.tagName;
-      const modalActive = cmdOpen || Boolean(settingsTab) || qrOpen || menuOpen || hasActiveFocusTrap();
+      const modalActive = cmdOpen || Boolean(settingsTab) || qrOpen || menuOpen || scopeMenuOpen || hasActiveFocusTrap();
       if (
         e.metaKey ||
         e.ctrlKey ||
@@ -457,7 +670,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cmdOpen, settingsTab, qrOpen, menuOpen, shortcutsOpen]);
+  }, [cmdOpen, settingsTab, qrOpen, menuOpen, scopeMenuOpen, shortcutsOpen]);
 
   useEffect(() => {
     loadCore(refreshTick > 0);
@@ -668,16 +881,104 @@ export default function App() {
       {/* Calm Grid-Centered Topbar: Brand · 3 Centered Tabs · Search Pill + [⋯] Menu */}
       <div className="st-top-wrap">
         <header className="st-float-bar">
-          <button
-            type="button"
-            className="st-brand"
-            style={{ background: 'none', border: 'none', padding: '2px 4px', borderRadius: 8 }}
-            onClick={() => setTab('now')}
-            aria-label={t('Equinox — voltar para Agora', 'Equinox — return to Now')}
-          >
-            <div className="st-brand-mark" aria-hidden="true" />
-            <span className="st-brand-name">Equinox</span>
-          </button>
+          <div className="st-brand-cluster">
+            <button
+              type="button"
+              className="st-brand"
+              style={{ background: 'none', border: 'none', padding: '2px 4px', borderRadius: 8 }}
+              onClick={() => setTab('now')}
+              aria-label={t('Equinox — voltar para Agora', 'Equinox — return to Now')}
+            >
+              <div className="st-brand-mark" aria-hidden="true" />
+              <span className="st-brand-name">Equinox</span>
+            </button>
+
+            <div className="st-scope-wrap">
+              <button
+                ref={scopeTriggerRef}
+                type="button"
+                className={`st-scope-btn ${projectScope ? 'is-scoped' : ''}`}
+                aria-haspopup="menu"
+                aria-expanded={scopeMenuOpen}
+                aria-label={
+                  projectScope
+                    ? t(`Filtro de projeto: ${activeScopeLabel}`, `Project scope: ${activeScopeLabel}`)
+                    : t('Filtrar por projeto: Todos projetos', 'Filter by project: All projects')
+                }
+                onClick={() => {
+                  setMenuOpen(false);
+                  setScopeMenuOpen((v) => !v);
+                }}
+              >
+                <FolderGit2 size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span className="st-scope-label">
+                  {projectScope ? activeScopeLabel : t('Todos projetos', 'All projects')}
+                </span>
+                <ChevronDown size={11} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.72 }} />
+              </button>
+
+              {scopeMenuOpen && (
+                <div
+                  ref={scopeMenuRef}
+                  className="st-scope-menu"
+                  role="menu"
+                  aria-label={t('Selecionar escopo de projeto', 'Select project scope')}
+                >
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={!projectScope}
+                    className="st-menu-item"
+                    onClick={() => {
+                      setProjectScope(null);
+                      setScopeMenuOpen(false);
+                      scopeTriggerRef.current?.focus();
+                    }}
+                  >
+                    <span>{t('Todos os projetos', 'All projects')}</span>
+                    {!projectScope && <Check size={13} color="var(--eq-blue)" aria-hidden="true" />}
+                  </button>
+                  {scopeProjects.length > 0 && <div className="st-menu-sep" role="separator" />}
+                  {scopeProjects.map((sp) => {
+                    const active = projectScope?.key === sp.key;
+                    const projObj = (agoraLive?.projects ?? []).find(
+                      (p) => (p.project_key || p.repo_path || p.project) === sp.key
+                    );
+                    const isLive = Boolean(
+                      projObj?.sessions.some((s) => s.state === 'working' || s.state === 'needs_attention')
+                    );
+                    return (
+                      <button
+                        key={sp.key}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active}
+                        className="st-menu-item"
+                        onClick={() => {
+                          setProjectScope({ key: sp.key, name: sp.name, repoPath: sp.repoPath });
+                          setScopeMenuOpen(false);
+                          scopeTriggerRef.current?.focus();
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                          <span className={`eq-dot ${isLive ? 'blue' : 'gray'}`} style={{ width: 6, height: 6 }} />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {sp.label}
+                          </span>
+                        </span>
+                        {active && <Check size={13} color="var(--eq-blue)" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                  {scopeProjects.length === 0 && (
+                    <div style={{ padding: '8px 10px', fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                      {t('Nenhum projeto ativo detectado ainda.', 'No active projects detected yet.')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
 
           <nav className="st-nav" aria-label={t('Navegação principal', 'Primary navigation')}>
             <button
@@ -853,13 +1154,45 @@ export default function App() {
 
       {/* Main Content */}
       <main className="st-main">
+        {projectScope && (
+          <div className="st-scope-banner" role="region" aria-label={t('Filtro de projeto ativo', 'Active project scope')}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+              <FolderGit2 size={13} color="var(--eq-blue)" aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {t('Escopo:', 'Scoped to')} <strong>{activeScopeLabel}</strong>
+              </span>
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="eq-btn ghost sm"
+                onClick={() => setSettingsTab('memory')}
+              >
+                <Brain size={12} aria-hidden="true" /> {t('Notas', 'Notes')}
+              </button>
+              <button
+                type="button"
+                className="eq-btn soft sm"
+                onClick={() => setProjectScope(null)}
+              >
+                <X size={12} aria-hidden="true" /> {t('Ver todos', 'Show all')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {tab === 'now' &&
           (overview && setup ? (
             <ViewErrorBoundary locale={locale} onReset={() => setRefreshTick((n) => n + 1)}>
               <NowView
                 overview={overview}
                 setup={setup}
+                topology={topoLive}
                 refreshTick={refreshTick}
+                projectScope={projectScope}
+                onClearProjectScope={() => setProjectScope(null)}
+                requestedHandoffOpen={requestedHandoffOpen}
+                onClearRequestedHandoff={clearRequestedHandoff}
                 onNavigate={setTab}
                 onCoordinateCollision={(intent) => {
                   setCoordIntent(intent);
@@ -892,6 +1225,13 @@ export default function App() {
               <FlowView
                 refreshTick={refreshTick}
                 setup={setup}
+                projectScope={projectScope}
+                requestedSub={requestedFlowSub}
+                requestedRunId={requestedRunId}
+                onClearRequestedFlow={clearRequestedFlow}
+                requestedDispatchOpen={requestedDispatchOpen}
+                onClearRequestedDispatch={clearRequestedDispatch}
+                onOpenMemory={() => setSettingsTab('memory')}
                 coordIntent={coordIntent}
                 onClearCoordIntent={clearCoordIntent}
                 onRefresh={() => setRefreshTick((n) => n + 1)}
@@ -915,6 +1255,9 @@ export default function App() {
               <HealthView
                 refreshTick={refreshTick}
                 setup={setup}
+                projectScope={projectScope}
+                duplicateProjectNames={duplicateProjectNames}
+                onClearProjectScope={() => setProjectScope(null)}
                 requestedDrawer={requestedHealthDrawer}
                 onClearRequestedDrawer={clearRequestedDrawer}
                 onToast={showToast}
@@ -930,6 +1273,8 @@ export default function App() {
           <StudioSettingsModal
             initialTab={settingsTab}
             setup={setup}
+            projectScope={projectScope}
+            availableProjects={scopeProjects}
             dualLaneWatermarkRef={dualLaneWatermarkRef}
             getSetupDaemonState={() => ({
               retiredInstanceIds: new Set([
@@ -954,7 +1299,25 @@ export default function App() {
           <CommandPalette
             open={cmdOpen}
             onClose={() => setCmdOpen(false)}
+            agora={agoraLive}
+            topology={topoLive}
+            recentRuns={overview?.recent_work_orders ?? []}
+            projectScope={projectScope}
+            onSelectProjectScope={setProjectScope}
             onNavigate={setTab}
+            onOpenFlowSub={(s, runId) => {
+              setRequestedFlowSub(s);
+              setRequestedRunId(runId ?? null);
+              setTab('flow');
+            }}
+            onOpenDispatch={() => {
+              setRequestedDispatchOpen(true);
+              setTab('flow');
+            }}
+            onOpenHandoff={() => {
+              setRequestedHandoffOpen(true);
+              setTab('now');
+            }}
             onOpenHealthDrawer={(d) => setRequestedHealthDrawer(d)}
             onOpenSettings={(s) => setSettingsTab(s)}
             onOpenShortcuts={() => setShortcutsOpen(true)}
@@ -1109,24 +1472,26 @@ export default function App() {
         </div>
       </Overlay>
 
-      {toast && (
-        <div className="st-toast" role="status" aria-live="polite">
-          <span>{toast.msg}</span>
-          {toast.action && (
-            <button
-              type="button"
-              className="st-toast-btn"
-              onClick={() => {
-                const act = toast.action;
-                setToast(null);
-                act?.onClick();
-              }}
-            >
-              {toast.action.label}
-            </button>
-          )}
-        </div>
-      )}
+      {toast &&
+        createPortal(
+          <div className="st-toast" role="status" aria-live="polite">
+            <span>{toast.msg}</span>
+            {toast.action && (
+              <button
+                type="button"
+                className="st-toast-btn"
+                onClick={() => {
+                  const act = toast.action;
+                  setToast(null);
+                  act?.onClick();
+                }}
+              >
+                {toast.action.label}
+              </button>
+            )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

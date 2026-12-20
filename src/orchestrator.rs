@@ -976,14 +976,18 @@ pub struct ProjectNote {
     pub updated_at: String,
 }
 
-fn notes_dir_for(repo_path: Option<&str>) -> PathBuf {
-    if let Some(raw) = repo_path.filter(|s| !s.trim().is_empty()) {
+/// R3-P1-08: Fail CLOSED when an explicit `repo_path` is provided but does not exist on disk —
+/// NEVER silently fall back to global `~/.equinox/notes` where a project-scoped Save or Delete
+/// could overwrite or remove a same-named global file!
+fn notes_dir_for(repo_path: Option<&str>) -> Result<PathBuf> {
+    if let Some(raw) = repo_path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = Path::new(raw);
         if p.is_dir() {
-            return p.join(".equinox").join("notes");
+            return Ok(p.join(".equinox").join("notes"));
         }
+        return Err(anyhow!("Pasta do repositório não encontrada: {raw}"));
     }
-    EquinoxConfig::home_dir().join("notes")
+    Ok(EquinoxConfig::home_dir().join("notes"))
 }
 
 fn sanitize_note_filename(name: &str) -> Result<String> {
@@ -1008,7 +1012,7 @@ fn sanitize_note_filename(name: &str) -> Result<String> {
 }
 
 pub fn list_project_notes(repo_path: Option<&str>) -> Result<Vec<ProjectNote>> {
-    let dir = notes_dir_for(repo_path);
+    let dir = notes_dir_for(repo_path)?;
     if !dir.is_dir() {
         return Ok(vec![]);
     }
@@ -1046,7 +1050,7 @@ pub fn save_project_note(
     name: &str,
     content: &str,
 ) -> Result<ProjectNote> {
-    let dir = notes_dir_for(repo_path);
+    let dir = notes_dir_for(repo_path)?;
     std::fs::create_dir_all(&dir)?;
     let fname = sanitize_note_filename(name)?;
     let full = dir.join(&fname);
@@ -1060,7 +1064,7 @@ pub fn save_project_note(
 }
 
 pub fn delete_project_note(repo_path: Option<&str>, name: &str) -> Result<bool> {
-    let dir = notes_dir_for(repo_path);
+    let dir = notes_dir_for(repo_path)?;
     let fname = sanitize_note_filename(name)?;
     let full = dir.join(&fname);
     if full.is_file() {
@@ -1818,6 +1822,75 @@ fn short_rel_age(iso: &str) -> String {
     }
 }
 
+/// R2-P1-03 + R3-P2-01: Zero-subprocess live Git HEAD reader supporting standard repos, deeply
+/// nested subdirectories (full ancestor walk to filesystem root), and linked worktrees.
+/// Fails closed if `repo_path` does not exist (never climbs out of a deleted worktree into a
+/// parent repo) or if an encountered `.git` entry is malformed!
+fn read_live_git_branch(repo_path: &str) -> Option<String> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let start = std::path::PathBuf::from(trimmed);
+    if std::fs::symlink_metadata(&start).is_err() || !start.exists() {
+        return None;
+    }
+    let mut cur = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start
+    };
+    loop {
+        let dot_git = cur.join(".git");
+        // R3-P2-01 + R4: Use `symlink_metadata` so even a dangling `.git` symlink stops
+        // ancestor traversal cleanly instead of escaping to a parent repository!
+        if std::fs::symlink_metadata(&dot_git).is_ok() {
+            let head_path = if dot_git.is_dir() {
+                dot_git.join("HEAD")
+            } else if dot_git.is_file() {
+                let ptr = std::fs::read_to_string(&dot_git).ok()?;
+                let raw_dir = ptr
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+                    .trim();
+                if raw_dir.is_empty() {
+                    return None;
+                }
+                let dir_path = std::path::PathBuf::from(raw_dir);
+                let resolved = if dir_path.is_absolute() {
+                    dir_path
+                } else {
+                    cur.join(dir_path)
+                };
+                if !resolved.is_dir() {
+                    return None;
+                }
+                resolved.join("HEAD")
+            } else {
+                return None;
+            };
+            let content = std::fs::read_to_string(head_path).ok()?;
+            let first = content.lines().next()?.trim();
+            if let Some(branch) = first.strip_prefix("ref: refs/heads/") {
+                let b = branch.trim();
+                return (!b.is_empty()).then(|| b.to_string());
+            }
+            if let Some(ref_tail) = first.strip_prefix("ref: ") {
+                let b = ref_tail.trim();
+                return (!b.is_empty()).then(|| b.to_string());
+            }
+            if first.len() >= 7 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(first[..7].to_string());
+            }
+            return None;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
 fn project_from_repo(repo_path: &str) -> String {
     Path::new(repo_path)
         .file_name()
@@ -2124,14 +2197,18 @@ pub async fn build_live_topology_snapshot_with_epoch(
                 || reason_low.contains("pesada")
                 || reason_low.contains("heavy");
             let waiting_for_user = state == "needs_attention" && !is_heavy;
+            let session_repo = s.repo_path.clone().or_else(|| proj.repo_path.clone());
+            // R2-P1-03: Read live Git HEAD directly from the session's repository (supporting linked
+            // worktrees) instead of borrowing stale historical `pending_handoff.git_branch`!
+            let live_branch = session_repo.as_deref().and_then(read_live_git_branch);
             sessions_by_provider.entry(pkey).or_default().push((
                 s.idle_seconds.max(0),
                 TopologySessionBrief {
                     id: s.id.clone(),
                     provider: pkey.to_string(),
                     project: proj.project.clone(),
-                    repo_path: s.repo_path.clone().or_else(|| proj.repo_path.clone()),
-                    git_branch: proj.pending_handoff.as_ref().and_then(|h| h.git_branch.clone()),
+                    repo_path: session_repo,
+                    git_branch: live_branch,
                     dirty_files_count: s.dirty_files_count,
                     state,
                     waiting_for_user,
@@ -2585,5 +2662,26 @@ mod lease_wildcard_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn read_live_git_branch_fails_closed_on_malformed_git_boundary() {
+        let base = std::env::temp_dir().join(format!("equinox_git_boundary_{}", Uuid::new_v4()));
+        let parent_git = base.join(".git");
+        let child = base.join("sub_broken");
+        std::fs::create_dir_all(&parent_git).unwrap();
+        std::fs::write(parent_git.join("HEAD"), "ref: refs/heads/parent-main\n").unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        // Empty `gitdir:` MUST stop traversal and return None instead of escaping to `parent-main`!
+        std::fs::write(child.join(".git"), "gitdir:   \n").unwrap();
+
+        assert_eq!(read_live_git_branch(&base.to_string_lossy()).as_deref(), Some("parent-main"));
+        assert_eq!(read_live_git_branch(&child.to_string_lossy()), None);
+        assert_eq!(
+            read_live_git_branch(&base.join("does_not_exist").to_string_lossy()),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

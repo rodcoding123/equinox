@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Brain,
   Check,
   Copy,
   Cpu,
@@ -8,15 +9,19 @@ import {
   Layers,
   Lock,
   Mail,
+  Pencil,
   Play,
   Plus,
+  Send,
   Sparkles,
+  Terminal,
   Trash2,
   X,
   Zap,
 } from 'lucide-react';
 import {
   ActiveEconomyStatus,
+  AdaptiveDashboard,
   api,
   fmtCronHuman,
   fmtMoney,
@@ -31,6 +36,7 @@ import {
   ScheduledTask,
   SessionHandoff,
   SetupStatus,
+  TaskRun,
   TopologyProviderNode,
   WorkOrder,
   WorkOrderDiagnostics,
@@ -38,12 +44,15 @@ import {
   WorkOrderStep,
 } from '../api';
 import type { CoordinateIntent, ShowToastFn } from '../App';
-import { fetchCached, getCached } from '../cache';
+import { fetchCached, getCached, invalidateCachedPrefix } from '../cache';
 import { MasterRelayPanel } from '../components/MasterRelayPanel';
 import { Overlay } from '../components/Overlay';
 import { useLocale } from '../i18n';
 import {
+  extractTaskFailureReason,
   isProviderQuotaExhausted,
+  matchesProjectScope,
+  ProjectScope,
   providerName,
   resolveProviderQuotaSnapshot,
   runDisplayTitle,
@@ -55,6 +64,13 @@ import {
 interface Props {
   refreshTick: number;
   setup?: SetupStatus | null;
+  projectScope?: ProjectScope | null;
+  requestedSub?: 'map' | 'runs' | 'automations' | null;
+  requestedRunId?: string | null;
+  onClearRequestedFlow?: () => void;
+  requestedDispatchOpen?: boolean;
+  onClearRequestedDispatch?: () => void;
+  onOpenMemory?: () => void;
   coordIntent?: CoordinateIntent | null;
   onClearCoordIntent?: () => void;
   onRefresh: () => void;
@@ -283,7 +299,21 @@ function localizeBuiltinTemplate(tpl: MissionTemplate, isEn: boolean): { name: s
   }
 }
 
-export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCoordIntent, onRefresh, onToast }: Props) {
+export function FlowView({
+  refreshTick,
+  setup: setupProp,
+  projectScope,
+  requestedSub,
+  requestedRunId,
+  onClearRequestedFlow,
+  requestedDispatchOpen,
+  onClearRequestedDispatch,
+  onOpenMemory,
+  coordIntent,
+  onClearCoordIntent,
+  onRefresh,
+  onToast,
+}: Props) {
   const { t, tn, locale } = useLocale();
   const isEn = locale === 'en';
   const setup = setupProp ?? getCached<SetupStatus>('setup:status');
@@ -307,8 +337,50 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
     () => getCached<{ items: MissionTemplate[] }>('templates')?.items ?? []
   );
   const [tasks, setTasks] = useState<ScheduledTask[]>(
-    () => getCached<{ tasks: ScheduledTask[] }>('tasks')?.tasks ?? []
+    () => getCached<{ tasks: ScheduledTask[]; runs?: TaskRun[] }>('tasks')?.tasks ?? []
   );
+  const [taskRuns, setTaskRuns] = useState<TaskRun[]>(
+    () => getCached<{ tasks: ScheduledTask[]; runs?: TaskRun[] }>('tasks')?.runs ?? []
+  );
+  const [taskRunsById, setTaskRunsById] = useState<Record<string, TaskRun[]>>({});
+  const [taskRunsLoadingId, setTaskRunsLoadingId] = useState<string | null>(null);
+  const [expandedTaskLogsId, setExpandedTaskLogsId] = useState<string | null>(null);
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
+  const confirmDeleteCancelRef = useRef<HTMLButtonElement>(null);
+  // P2-09: Per-task Set so starting A -> B -> A can never double-fire a running routine!
+  const [runningTaskIds, setRunningTaskIds] = useState<Set<string>>(() => new Set());
+  // P1-15: Real AdaptiveDashboard state so Dispatch quota guard NEVER fails open with `null`!
+  const [adaptive, setAdaptive] = useState<AdaptiveDashboard | null>(() => getCached('adaptive'));
+
+  // Cycle 3 + P1-16/17/18: Exact scheduler contract (`t0_script | t1_local | t2_hybrid | t3_frontier`,
+  // `always | failed_only`, preserved `escalate_provider`, strict command vs prompt validation).
+  const [routineModalOpen, setRoutineModalOpen] = useState(false);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [rtName, setRtName] = useState('');
+  const [rtDesc, setRtDesc] = useState('');
+  const [rtSchedule, setRtSchedule] = useState('0 9 * * *');
+  const [rtTier, setRtTier] = useState<'t0_script' | 't1_local' | 't2_hybrid' | 't3_frontier'>('t1_local');
+  const [rtProvider, setRtProvider] = useState<'script' | 'local' | 'codex' | 'claude' | 'gemini'>('local');
+  const [rtEscalate, setRtEscalate] = useState<string>('');
+  const [rtCommand, setRtCommand] = useState('');
+  const [rtPrompt, setRtPrompt] = useState('');
+  const [rtRepo, setRtRepo] = useState('');
+  const [rtNotify, setRtNotify] = useState<'always' | 'failed_only'>('failed_only');
+  const [savingRoutine, setSavingRoutine] = useState(false);
+
+  // Cycle 3: Promoted Dispatch Session Modal state (top-level Flow action, outside Automations!)
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [dpTarget, setDpTarget] = useState<'gemini' | 'codex' | 'claude' | 'local'>('codex');
+  const [dpModel, setDpModel] = useState('gpt-6.3-astra');
+  const [dpRepo, setDpRepo] = useState('');
+  const [dpTitle, setDpTitle] = useState('');
+  const [dpPrompt, setDpPrompt] = useState('');
+  const [dpKeepListening, setDpKeepListening] = useState(true);
+  const [dispatching, setDispatching] = useState(false);
+
+  // Cycle 3: Visible Copy Fallback Modal for blocked clipboard contexts
+  const [copyFallback, setCopyFallback] = useState<{ title: string; text: string } | null>(null);
+  const copyFallbackRef = useRef<HTMLTextAreaElement>(null);
   const [workOrders, setWorkOrders] = useState<WorkOrder[]>(
     () => getCached<{ items: WorkOrder[] }>('work_orders')?.items ?? []
   );
@@ -353,13 +425,54 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
     Record<string, { steps: WorkOrderStep[]; diagnostics?: WorkOrderDiagnostics; error?: string }>
   >({});
   const woDetailSeqRef = useRef<Record<string, number>>({});
+  const woInitialLoadRef = useRef<{ id: string; token: number } | null>(null);
+  const woInitialLoadTokenRef = useRef(0);
+  const [woLoadNonce, setWoLoadNonce] = useState(0);
   const [woDetailLoadingId, setWoDetailLoadingId] = useState<string | null>(null);
 
-  // M12-07: Live-derived WorkOrder + per-work-order pending map (switching A -> B -> A never loses A's lock!)
-  const selectedWo: WorkOrder | null = useMemo(
-    () => (selectedWoId ? workOrders.find((w) => w.id === selectedWoId) ?? null : null),
-    [workOrders, selectedWoId]
-  );
+  // M12-07 + P1-06 + R2-P1-09: Keep selected run pinned across concurrent list refreshes AND
+  // updated on every `workOrderGet`, `apply`, `escalate`, and SSE refresh so it never closes or goes stale!
+  const [pinnedSelectedWo, setPinnedSelectedWo] = useState<WorkOrder | null>(null);
+  const pinnedSelectedWoRef = useRef<WorkOrder | null>(null);
+  pinnedSelectedWoRef.current = pinnedSelectedWo;
+  const workOrdersRef = useRef<WorkOrder[]>(workOrders);
+  workOrdersRef.current = workOrders;
+  const selectedWo: WorkOrder | null = useMemo(() => {
+    if (!selectedWoId) return null;
+    const found =
+      workOrders.find((w) => w.id === selectedWoId) ??
+      (pinnedSelectedWo?.id === selectedWoId ? pinnedSelectedWo : null);
+    if (!found) return null;
+    if (projectScope) {
+      const repoTail = found.repo_path
+        ? found.repo_path.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop()
+        : null;
+      if (!matchesProjectScope({ repoPath: found.repo_path, project: repoTail }, projectScope)) {
+        return null;
+      }
+    }
+    return found;
+  }, [workOrders, pinnedSelectedWo, selectedWoId, projectScope]);
+
+  // Keep `pinnedSelectedWo` synced whenever the active run appears in `workOrders`
+  useEffect(() => {
+    if (!selectedWoId) {
+      setPinnedSelectedWo(null);
+      return;
+    }
+    const inList = workOrders.find((w) => w.id === selectedWoId);
+    if (inList) setPinnedSelectedWo(inList);
+  }, [selectedWoId, workOrders]);
+
+  // P2-08: Transfer focus to Cancel when Delete confirmation appears & reset on projectScope change
+  useEffect(() => {
+    if (confirmDeleteTaskId) {
+      confirmDeleteCancelRef.current?.focus();
+    }
+  }, [confirmDeleteTaskId]);
+  useEffect(() => {
+    setConfirmDeleteTaskId(null);
+  }, [projectScope?.key]);
   const [woPendingById, setWoPendingById] = useState<Record<string, 'apply' | 'send'>>({});
   const woOpRef = useRef(0);
   const selectedWoIdRef = useRef<string | null>(null);
@@ -400,43 +513,73 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
   useEffect(() => {
     selectedWoIdRef.current = selectedWoId;
     setShowAllDiff(false);
-    if (!selectedWoId) return;
+    if (!selectedWoId) {
+      woInitialLoadRef.current = null;
+      return;
+    }
     let cancelled = false;
-    const seq = (woDetailSeqRef.current[selectedWoId] ?? 0) + 1;
-    woDetailSeqRef.current[selectedWoId] = seq;
-    setWoDetailLoadingId(selectedWoId);
+    const targetId = selectedWoId;
+    const seq = (woDetailSeqRef.current[targetId] ?? 0) + 1;
+    woDetailSeqRef.current[targetId] = seq;
+    const loadToken = ++woInitialLoadTokenRef.current;
+    woInitialLoadRef.current = { id: targetId, token: loadToken };
+    setWoDetailLoadingId(targetId);
     api
-      .workOrderGet(selectedWoId)
+      .workOrderGet(targetId)
       .then((res) => {
-        if (cancelled || woDetailSeqRef.current[selectedWoId] !== seq) return;
+        if (cancelled || woDetailSeqRef.current[targetId] !== seq) return;
         if (res.work_order) {
+          setPinnedSelectedWo((cur) =>
+            selectedWoIdRef.current === res.work_order.id ? res.work_order : cur
+          );
+          // R5-P2: Update in-place if already in the paginated slice, NEVER prepend absent runs
+          // (which would inflate `workOrders.length` and skip an entry on the next offset page!).
           setWorkOrders((prev) =>
             prev.map((w) => (w.id === res.work_order.id ? res.work_order : w))
           );
+        } else {
+          setSelectedWoId((cur) => (cur === targetId ? null : cur));
+          onToast(t('Execução não encontrada.', 'Run not found.'));
         }
         setWoDetailById((prev) => ({
           ...prev,
-          [selectedWoId]: { steps: res.steps ?? [], diagnostics: res.diagnostics },
+          [targetId]: { steps: res.steps ?? [], diagnostics: res.diagnostics },
         }));
       })
       .catch((err) => {
-        if (cancelled || woDetailSeqRef.current[selectedWoId] !== seq) return;
+        if (cancelled || woDetailSeqRef.current[targetId] !== seq) return;
+        const msg = err instanceof Error ? err.message : t('Não foi possível carregar essa execução.', 'Could not load that run.');
         setWoDetailById((prev) => ({
           ...prev,
-          [selectedWoId]: {
-            steps: prev[selectedWoId]?.steps ?? [],
-            diagnostics: prev[selectedWoId]?.diagnostics,
-            error: err instanceof Error ? err.message : 'Failed to load run details',
+          [targetId]: {
+            steps: prev[targetId]?.steps ?? [],
+            diagnostics: prev[targetId]?.diagnostics,
+            error: msg,
           },
         }));
+        if (
+          pinnedSelectedWoRef.current?.id !== targetId &&
+          !workOrdersRef.current.some((w) => w.id === targetId)
+        ) {
+          setSelectedWoId((cur) => (cur === targetId ? null : cur));
+        }
+        onToast(msg);
       })
       .finally(() => {
-        if (!cancelled) setWoDetailLoadingId((cur) => (cur === selectedWoId ? null : cur));
+        // R6-P1: Clear by `loadToken` (independent of `woDetailSeqRef`) so an Apply/Escalate
+        // sequence bump can NEVER permanently stick `woInitialLoadRef`!
+        if (woInitialLoadRef.current?.token === loadToken) {
+          woInitialLoadRef.current = null;
+        }
+        if (!cancelled) setWoDetailLoadingId((cur) => (cur === targetId ? null : cur));
       });
     return () => {
       cancelled = true;
+      if (woInitialLoadRef.current?.token === loadToken) {
+        woInitialLoadRef.current = null;
+      }
     };
-  }, [selectedWoId]);
+  }, [selectedWoId, woLoadNonce]);
 
   const flowDebounceRef = useRef<number | null>(null);
   const lastRefreshTickRef = useRef(refreshTick);
@@ -513,9 +656,16 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
 
   const [notesDrawer, setNotesDrawer] = useState(false);
   const [notesRepo, setNotesRepo] = useState('');
+  // `null` = repo not loaded or load failed (blocks Save/Delete against wrong/global directory — R3-P1-08!)
+  const [loadedNotesRepo, setLoadedNotesRepo] = useState<string | null>(null);
+  const [notesError, setNotesError] = useState<string | null>(null);
   const [notes, setNotes] = useState<ProjectNote[]>([]);
   const [editNoteName, setEditNoteName] = useState('');
   const [editNoteContent, setEditNoteContent] = useState('');
+  const [editNoteRepo, setEditNoteRepo] = useState('');
+  const notesSeqRef = useRef(0);
+  const activeNotesRepoRef = useRef('');
+  activeNotesRepoRef.current = notesRepo.trim();
 
   const [selectedNode, setSelectedNode] = useState<MissionNode | null>(null);
 
@@ -680,7 +830,15 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
         if (topo && topoSeq === topoSeqRef.current) setTopology(topo);
       })
       .catch(() => {});
-    await Promise.all([orchPromise, topoPromise]);
+    const adaptivePromise = fetchCached('adaptive', () => api.adaptiveDashboard(), {
+      maxAgeMs: 20_000,
+      force,
+    })
+      .then((ad) => {
+        if (ad) setAdaptive(ad);
+      })
+      .catch(() => {});
+    await Promise.all([orchPromise, topoPromise, adaptivePromise]);
 
     if (sub === 'automations') {
       const tasksSeq = ++tasksSeqRef.current;
@@ -688,9 +846,260 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
         maxAgeMs: 25_000,
         force,
       }).catch(() => null);
-      if (tsk && tasksSeq === tasksSeqRef.current) setTasks(tsk.tasks);
+      if (tsk && tasksSeq === tasksSeqRef.current) {
+        setTasks(tsk.tasks);
+        setTaskRuns(tsk.runs ?? []);
+      }
     } else if (sub === 'runs') {
       await refreshWorkOrders(force, Math.max(30, workOrders.length || 30));
+    }
+  }
+
+  // Cycle 3 + P1-06 + R4 + R5: Respond to Ctrl+K Flow navigation & Run deep-links cleanly through
+  // the single `woDetailSeqRef`-guarded `selectedWoId` loader; bumping `woLoadNonce` guarantees
+  // retrying the exact same deep-link always triggers a fresh request!
+  useEffect(() => {
+    if (!requestedSub && !requestedRunId) return;
+    if (requestedSub) setSub(requestedSub);
+    if (requestedRunId) {
+      setSelectedWoId(requestedRunId);
+      setWoLoadNonce((n) => n + 1);
+    }
+    onClearRequestedFlow?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedSub, requestedRunId]);
+
+  const availableRepos = useMemo(
+    () =>
+      Array.from(
+        new Map(
+          [
+            ...(projectScope?.repoPath ? [[projectScope.repoPath, { name: projectScope.name, path: projectScope.repoPath }] as const] : []),
+            ...(topology?.providers ?? [])
+              .flatMap((p) => p.sessions)
+              .filter((s) => s.repo_path)
+              .map((s) => [s.repo_path!, { name: s.project, path: s.repo_path! }] as const),
+          ]
+        ).values()
+      ),
+    [projectScope, topology]
+  );
+
+  // P1-15 + R2-P1-10: Fail-CLOSED provider eligibility (requires real `setup` connected === true
+  // AND finite quota reading before enabling cloud providers; Local GPU is always eligible).
+  function isDispatchProviderEligible(pid: 'codex' | 'claude' | 'gemini' | 'local'): boolean {
+    if (pid === 'local') return true;
+    if (!setup) return false;
+    const connected =
+      pid === 'codex'
+        ? setup.codex_connected === true
+        : pid === 'claude'
+          ? setup.claude_connected === true
+          : setup.gemini_connected === true;
+    if (!connected) return false;
+    const snap = resolveProviderQuotaSnapshot(pid, adaptive, topology);
+    if (snap.usedPct === null) return false;
+    return !isProviderQuotaExhausted(snap);
+  }
+
+  function pickEligibleDispatchCandidate(): { id: 'codex' | 'claude' | 'gemini' | 'local'; model: string } {
+    const candidates: Array<{ id: 'codex' | 'claude' | 'gemini' | 'local'; model: string }> = [
+      { id: 'codex', model: 'gpt-6.3-astra' },
+      { id: 'claude', model: 'sonnet' },
+      { id: 'gemini', model: 'gemini-4-neon-xhigh' },
+      { id: 'local', model: '' },
+    ];
+    return candidates.find((c) => isDispatchProviderEligible(c.id)) ?? candidates[3];
+  }
+
+  function openDispatchComposer() {
+    const preferredRepo = projectScope?.repoPath || availableRepos[0]?.path || '';
+    if (preferredRepo) setDpRepo(preferredRepo);
+    if (!isDispatchProviderEligible(dpTarget)) {
+      const pick = pickEligibleDispatchCandidate();
+      setDpTarget(pick.id);
+      setDpModel(pick.model);
+    }
+    setDispatchOpen(true);
+    // Ensure adaptive & topology are fresh while the modal is open
+    fetchCached('adaptive', () => api.adaptiveDashboard(), { maxAgeMs: 15_000 })
+      .then((ad) => {
+        if (ad) setAdaptive(ad);
+      })
+      .catch(() => {});
+  }
+
+  // P1-15: Re-evaluate selected provider whenever topology/adaptive/setup arrives while modal is open!
+  useEffect(() => {
+    if (!dispatchOpen) return;
+    if (!isDispatchProviderEligible(dpTarget)) {
+      const pick = pickEligibleDispatchCandidate();
+      setDpTarget(pick.id);
+      setDpModel(pick.model);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dispatchOpen, adaptive, topology, setup]);
+
+  useEffect(() => {
+    if (!requestedDispatchOpen) return;
+    openDispatchComposer();
+    onClearRequestedDispatch?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedDispatchOpen]);
+
+  function openRoutineModal(existing?: ScheduledTask) {
+    if (existing) {
+      setEditingTaskId(existing.id);
+      setRtName(existing.name);
+      setRtDesc(existing.description || '');
+      setRtSchedule(existing.schedule || '0 9 * * *');
+      const normalizedTier: 't0_script' | 't1_local' | 't2_hybrid' | 't3_frontier' =
+        existing.tier === 't0_script'
+          ? 't0_script'
+          : existing.tier === 't2_hybrid'
+            ? 't2_hybrid'
+            : existing.tier === 't3_frontier' || existing.tier === 't2_frontier'
+              ? 't3_frontier'
+              : 't1_local';
+      setRtTier(normalizedTier);
+      setRtProvider(
+        normalizedTier === 't0_script'
+          ? 'script'
+          : normalizedTier === 't1_local' || normalizedTier === 't2_hybrid'
+            ? 'local'
+            : existing.provider === 'claude' || existing.provider === 'codex' || existing.provider === 'gemini'
+              ? existing.provider
+              : 'codex'
+      );
+      setRtEscalate(existing.escalate_provider || '');
+      setRtCommand(existing.command || '');
+      setRtPrompt(existing.prompt || '');
+      setRtRepo(existing.repo_path || '');
+      setRtNotify(existing.notify_policy === 'always' ? 'always' : 'failed_only');
+    } else {
+      setEditingTaskId(null);
+      setRtName('');
+      setRtDesc('');
+      setRtSchedule('0 9 * * *');
+      setRtTier('t1_local');
+      setRtProvider('local');
+      setRtEscalate('');
+      setRtCommand('');
+      setRtPrompt('');
+      setRtRepo(projectScope?.repoPath || availableRepos[0]?.path || '');
+      setRtNotify('failed_only');
+    }
+    setRoutineModalOpen(true);
+  }
+
+  async function handleSaveRoutine(e: React.FormEvent) {
+    e.preventDefault();
+    if (!rtName.trim() || !rtSchedule.trim()) return;
+    if (rtTier === 't0_script' && !rtCommand.trim()) {
+      onToast(t('Informe o comando para a rotina de script.', 'Enter a shell command for this script routine.'));
+      return;
+    }
+    // P1-18: All AI tiers (`t1_local`, `t2_hybrid`, `t3_frontier`) strictly require a prompt!
+    if (rtTier !== 't0_script' && !rtPrompt.trim()) {
+      onToast(
+        t(
+          'Informe a instrução (prompt) para rotinas de IA.',
+          'Enter an AI instruction (prompt) for AI routines.'
+        )
+      );
+      return;
+    }
+    const effectiveProvider =
+      rtTier === 't0_script'
+        ? 'script'
+        : rtTier === 't1_local' || rtTier === 't2_hybrid'
+          ? 'local'
+          : rtProvider === 'script' || rtProvider === 'local'
+            ? 'codex'
+            : rtProvider;
+    const effectiveEscalate =
+      rtTier === 't0_script' || rtTier === 't2_hybrid' ? rtEscalate.trim() || null : null;
+    setSavingRoutine(true);
+    try {
+      if (editingTaskId) {
+        await api.taskUpdate(editingTaskId, {
+          name: rtName.trim(),
+          schedule: rtSchedule.trim(),
+          notify_policy: rtNotify,
+          tier: rtTier,
+          provider: effectiveProvider,
+          escalate_provider: effectiveEscalate,
+          command: rtTier === 't0_script' ? rtCommand.trim() : undefined,
+          prompt: rtTier !== 't0_script' ? rtPrompt.trim() : undefined,
+          repo_path: rtRepo.trim() || undefined,
+        });
+        onToast(t(`Rotina "${rtName.trim()}" atualizada.`, `Routine "${rtName.trim()}" updated.`));
+      } else {
+        await api.taskCreate({
+          name: rtName.trim(),
+          description: rtDesc.trim(),
+          tier: rtTier,
+          provider: effectiveProvider,
+          escalate_provider: effectiveEscalate || undefined,
+          schedule: rtSchedule.trim(),
+          enabled: true,
+          notify_policy: rtNotify,
+          command: rtTier === 't0_script' ? rtCommand.trim() : undefined,
+          prompt: rtTier !== 't0_script' ? rtPrompt.trim() : undefined,
+          repo_path: rtRepo.trim() || undefined,
+        });
+        onToast(t(`Rotina "${rtName.trim()}" criada.`, `Routine "${rtName.trim()}" created.`));
+      }
+      setRoutineModalOpen(false);
+      invalidateCachedPrefix('tasks');
+      await loadAll(true);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Erro ao salvar rotina.', 'Could not save routine.'));
+    } finally {
+      setSavingRoutine(false);
+    }
+  }
+
+  async function handleDispatchSession(e: React.FormEvent) {
+    e.preventDefault();
+    if (!dpRepo.trim() || !dpTitle.trim() || !dpPrompt.trim()) {
+      onToast(t('Preencha pasta do repo, título e instruções.', 'Fill in repository path, title, and instructions.'));
+      return;
+    }
+    if (!isDispatchProviderEligible(dpTarget)) {
+      onToast(
+        t(
+          `${providerName(dpTarget, locale)} está indisponível ou no limite semanal — escolha outra IA ou GPU local.`,
+          `${providerName(dpTarget, locale)} is disconnected or at its weekly limit — choose another AI or Local GPU.`
+        )
+      );
+      return;
+    }
+    setDispatching(true);
+    try {
+      const res = await api.masterSpawnSession({
+        target_provider: dpTarget,
+        requested_by: 'dashboard',
+        model: dpModel.trim() || undefined,
+        repo_path: dpRepo.trim(),
+        title: dpTitle.trim(),
+        prompt: dpPrompt.trim(),
+        keep_listening: dpKeepListening,
+      });
+      setDispatchOpen(false);
+      setDpTitle('');
+      setDpPrompt('');
+      onToast(
+        t(
+          `Sessão ${res.id} despachada para ${providerName(res.target_provider, 'pt')}.`,
+          `Session ${res.id} dispatched to ${providerName(res.target_provider, 'en')}.`
+        )
+      );
+      onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : t('Falha ao despachar sessão.', 'Failed to dispatch session.'));
+    } finally {
+      setDispatching(false);
     }
   }
 
@@ -719,14 +1128,19 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
         if (subRef.current === 'runs' || curSelId) {
           refreshWorkOrders(true, 30);
         }
-        // M13-08 + R8: Atomically refresh selected work order, steps, AND diagnostics with version guard
-        if (curSelId) {
+        // M13-08 + R8 + R5 + R6: Atomically refresh selected work order, steps, AND diagnostics with version guard.
+        // Never supersede an in-flight initial deep-link/open load (`woInitialLoadRef`) or swallow an
+        // initial-load failure silently when the drawer is not yet open!
+        if (curSelId && woInitialLoadRef.current?.id !== curSelId) {
           const seq = (woDetailSeqRef.current[curSelId] ?? 0) + 1;
           woDetailSeqRef.current[curSelId] = seq;
           api
             .workOrderGet(curSelId)
             .then((res) => {
               if (!res?.work_order || woDetailSeqRef.current[curSelId] !== seq) return;
+              setPinnedSelectedWo((cur) =>
+                selectedWoIdRef.current === res.work_order.id ? res.work_order : cur
+              );
               setWorkOrders((prev) =>
                 prev.map((w) => (w.id === res.work_order.id ? res.work_order : w))
               );
@@ -735,7 +1149,20 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
                 [curSelId]: { steps: res.steps ?? [], diagnostics: res.diagnostics },
               }));
             })
-            .catch(() => {});
+            .catch((err) => {
+              if (woDetailSeqRef.current[curSelId] !== seq) return;
+              if (
+                pinnedSelectedWoRef.current?.id !== curSelId &&
+                !workOrdersRef.current.some((w) => w.id === curSelId)
+              ) {
+                setSelectedWoId((cur) => (cur === curSelId ? null : cur));
+                onToast(
+                  err instanceof Error
+                    ? err.message
+                    : t('Não foi possível carregar essa execução.', 'Could not load that run.')
+                );
+              }
+            });
         }
       }, 350);
     };
@@ -756,39 +1183,81 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
     return topology.providers.find((p) => p.provider === inspectedProvider) ?? null;
   }, [inspectedProvider, topology]);
 
-  async function loadNotes(repo?: string) {
-    try {
-      const r = await api.notesList(repo?.trim() || undefined);
-      setNotes(r.items);
-    } catch {
+  // R2-P1-11 + R3-P1-07 + R3-P1-08: Monotonic sequence guard + fail-closed error handling (never marks
+  // a missing/failed repo as loaded, never lets a delayed Save/Delete from A clobber B's view/editor!).
+  async function loadNotes(repo?: string, clearEditor = true) {
+    const targetRepo = (repo ?? '').trim();
+    const seq = ++notesSeqRef.current;
+    setNotesError(null);
+    if (clearEditor) {
+      setLoadedNotesRepo(null);
       setNotes([]);
+      setEditNoteName('');
+      setEditNoteContent('');
+      setEditNoteRepo('');
+    }
+    try {
+      const r = await api.notesList(targetRepo || undefined);
+      if (seq !== notesSeqRef.current) return;
+      setLoadedNotesRepo(targetRepo);
+      setEditNoteRepo(targetRepo);
+      setNotes(r.items);
+      setNotesError(null);
+    } catch (err) {
+      if (seq !== notesSeqRef.current) return;
+      setLoadedNotesRepo(null);
+      setEditNoteRepo('');
+      setNotes([]);
+      setNotesError(
+        err instanceof Error
+          ? err.message
+          : t('Não foi possível abrir as notas desta pasta.', 'Could not open notes for this repository.')
+      );
     }
   }
 
+  // P2-12 + R2-P1-11: Honor active global projectScope & isolate editor per repository
   function openNotesDrawer() {
-    const defaultRepo = activeMission?.mission.repo_path || notesRepo;
+    const defaultRepo = projectScope?.repoPath || activeMission?.mission.repo_path || notesRepo;
     setNotesRepo(defaultRepo);
+    activeNotesRepoRef.current = defaultRepo.trim();
     setNotesDrawer(true);
-    loadNotes(defaultRepo);
+    void loadNotes(defaultRepo, true);
   }
 
   async function handleSaveNote(e: React.FormEvent) {
     e.preventDefault();
     if (!editNoteName.trim()) return;
+    if (loadedNotesRepo === null || notesRepo.trim() !== loadedNotesRepo) {
+      onToast(
+        t(
+          'Clique em Abrir para carregar uma pasta válida antes de salvar.',
+          'Click Open to load a valid repository before saving.'
+        )
+      );
+      return;
+    }
+    const targetRepo = loadedNotesRepo;
+    const startSeq = notesSeqRef.current;
+    const noteName = editNoteName.trim();
+    const noteBody = editNoteContent;
     setBusy('note');
     try {
       await api.noteSave({
-        repo_path: notesRepo.trim() || undefined,
-        name: editNoteName.trim(),
-        content: editNoteContent,
+        repo_path: targetRepo || undefined,
+        name: noteName,
+        content: noteBody,
       });
       onToast(
         t(
-          `Nota ${editNoteName.trim()}.md salva em disco.`,
-          `Saved ${editNoteName.trim()}.md to disk.`
+          `Nota ${noteName}.md salva em disco.`,
+          `Saved ${noteName}.md to disk.`
         )
       );
-      await loadNotes(notesRepo);
+      // R3-P1-07: Only refresh list if user hasn't navigated to a different repo while Save was in flight!
+      if (notesSeqRef.current === startSeq && activeNotesRepoRef.current === targetRepo) {
+        await loadNotes(targetRepo, false);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : t('Erro ao salvar nota.', 'Failed to save note.'));
     } finally {
@@ -994,9 +1463,19 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
     const _opId = ++woOpRef.current;
     void _opId;
     const targetId = wo.id;
+    // R3-P1-06: Invalidate any in-flight `workOrderGet` read BEFORE & AFTER Apply so an older
+    // read can never overwrite the newly applied status in `workOrders` or `pinnedSelectedWo`!
+    woDetailSeqRef.current[targetId] = (woDetailSeqRef.current[targetId] ?? 0) + 1;
     setWoPendingById((prev) => ({ ...prev, [targetId]: 'apply' }));
     try {
       const updated = await api.workOrderApply(targetId);
+      woDetailSeqRef.current[targetId] = (woDetailSeqRef.current[targetId] ?? 0) + 1;
+      if (woInitialLoadRef.current?.id === targetId) {
+        woInitialLoadRef.current = null;
+      }
+      setPinnedSelectedWo((cur) =>
+        selectedWoIdRef.current === updated.id || cur?.id === updated.id ? updated : cur
+      );
       setWorkOrders((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
       // H12-07: Never recommend destructive `git checkout -- .` which discards unrelated dirty work!
       onToast(
@@ -1033,9 +1512,18 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
     void _opId;
     const targetId = wo.id;
     const targetLabel = providerName(target, locale);
+    // R3-P1-06: Invalidate any in-flight `workOrderGet` read BEFORE & AFTER Escalate!
+    woDetailSeqRef.current[targetId] = (woDetailSeqRef.current[targetId] ?? 0) + 1;
     setWoPendingById((prev) => ({ ...prev, [targetId]: 'send' }));
     try {
       const updated = await api.workOrderEscalate(targetId, target);
+      woDetailSeqRef.current[targetId] = (woDetailSeqRef.current[targetId] ?? 0) + 1;
+      if (woInitialLoadRef.current?.id === targetId) {
+        woInitialLoadRef.current = null;
+      }
+      setPinnedSelectedWo((cur) =>
+        selectedWoIdRef.current === updated.id || cur?.id === updated.id ? updated : cur
+      );
       setWorkOrders((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
       onToast(t(`Enviado para ${targetLabel}.`, `Sent to ${targetLabel}.`));
       onRefresh();
@@ -1163,16 +1651,26 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
             {t('Veja como suas IAs passam trabalho entre si.', 'See how your AIs pass work to each other.')}
           </p>
         </div>
-        <button
-          type="button"
-          className="eq-btn primary sm"
-          onClick={() => {
-            setSelectedTpl(null);
-            setPartiturasOpen(true);
-          }}
-        >
-          <Plus size={13} aria-hidden="true" /> {t('Nova missão', 'New mission')}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {onOpenMemory && (
+            <button type="button" className="eq-btn ghost sm" onClick={onOpenMemory}>
+              <Brain size={13} aria-hidden="true" /> {t('Notas', 'Notes')}
+            </button>
+          )}
+          <button type="button" className="eq-btn soft sm" onClick={openDispatchComposer}>
+            <Send size={13} aria-hidden="true" /> {t('Despachar sessão', 'Dispatch session')}
+          </button>
+          <button
+            type="button"
+            className="eq-btn primary sm"
+            onClick={() => {
+              setSelectedTpl(null);
+              setPartiturasOpen(true);
+            }}
+          >
+            <Plus size={13} aria-hidden="true" /> {t('Nova missão', 'New mission')}
+          </button>
+        </div>
       </div>
 
       {/* 3 Short Sub-tabs (zero counts so 390px never clips) */}
@@ -2361,6 +2859,12 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
           {(() => {
             const q = runSearch.trim().toLowerCase();
             const visibleWorkOrders = workOrders.filter((wo) => {
+              if (projectScope) {
+                const repoTail = wo.repo_path ? wo.repo_path.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() : null;
+                if (!matchesProjectScope({ repoPath: wo.repo_path, project: repoTail }, projectScope)) {
+                  return false;
+                }
+              }
               if (runBucketFilter && classifyWorkOrderFailureBucket(wo) !== runBucketFilter) {
                 return false;
               }
@@ -2475,92 +2979,350 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
         </div>
       )}
 
-      {/* SUB 3: AUTOMATIONS (Scheduled Routines + Relay & Watchdog as second section) */}
-      {sub === 'automations' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-          <div className="st-panel">
-            <div className="st-row">
-              <div className="st-row-left">
-                <div>
-                  <div className="st-row-title">{t('Rotinas agendadas', 'Scheduled routines')}</div>
-                  <div className="st-row-sub">
-                    {t(
-                      'Automações rodando por script ou GPU local antes de acionar modelos pagos.',
-                      'Automations running via scripts or local GPU before invoking paid models.'
-                    )}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="eq-btn soft sm"
-                onClick={async () => {
-                  const res = await api.tasksImport();
-                  onToast(
-                    t(
-                      `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} do Claude/Codex.`,
-                      `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} from Claude/Codex.`
-                    )
-                  );
-                  await loadAll();
-                }}
-              >
-                {t('Importar do Claude/Codex', 'Import from Claude/Codex')}
-              </button>
-            </div>
-            {tasks.length === 0 ? (
-              <div className="eq-empty">{t('Nenhuma rotina cadastrada ainda.', 'No scheduled routines yet.')}</div>
-            ) : (
-              tasks.map((task) => (
-                <div key={task.id} className="st-row">
-                  <div className="st-row-left">
-                    <button
-                      type="button"
-                      className={`eq-switch ${task.enabled ? 'on' : ''}`}
-                      aria-label={t(`Alternar ${task.name}`, `Toggle ${task.name}`)}
-                      onClick={async () => {
-                        await api.taskToggle(task.id, !task.enabled);
-                        await loadAll();
-                      }}
-                    />
-                    <div style={{ minWidth: 0 }}>
-                      <div className="st-row-title">{task.name}</div>
-                      <div className="st-row-sub">
-                        {fmtCronHuman(task.schedule, locale)} · {providerName(task.provider, locale)}
-                        {task.last_status ? ` · ${t('último', 'last')}: ${task.last_status}` : ''}
-                      </div>
+      {/* SUB 3: AUTOMATIONS (Full CRUD + Inline Failure Reasons + Run Logs + Relay & Watchdog) */}
+      {sub === 'automations' && (() => {
+        const visibleTasks = projectScope
+          ? tasks.filter((tk) => {
+              if (!tk.repo_path) return true;
+              const repoTail = tk.repo_path.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() ?? null;
+              return matchesProjectScope({ repoPath: tk.repo_path, project: repoTail }, projectScope);
+            })
+          : tasks;
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div className="st-panel">
+              <div className="st-row" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <div className="st-row-left">
+                  <div>
+                    <div className="st-row-title">{t('Rotinas agendadas', 'Scheduled routines')}</div>
+                    <div className="st-row-sub">
+                      {t(
+                        'Automações rodando por script ou GPU local antes de acionar modelos pagos.',
+                        'Automations running via scripts or local GPU before invoking paid models.'
+                      )}
                     </div>
                   </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="eq-btn soft sm"
                     onClick={async () => {
-                      await api.taskRun(task.id);
-                      onToast(t(`Rotina "${task.name}" iniciada.`, `Routine "${task.name}" started.`));
-                      await loadAll();
+                      const res = await api.tasksImport();
+                      onToast(
+                        t(
+                          `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} do Claude/Codex.`,
+                          `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} from Claude/Codex.`
+                        )
+                      );
+                      invalidateCachedPrefix('tasks');
+                      await loadAll(true);
                     }}
                   >
-                    <Play size={12} aria-hidden="true" /> {t('Rodar', 'Run')}
+                    {t('Importar do Claude/Codex', 'Import from Claude/Codex')}
+                  </button>
+                  <button
+                    type="button"
+                    className="eq-btn primary sm"
+                    onClick={() => openRoutineModal()}
+                  >
+                    <Plus size={12} aria-hidden="true" /> {t('Nova rotina', 'New routine')}
                   </button>
                 </div>
-              ))
-            )}
-          </div>
+              </div>
+              {visibleTasks.length === 0 ? (
+                <div className="eq-empty">
+                  {projectScope
+                    ? t(`Nenhuma rotina agendada para ${projectScope.name}.`, `No scheduled routines for ${projectScope.name}.`)
+                    : t('Nenhuma rotina cadastrada ainda.', 'No scheduled routines yet.')}
+                </div>
+              ) : (
+                visibleTasks.map((task) => {
+                  const isFailed = task.last_status === 'failed' || task.last_status === 'error';
+                  // R2-P2-04 + R3-P2-04: Merge dedicated per-task history WITH overview runs by ID,
+                  // preferring the fresher/terminal snapshot so an older overview `running` row
+                  // can NEVER overwrite a completed `failed`/`succeeded` row!
+                  const pickFresherRun = (a: TaskRun, b: TaskRun): TaskRun => {
+                    const aDone = a.status !== 'running' || Boolean(a.finished_at);
+                    const bDone = b.status !== 'running' || Boolean(b.finished_at);
+                    if (aDone !== bDone) return bDone ? b : a;
+                    const aFin = a.finished_at || '';
+                    const bFin = b.finished_at || '';
+                    if (aFin !== bFin) return bFin > aFin ? b : a;
+                    if ((b.output?.length ?? 0) !== (a.output?.length ?? 0)) {
+                      return (b.output?.length ?? 0) > (a.output?.length ?? 0) ? b : a;
+                    }
+                    return b.duration_ms >= a.duration_ms ? b : a;
+                  };
+                  const mergedRunMap = new Map<string, TaskRun>();
+                  for (const r of taskRunsById[task.id] ?? []) mergedRunMap.set(r.id, r);
+                  for (const r of taskRuns) {
+                    if (r.task_id !== task.id) continue;
+                    const prev = mergedRunMap.get(r.id);
+                    mergedRunMap.set(r.id, prev ? pickFresherRun(prev, r) : r);
+                  }
+                  const runsForTask = Array.from(mergedRunMap.values()).sort((a, b) =>
+                    (b.started_at || '').localeCompare(a.started_at || '')
+                  );
+                  const failureLine = isFailed ? extractTaskFailureReason(runsForTask, task.id) : null;
+                  const logsOpen = expandedTaskLogsId === task.id;
+                  const isRunningThis = runningTaskIds.has(task.id);
+                  return (
+                    <div key={task.id} style={{ borderTop: '1px solid var(--eq-line)' }}>
+                      <div className="st-row" style={{ borderTop: 'none', flexWrap: 'wrap', gap: 10 }}>
+                        <div className="st-row-left" style={{ flex: '1 1 260px', minWidth: 0 }}>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={task.enabled}
+                            className={`eq-switch ${task.enabled ? 'on' : ''}`}
+                            aria-label={t(`Alternar ${task.name}`, `Toggle ${task.name}`)}
+                            onClick={async () => {
+                              await api.taskToggle(task.id, !task.enabled);
+                              invalidateCachedPrefix('tasks');
+                              await loadAll(true);
+                            }}
+                          />
+                          <div style={{ minWidth: 0 }}>
+                            <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span>{task.name}</span>
+                              {task.last_status && (
+                                <span
+                                  className={`eq-pill ${
+                                    isFailed ? 'red' : task.last_status === 'ok' || task.last_status === 'succeeded' ? 'green' : 'gray'
+                                  }`}
+                                  style={{ fontSize: 10 }}
+                                >
+                                  {task.last_status}
+                                </span>
+                              )}
+                            </div>
+                            <div className="st-row-sub">
+                              {fmtCronHuman(task.schedule, locale)} · {providerName(task.provider, locale)}
+                              {task.escalate_provider ? ` → ${providerName(task.escalate_provider, locale)}` : ''}
+                              {task.last_run_at ? ` · ${fmtTime(task.last_run_at)}` : ''}
+                            </div>
+                            {isFailed && (
+                              <div
+                                style={{
+                                  marginTop: 4,
+                                  fontSize: 11.5,
+                                  color: 'var(--eq-red)',
+                                  lineHeight: 1.35,
+                                  wordBreak: 'break-word',
+                                }}
+                              >
+                                {failureLine ||
+                                  t(
+                                    'A última execução falhou — clique em Logs para inspecionar a saída.',
+                                    'Last run failed — click Logs to inspect output.'
+                                  )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="eq-btn ghost sm"
+                            aria-expanded={logsOpen}
+                            onClick={() => {
+                              if (logsOpen) {
+                                setExpandedTaskLogsId(null);
+                              } else {
+                                setExpandedTaskLogsId(task.id);
+                                // P2-10: Fetch dedicated per-routine run history so busy routines never hide older logs
+                                setTaskRunsLoadingId(task.id);
+                                api
+                                  .taskRuns(task.id, 20)
+                                  .then((res) => {
+                                    setTaskRunsById((prev) => ({ ...prev, [task.id]: res.runs ?? [] }));
+                                  })
+                                  .catch(() => {})
+                                  .finally(() => {
+                                    setTaskRunsLoadingId((cur) => (cur === task.id ? null : cur));
+                                  });
+                              }
+                            }}
+                          >
+                            <Terminal size={12} aria-hidden="true" />{' '}
+                            {t('Logs', 'Logs')}
+                            {runsForTask.length > 0 ? ` (${runsForTask.length})` : ''}
+                          </button>
+                          <button
+                            type="button"
+                            className="eq-btn ghost sm"
+                            aria-label={t(`Editar ${task.name}`, `Edit ${task.name}`)}
+                            onClick={() => openRoutineModal(task)}
+                          >
+                            <Pencil size={12} aria-hidden="true" /> {t('Editar', 'Edit')}
+                          </button>
+                          <button
+                            type="button"
+                            className="eq-btn soft sm"
+                            disabled={isRunningThis}
+                            onClick={async () => {
+                              if (runningTaskIds.has(task.id)) return;
+                              setRunningTaskIds((prev) => new Set(prev).add(task.id));
+                              try {
+                                await api.taskRun(task.id);
+                                onToast(t(`Rotina "${task.name}" executada.`, `Routine "${task.name}" finished.`));
+                                invalidateCachedPrefix('tasks');
+                                await loadAll(true);
+                                const perTask = await api.taskRuns(task.id, 20).catch(() => null);
+                                if (perTask) {
+                                  setTaskRunsById((prev) => ({ ...prev, [task.id]: perTask.runs ?? [] }));
+                                }
+                                setExpandedTaskLogsId(task.id);
+                              } catch (err) {
+                                onToast(err instanceof Error ? err.message : t('Falha ao rodar rotina.', 'Routine run failed.'));
+                              } finally {
+                                setRunningTaskIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(task.id);
+                                  return next;
+                                });
+                              }
+                            }}
+                          >
+                            <Play size={12} aria-hidden="true" />{' '}
+                            {isRunningThis ? t('Rodando…', 'Running…') : t('Rodar', 'Run')}
+                          </button>
+                          {confirmDeleteTaskId === task.id ? (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <button
+                                type="button"
+                                className="eq-btn danger sm"
+                                onClick={async () => {
+                                  try {
+                                    await api.taskDelete(task.id);
+                                    setConfirmDeleteTaskId(null);
+                                    onToast(t('Rotina removida.', 'Routine deleted.'));
+                                    invalidateCachedPrefix('tasks');
+                                    await loadAll(true);
+                                  } catch (err) {
+                                    onToast(err instanceof Error ? err.message : t('Erro ao remover rotina.', 'Failed to delete routine.'));
+                                  }
+                                }}
+                              >
+                                {t('Confirmar', 'Delete')}
+                              </button>
+                              <button
+                                ref={confirmDeleteCancelRef}
+                                type="button"
+                                className="eq-btn ghost sm"
+                                onClick={() => setConfirmDeleteTaskId(null)}
+                              >
+                                {t('Cancelar', 'Cancel')}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="st-icon-btn"
+                              aria-label={t(`Remover ${task.name}`, `Delete ${task.name}`)}
+                              onClick={() => setConfirmDeleteTaskId(task.id)}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
 
-          <MasterRelayPanel
-            refreshTick={refreshTick}
-            defaultRepos={Array.from(
-              new Map(
-                (topology?.providers ?? [])
-                  .flatMap((p) => p.sessions)
-                  .filter((s) => s.repo_path)
-                  .map((s) => [s.repo_path!, { name: s.project, path: s.repo_path! }])
-              ).values()
-            )}
-            onToast={onToast}
-          />
-        </div>
-      )}
+                      {logsOpen && (
+                        <div
+                          style={{
+                            padding: '10px 16px 14px',
+                            background: 'var(--eq-canvas)',
+                            borderTop: '1px solid var(--eq-line)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--eq-ink-2)' }}>
+                            {t('Histórico recente de execuções', 'Recent run logs')}
+                          </div>
+                          {taskRunsLoadingId === task.id && runsForTask.length === 0 ? (
+                            <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                              {t('Carregando histórico…', 'Loading run history…')}
+                            </div>
+                          ) : runsForTask.length === 0 ? (
+                            <div style={{ fontSize: 12, color: 'var(--eq-ink-3)' }}>
+                              {t('Nenhuma execução registrada ainda — clique em Rodar para testar agora.', 'No runs recorded yet — click Run to test now.')}
+                            </div>
+                          ) : (
+                            runsForTask.slice(0, 6).map((run) => {
+                              const runErr = run.status === 'failed' || run.status === 'error';
+                              return (
+                                <div
+                                  key={run.id}
+                                  style={{
+                                    padding: '8px 10px',
+                                    borderRadius: 8,
+                                    background: 'var(--eq-card)',
+                                    border: `1px solid ${runErr ? 'var(--eq-fail-line)' : 'var(--eq-line)'}`,
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                      <span className={`eq-pill ${runErr ? 'red' : 'green'}`} style={{ fontSize: 10 }}>
+                                        {run.status}
+                                      </span>
+                                      <span style={{ fontWeight: 500 }}>{providerName(run.provider_used, locale)}</span>
+                                      <span style={{ color: 'var(--eq-ink-3)' }}>
+                                        · {fmtRunDuration(run.duration_ms, isEn)}
+                                      </span>
+                                      {run.frontier_tokens_saved > 0 && (
+                                        <span style={{ color: 'var(--eq-ok)' }}>
+                                          · ~{fmtTokens(run.frontier_tokens_saved)} {t('poupados', 'saved')}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span style={{ color: 'var(--eq-ink-3)', fontSize: 11 }}>
+                                      {fmtTime(run.started_at)}
+                                    </span>
+                                  </div>
+                                  {run.output?.trim() && (
+                                    <pre
+                                      className="mono"
+                                      style={{
+                                        margin: '6px 0 0',
+                                        padding: '7px 9px',
+                                        borderRadius: 6,
+                                        background: 'var(--eq-subtle)',
+                                        fontSize: 11,
+                                        maxHeight: 140,
+                                        overflow: 'auto',
+                                        whiteSpace: 'pre-wrap',
+                                        wordBreak: 'break-word',
+                                        color: runErr ? 'var(--eq-red)' : 'var(--eq-ink-2)',
+                                      }}
+                                    >
+                                      {run.output.trim().slice(0, 1200)}
+                                    </pre>
+                                  )}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <MasterRelayPanel
+              refreshTick={refreshTick}
+              defaultRepos={availableRepos}
+              hideHeaderDispatchButton={true}
+              onToast={onToast}
+            />
+          </div>
+        );
+      })()}
 
       {/* DRAWER: SHARED BETWEEN YOUR AIs (Opened by clicking Equinox Hub node) */}
       <Overlay
@@ -2709,12 +3471,10 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
                             await navigator.clipboard.writeText(text);
                             onToast(t('Prompt de retomada copiado.', 'Resume prompt copied.'));
                           } catch {
-                            onToast(
-                              t(
-                                'O navegador bloqueou a cópia automática.',
-                                'Browser blocked automatic clipboard copy.'
-                              )
-                            );
+                            setCopyFallback({
+                              title: t('Copiar prompt de retomada', 'Copy resume prompt'),
+                              text,
+                            });
                           }
                         }}
                       >
@@ -3341,7 +4101,10 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
                         await navigator.clipboard.writeText(lines.join('\n'));
                         onToast(t('Diagnóstico copiado.', 'Diagnostic copied.'));
                       } catch {
-                        onToast(t('Não foi possível copiar.', 'Could not copy to clipboard.'));
+                        setCopyFallback({
+                          title: t('Copiar diagnóstico', 'Copy diagnostic'),
+                          text: lines.join('\n'),
+                        });
                       }
                     };
                     return (
@@ -4020,14 +4783,28 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
               )}
             </div>
           </div>
-          <button
-            type="button"
-            className="st-icon-btn"
-            aria-label={t('Fechar', 'Close')}
-            onClick={() => setNotesDrawer(false)}
-          >
-            <X size={14} aria-hidden="true" />
-          </button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {onOpenMemory && (
+              <button
+                type="button"
+                className="eq-btn ghost sm"
+                onClick={() => {
+                  setNotesDrawer(false);
+                  onOpenMemory();
+                }}
+              >
+                <Brain size={12} aria-hidden="true" /> {t('Memória compartilhada', 'Shared Memory')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="st-icon-btn"
+              aria-label={t('Fechar', 'Close')}
+              onClick={() => setNotesDrawer(false)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
         </div>
         <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -4045,6 +4822,22 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
             </button>
           </div>
 
+          {notesError && (
+            <div
+              role="alert"
+              style={{
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: '1px solid var(--eq-fail-line)',
+                background: 'rgba(220, 38, 38, 0.08)',
+                color: 'var(--eq-red)',
+                fontSize: 12,
+              }}
+            >
+              {notesError}
+            </div>
+          )}
+
           {notes.length > 0 && (
             <div className="st-panel">
               {notes.map((n) => (
@@ -4056,12 +4849,14 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
                   onClick={() => {
                     setEditNoteName(n.name.replace(/\.md$/, ''));
                     setEditNoteContent(n.content);
+                    setEditNoteRepo(loadedNotesRepo ?? '');
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       setEditNoteName(n.name.replace(/\.md$/, ''));
                       setEditNoteContent(n.content);
+                      setEditNoteRepo(loadedNotesRepo ?? '');
                     }
                   }}
                 >
@@ -4087,8 +4882,19 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
                     aria-label={t('Excluir nota', 'Delete note')}
                     onClick={async (e) => {
                       e.stopPropagation();
-                      await api.noteDelete(n.name, notesRepo.trim() || undefined);
-                      await loadNotes(notesRepo);
+                      if (loadedNotesRepo === null) return;
+                      const ownerRepo = loadedNotesRepo;
+                      const startSeq = notesSeqRef.current;
+                      try {
+                        await api.noteDelete(n.name, ownerRepo || undefined);
+                        // R3-P1-07: Only refresh if user is STILL viewing the same loaded repo (never erase repo B's editor!)
+                        if (notesSeqRef.current === startSeq && activeNotesRepoRef.current === ownerRepo) {
+                          const deletingEdited = editNoteName.trim() === n.name.replace(/\.md$/, '');
+                          await loadNotes(ownerRepo, deletingEdited);
+                        }
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Erro ao excluir nota.', 'Failed to delete note.'));
+                      }
                     }}
                   >
                     <Trash2 size={13} aria-hidden="true" />
@@ -4099,7 +4905,10 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
           )}
 
           <form onSubmit={handleSaveNote} className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="st-section-label">{t('Editor Markdown', 'Markdown Editor')}</div>
+            <div className="st-section-label">
+              {t('Editor Markdown', 'Markdown Editor')}
+              {editNoteRepo ? ` · ${editNoteRepo}` : ''}
+            </div>
             <input
               className="eq-input mono"
               placeholder={t('nome-da-nota (gera .md automaticamente)', 'note-name (.md appended automatically)')}
@@ -4755,6 +5564,455 @@ export function FlowView({ refreshTick, setup: setupProp, coordIntent, onClearCo
                   </div>
                 </div>
               )}
+            </div>
+          </>
+        )}
+      </Overlay>
+
+      {/* Cycle 3: Promoted Dispatch Session Modal (accessible directly from Flow header & Ctrl+K) */}
+      <Overlay
+        open={dispatchOpen}
+        onClose={() => setDispatchOpen(false)}
+        variant="modal"
+        ariaLabel={t('Despachar sessão de IA', 'Dispatch AI session')}
+        style={{ maxWidth: 540 }}
+      >
+        <div className="st-drawer-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Send size={14} aria-hidden="true" />
+            <h3 className="st-drawer-title">{t('Despachar nova sessão', 'Dispatch new session')}</h3>
+          </div>
+          <button
+            type="button"
+            className="st-icon-btn"
+            aria-label={t('Fechar', 'Close')}
+            onClick={() => setDispatchOpen(false)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <form
+          className="st-modal-body"
+          onSubmit={handleDispatchSession}
+          style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}
+        >
+          <div className="eq-grid-2-resp" style={{ display: 'grid', gap: 8 }}>
+            <div>
+              <label htmlFor="eq-dp-target" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                {t('IA de destino', 'Target AI')}
+              </label>
+              <select
+                id="eq-dp-target"
+                className="eq-input"
+                value={dpTarget}
+                onChange={(e) => {
+                  const next = e.target.value as 'gemini' | 'codex' | 'claude' | 'local';
+                  setDpTarget(next);
+                  setDpModel(
+                    next === 'gemini'
+                      ? 'gemini-4-neon-xhigh'
+                      : next === 'codex'
+                        ? 'gpt-6.3-astra'
+                        : next === 'claude'
+                          ? 'sonnet'
+                          : ''
+                  );
+                }}
+              >
+                {([
+                  ['codex', 'Codex'],
+                  ['claude', 'Claude'],
+                  ['gemini', 'Antigravity'],
+                  ['local', t('GPU Local ($0)', 'Local GPU ($0)')],
+                ] as const).map(([pid, lbl]) => {
+                  const eligible = isDispatchProviderEligible(pid);
+                  const snap = pid !== 'local' ? resolveProviderQuotaSnapshot(pid, adaptive, topology) : null;
+                  const qOut = Boolean(snap && isProviderQuotaExhausted(snap));
+                  const conn =
+                    pid === 'local'
+                      ? true
+                      : pid === 'codex'
+                        ? setup?.codex_connected === true
+                        : pid === 'claude'
+                          ? setup?.claude_connected === true
+                          : setup?.gemini_connected === true;
+                  return (
+                    <option key={pid} value={pid} disabled={!eligible}>
+                      {lbl}
+                      {!eligible
+                        ? !setup
+                          ? t(' (verificando…)', ' (checking…)')
+                          : !conn
+                            ? t(' (desconectado)', ' (not connected)')
+                            : qOut
+                              ? t(' (limite semanal)', ' (at weekly limit)')
+                              : t(' (aguardando limites…)', ' (checking limits…)')
+                        : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="eq-dp-model" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                {t('Modelo (opcional)', 'Model (optional)')}
+              </label>
+              <input
+                id="eq-dp-model"
+                className="eq-input mono"
+                value={dpModel}
+                onChange={(e) => setDpModel(e.target.value)}
+                placeholder={dpTarget === 'local' ? t('Padrão da GPU local', 'Active local GPU model') : 'gpt-6.3-astra'}
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="eq-dp-repo" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+              {t('Pasta do repositório', 'Repository path')}
+            </label>
+            <input
+              id="eq-dp-repo"
+              className="eq-input mono"
+              list="eq-dispatch-repos"
+              value={dpRepo}
+              onChange={(e) => setDpRepo(e.target.value)}
+              placeholder="d:\Dev\outfight\Equinox"
+              required
+            />
+            {availableRepos.length > 0 && (
+              <datalist id="eq-dispatch-repos">
+                {availableRepos.map((r) => (
+                  <option key={r.path} value={r.path}>{r.name}</option>
+                ))}
+              </datalist>
+            )}
+          </div>
+
+          <div>
+            <label htmlFor="eq-dp-title" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+              {t('Título curto da tarefa', 'Short task title')}
+            </label>
+            <input
+              id="eq-dp-title"
+              className="eq-input"
+              data-autofocus
+              value={dpTitle}
+              onChange={(e) => setDpTitle(e.target.value)}
+              placeholder={t('Ex.: Revisar fluxo de checkout', 'e.g. Review checkout flow')}
+              required
+            />
+          </div>
+
+          <div>
+            <label htmlFor="eq-dp-prompt" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+              {t('Instruções', 'Instructions')}
+            </label>
+            <textarea
+              id="eq-dp-prompt"
+              className="eq-textarea"
+              value={dpPrompt}
+              onChange={(e) => setDpPrompt(e.target.value)}
+              placeholder={t('O que a IA deve executar nesta sessão…', 'What this AI session should accomplish…')}
+              required
+            />
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--eq-ink-2)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={dpKeepListening}
+              onChange={(e) => setDpKeepListening(e.target.checked)}
+            />
+            <span>{t('Manter sessão ouvindo o Equinox após concluir', 'Keep session connected to Equinox after finishing')}</span>
+          </label>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="eq-btn soft" onClick={() => setDispatchOpen(false)}>
+              {t('Cancelar', 'Cancel')}
+            </button>
+            <button type="submit" className="eq-btn primary" disabled={dispatching}>
+              <Send size={12} aria-hidden="true" />{' '}
+              {dispatching ? t('Despachando…', 'Dispatching…') : t('Despachar agora', 'Dispatch now')}
+            </button>
+          </div>
+        </form>
+      </Overlay>
+
+      {/* Cycle 3: Create / Edit Scheduled Routine Modal */}
+      <Overlay
+        open={routineModalOpen}
+        onClose={() => setRoutineModalOpen(false)}
+        variant="modal"
+        ariaLabel={editingTaskId ? t('Editar rotina', 'Edit routine') : t('Nova rotina agendada', 'New scheduled routine')}
+        style={{ maxWidth: 540 }}
+      >
+        <div className="st-drawer-head">
+          <h3 className="st-drawer-title">
+            {editingTaskId ? t('Editar rotina', 'Edit routine') : t('Nova rotina agendada', 'New scheduled routine')}
+          </h3>
+          <button
+            type="button"
+            className="st-icon-btn"
+            aria-label={t('Fechar', 'Close')}
+            onClick={() => setRoutineModalOpen(false)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <form
+          className="st-modal-body"
+          onSubmit={handleSaveRoutine}
+          style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}
+        >
+          <input
+            className="eq-input"
+            data-autofocus
+            placeholder={t('Nome da rotina (ex.: Checar testes todo dia)', 'Routine name (e.g. Daily test check)')}
+            value={rtName}
+            onChange={(e) => setRtName(e.target.value)}
+            required
+          />
+          {!editingTaskId && (
+            <input
+              className="eq-input"
+              placeholder={t('Descrição curta (opcional)', 'Short description (optional)')}
+              value={rtDesc}
+              onChange={(e) => setRtDesc(e.target.value)}
+            />
+          )}
+
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <label htmlFor="eq-rt-schedule" style={{ fontSize: 11.5, color: 'var(--eq-ink-2)' }}>
+                {t('Frequência (cron)', 'Schedule (cron)')}
+              </label>
+              <span style={{ fontSize: 11, color: 'var(--eq-ink-3)' }}>
+                {fmtCronHuman(rtSchedule, locale)}
+              </span>
+            </div>
+            <input
+              id="eq-rt-schedule"
+              className="eq-input mono"
+              value={rtSchedule}
+              onChange={(e) => setRtSchedule(e.target.value)}
+              placeholder="0 9 * * *"
+              required
+            />
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 6 }}>
+              {([
+                ['*/30 * * * *', t('A cada 30m', 'Every 30m')],
+                ['0 * * * *', t('A cada hora', 'Hourly')],
+                ['0 9 * * *', t('Diário 09:00', 'Daily 09:00')],
+                ['30 8 * * 1-5', t('Dias úteis 08:30', 'Weekdays 08:30')],
+              ] as const).map(([expr, lbl]) => (
+                <button
+                  key={expr}
+                  type="button"
+                  className={`eq-btn sm ${rtSchedule === expr ? 'primary' : 'soft'}`}
+                  onClick={() => setRtSchedule(expr)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="eq-grid-2-resp" style={{ display: 'grid', gap: 8 }}>
+            <div>
+              <label htmlFor="eq-rt-tier" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                {t('Modo', 'Mode')}
+              </label>
+              <select
+                id="eq-rt-tier"
+                className="eq-input"
+                value={rtTier}
+                onChange={(e) => {
+                  const nextTier = e.target.value as 't0_script' | 't1_local' | 't2_hybrid' | 't3_frontier';
+                  setRtTier(nextTier);
+                  if (nextTier === 't0_script') {
+                    setRtProvider('script');
+                    if (rtEscalate === 'none') setRtEscalate('');
+                  } else if (nextTier === 't1_local' || nextTier === 't2_hybrid') {
+                    setRtProvider('local');
+                  } else if (rtProvider === 'script' || rtProvider === 'local') {
+                    setRtProvider('codex');
+                  }
+                }}
+              >
+                <option value="t0_script">{t('Script (grátis)', 'Script (free)')}</option>
+                <option value="t1_local">{t('GPU local ($0)', 'Local GPU ($0)')}</option>
+                <option value="t2_hybrid">{t('Híbrido (GPU → Nuvem)', 'Hybrid (GPU → Cloud)')}</option>
+                <option value="t3_frontier">{t('IA na nuvem', 'Cloud AI')}</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="eq-rt-notify" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                {t('Notificar', 'Notify')}
+              </label>
+              <select
+                id="eq-rt-notify"
+                className="eq-input"
+                value={rtNotify}
+                onChange={(e) => setRtNotify(e.target.value as 'always' | 'failed_only')}
+              >
+                <option value="failed_only">{t('Só se falhar', 'Only on failure')}</option>
+                <option value="always">{t('Sempre', 'Always')}</option>
+              </select>
+            </div>
+          </div>
+
+          {rtTier === 't3_frontier' && (
+            <div>
+              <label htmlFor="eq-rt-provider" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                {t('IA na nuvem', 'Cloud AI')}
+              </label>
+              <select
+                id="eq-rt-provider"
+                className="eq-input"
+                value={rtProvider === 'claude' || rtProvider === 'codex' || rtProvider === 'gemini' ? rtProvider : 'codex'}
+                onChange={(e) => setRtProvider(e.target.value as 'codex' | 'claude' | 'gemini')}
+              >
+                <option value="codex">Codex</option>
+                <option value="claude">Claude</option>
+                <option value="gemini">Antigravity</option>
+              </select>
+            </div>
+          )}
+
+          {(rtTier === 't0_script' || rtTier === 't2_hybrid') && (
+            <div>
+              <label htmlFor="eq-rt-escalate" style={{ display: 'block', fontSize: 11.5, color: 'var(--eq-ink-2)', marginBottom: 4 }}>
+                {t('Escalar se falhar (opcional)', 'Escalate on failure (optional)')}
+              </label>
+              <select
+                id="eq-rt-escalate"
+                className="eq-input"
+                value={rtEscalate}
+                onChange={(e) => setRtEscalate(e.target.value)}
+              >
+                {rtTier === 't2_hybrid' ? (
+                  <>
+                    <option value="">{t('Automático (padrão configurado)', 'Auto (configured default)')}</option>
+                    <option value="none">{t('Não escalar (ficar local)', 'Do not escalate (stay local)')}</option>
+                  </>
+                ) : (
+                  <option value="">{t('Não escalar', 'Do not escalate')}</option>
+                )}
+                {rtTier === 't0_script' && <option value="local">{t('GPU local', 'Local GPU')}</option>}
+                <option value="codex">Codex</option>
+                <option value="claude">Claude</option>
+                <option value="gemini">Antigravity</option>
+              </select>
+            </div>
+          )}
+
+          <input
+            className="eq-input mono"
+            placeholder={t('Pasta do projeto (opcional)', 'Project repo path (optional)')}
+            value={rtRepo}
+            onChange={(e) => setRtRepo(e.target.value)}
+          />
+
+          {rtTier === 't0_script' ? (
+            <input
+              className="eq-input mono"
+              placeholder={t('Comando shell (ex.: cargo test --quiet)', 'Shell command (e.g. cargo test --quiet)')}
+              value={rtCommand}
+              onChange={(e) => setRtCommand(e.target.value)}
+              required
+            />
+          ) : (
+            <textarea
+              className="eq-textarea"
+              placeholder={t('Instrução / prompt para a IA analisar…', 'Instruction / prompt for the AI to run…')}
+              value={rtPrompt}
+              onChange={(e) => setRtPrompt(e.target.value)}
+              required
+            />
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="eq-btn soft" onClick={() => setRoutineModalOpen(false)}>
+              {t('Cancelar', 'Cancel')}
+            </button>
+            <button type="submit" className="eq-btn primary" disabled={savingRoutine}>
+              <Check size={12} aria-hidden="true" />{' '}
+              {savingRoutine ? t('Salvando…', 'Saving…') : editingTaskId ? t('Salvar alterações', 'Save changes') : t('Criar rotina', 'Create routine')}
+            </button>
+          </div>
+        </form>
+      </Overlay>
+
+      {/* Cycle 3: Visible Copy Fallback Modal */}
+      <Overlay
+        open={Boolean(copyFallback)}
+        onClose={() => setCopyFallback(null)}
+        variant="modal"
+        ariaLabel={copyFallback?.title || t('Copiar texto', 'Copy text')}
+        style={{ maxWidth: 540 }}
+      >
+        {copyFallback && (
+          <>
+            <div className="st-drawer-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Copy size={14} aria-hidden="true" />
+                <h3 className="st-drawer-title">{copyFallback.title}</h3>
+              </div>
+              <button
+                type="button"
+                className="st-icon-btn"
+                aria-label={t('Fechar', 'Close')}
+                onClick={() => setCopyFallback(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
+                {t(
+                  'O navegador bloqueou a cópia automática. Pressione Ctrl+C (ou ⌘C) para copiar:',
+                  'Your browser blocked automatic clipboard copy. Press Ctrl+C (or ⌘C) to copy:'
+                )}
+              </p>
+              <textarea
+                ref={copyFallbackRef}
+                data-autofocus
+                readOnly
+                className="eq-textarea mono"
+                style={{ minHeight: 160, fontSize: 12 }}
+                value={copyFallback.text}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    copyFallbackRef.current?.focus();
+                    copyFallbackRef.current?.select();
+                  }}
+                >
+                  {t('Selecionar tudo', 'Select all')}
+                </button>
+                <button
+                  type="button"
+                  className="eq-btn primary sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(copyFallback.text);
+                      onToast(t('Copiado!', 'Copied!'));
+                      setCopyFallback(null);
+                    } catch {
+                      copyFallbackRef.current?.focus();
+                      copyFallbackRef.current?.select();
+                      onToast(t('Use Ctrl+C para copiar o texto selecionado.', 'Press Ctrl+C to copy the selected text.'));
+                    }
+                  }}
+                >
+                  <Copy size={12} aria-hidden="true" /> {t('Tentar copiar novamente', 'Try copy again')}
+                </button>
+              </div>
             </div>
           </>
         )}

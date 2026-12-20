@@ -4350,3 +4350,249 @@ export function summarizeRealCurve(
     ? `Sweet spot is L${best.level} (${sizeName}) at ${netFmt} net/task (${best.okPct}% first-pass across ${best.verifiedRuns} verified runs)${satCopy}.`
     : `Ponto ótimo em L${best.level} (${sizeName}) com ${netFmt} líquidos/tarefa (${best.okPct}% na 1ª passagem em ${best.verifiedRuns} jobs verificados)${satCopy}.`;
 }
+
+// ---------- Cycle 3: Global Project Scope, Fuzzy Command Palette & Automation Diagnostics ----------
+
+export interface ProjectScope {
+  key: string;
+  name: string;
+  repoPath: string | null;
+}
+
+/** Canonical repo key preserving POSIX case & literal backslashes while folding Windows drive/UNC/`//?/` paths. */
+export function normalizeRepoKey(path: string | null | undefined): string {
+  const raw = (path || '').trim();
+  if (!raw) return '';
+  const isWindows =
+    /^[A-Za-z]:[\\/]/.test(raw) || /^\\\\/.test(raw) || /^\/\/\?\//.test(raw);
+  if (isWindows) {
+    return raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
+  return raw.replace(/\/+$/, '');
+}
+
+/** Matches a project/session/run/task against the active global ProjectScope with exact key/repo priority. */
+export function matchesProjectScope(
+  target: { projectKey?: string | null; project?: string | null; repoPath?: string | null },
+  scope: ProjectScope | null | undefined
+): boolean {
+  if (!scope) return true;
+  const tKey = (target.projectKey || '').trim();
+  const sKey = (scope.key || '').trim();
+  if (tKey && sKey) {
+    return tKey === sKey;
+  }
+  const tRepo = normalizeRepoKey(target.repoPath);
+  const sRepo = normalizeRepoKey(scope.repoPath);
+  if (tRepo && sRepo) {
+    return tRepo === sRepo;
+  }
+  // If one side has a concrete repoPath and the other has none, only allow name fallback when
+  // the target genuinely lacks both projectKey and repoPath (e.g. aggregated Economics rows).
+  if (tRepo && !sRepo) return false;
+  const tName = (target.project || '').trim().toLowerCase();
+  const sName = (scope.name || '').trim().toLowerCase();
+  return Boolean(tName && sName && tName === sName);
+}
+
+/** Returns the set of lowercased project display names that occur across multiple distinct checkouts. */
+export function buildDuplicateProjectNameSet(
+  projects: Array<{ project: string }>
+): Set<string> {
+  const counts = new Map<string, number>();
+  for (const p of projects) {
+    const k = (p.project || '').trim().toLowerCase();
+    if (!k) continue;
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const dups = new Set<string>();
+  for (const [k, c] of counts) {
+    if (c > 1) dups.add(k);
+  }
+  return dups;
+}
+
+/** Disambiguates duplicate checkout display names using minimal unique path suffix (collision-free even for `/a/work/Alpha` vs `/b/work/Alpha`!). */
+export function buildProjectCheckoutLabelMap(
+  projects: Array<{ key: string; name: string; repoPath?: string | null }>
+): Map<string, string> {
+  const byLowerName = new Map<string, Array<{ key: string; name: string; repoPath?: string | null }>>();
+  for (const p of projects) {
+    const lk = (p.name || '').trim().toLowerCase();
+    const list = byLowerName.get(lk) ?? [];
+    list.push(p);
+    byLowerName.set(lk, list);
+  }
+  const result = new Map<string, string>();
+  for (const group of byLowerName.values()) {
+    if (group.length === 1) {
+      result.set(group[0].key, group[0].name.trim());
+      continue;
+    }
+    const splitParts = (raw: string): string[] => {
+      const isWin = /^[A-Za-z]:[\\/]/.test(raw) || /^\\\\/.test(raw) || /^\/\/\?\//.test(raw);
+      return (isWin ? raw.replace(/\\/g, '/') : raw).split('/').filter(Boolean);
+    };
+    const partsByKey = new Map<string, string[]>();
+    let maxDepth = 2;
+    for (const item of group) {
+      const pts = splitParts((item.repoPath || item.key || '').trim());
+      partsByKey.set(item.key, pts);
+      if (pts.length > maxDepth) maxDepth = pts.length;
+    }
+    let chosen: Map<string, string> | null = null;
+    for (let depth = 2; depth <= maxDepth; depth++) {
+      const attempt = new Map<string, string>();
+      const seen = new Set<string>();
+      let collision = false;
+      for (const item of group) {
+        const pts = partsByKey.get(item.key) ?? [];
+        const suffix = pts.length > 0 ? pts.slice(-depth).join('/') : item.key;
+        const lbl = `${item.name.trim()} (${suffix})`;
+        if (seen.has(lbl)) {
+          collision = true;
+          break;
+        }
+        seen.add(lbl);
+        attempt.set(item.key, lbl);
+      }
+      if (!collision) {
+        chosen = attempt;
+        break;
+      }
+    }
+    for (const item of group) {
+      result.set(
+        item.key,
+        chosen?.get(item.key) ?? `${item.name.trim()} (${(item.repoPath || item.key).trim()})`
+      );
+    }
+  }
+  return result;
+}
+
+/** Disambiguates duplicate checkout display names (single-item helper; prefer `buildProjectCheckoutLabelMap` for full lists). */
+export function formatProjectCheckoutLabel(
+  name: string,
+  repoPath?: string | null,
+  duplicateNames?: Set<string>,
+  projectKey?: string | null
+): string {
+  const cleanName = (name || '').trim();
+  if (!duplicateNames?.has(cleanName.toLowerCase())) return cleanName;
+  const raw = (repoPath || projectKey || '').trim();
+  if (!raw) return cleanName;
+  const isWin = /^[A-Za-z]:[\\/]/.test(raw) || /^\\\\/.test(raw) || /^\/\/\?\//.test(raw);
+  const parts = (isWin ? raw.replace(/\\/g, '/') : raw).split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = parts.slice(-2).join('/');
+    return `${cleanName} (${tail})`;
+  }
+  return `${cleanName} (${raw})`;
+}
+
+/** Resolves the exact ProjectPulse owning a live session: session id first, exact canonical repo second, unique name last. */
+export function findProjectForSession<
+  T extends {
+    project: string;
+    project_key?: string | null;
+    repo_path?: string | null;
+    sessions?: Array<{ id?: string | null; session_id?: string | null }>;
+  },
+>(
+  projects: T[],
+  session: { id?: string | null; session_id?: string | null; repo_path?: string | null; project?: string | null }
+): T | null {
+  const sid = (session.id || session.session_id || '').trim();
+  if (sid) {
+    const byId = projects.find((p) =>
+      (p.sessions || []).some((s) => s.id === sid || s.session_id === sid)
+    );
+    if (byId) return byId;
+  }
+  const sRepo = normalizeRepoKey(session.repo_path);
+  if (sRepo) {
+    const byRepo = projects.find((p) => normalizeRepoKey(p.repo_path) === sRepo);
+    if (byRepo) return byRepo;
+    return null;
+  }
+  const sName = (session.project || '').trim().toLowerCase();
+  if (!sName) return null;
+  const byName = projects.filter((p) => (p.project || '').trim().toLowerCase() === sName);
+  return byName.length === 1 ? byName[0] : null;
+}
+
+/**
+ * Raycast-style fuzzy scorer for Command Palette items.
+ * Returns 0 on no match; higher scores rank exact > prefix > word-boundary > substring > subsequence.
+ */
+export function fuzzyScoreCommand(rawQuery: string, ...fields: Array<string | null | undefined>): number {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return 1;
+  let best = 0;
+  for (let fIdx = 0; fIdx < fields.length; fIdx++) {
+    const raw = (fields[fIdx] || '').trim().toLowerCase();
+    if (!raw) continue;
+    // Slight preference for primary label (fIdx === 0) over secondary subtitle/keywords
+    const fieldWeight = fIdx === 0 ? 1 : 0.85;
+    let score = 0;
+    if (raw === q) {
+      score = 1000;
+    } else if (raw.startsWith(q)) {
+      score = 840 - Math.min(80, raw.length - q.length);
+    } else {
+      const subIdx = raw.indexOf(q);
+      if (subIdx !== -1) {
+        const atWordStart = subIdx === 0 || /[\s\-_/:·—(]/.test(raw[subIdx - 1]);
+        score = (atWordStart ? 680 : 480) - Math.min(120, subIdx * 2);
+      } else {
+        // Ordered subsequence fuzzy match (e.g. `hlim` -> `Health — Limits`)
+        let qi = 0;
+        let firstHit = -1;
+        let lastHit = -1;
+        let consecutive = 0;
+        let wordBonus = 0;
+        for (let i = 0; i < raw.length && qi < q.length; i++) {
+          if (raw[i] === q[qi]) {
+            if (firstHit === -1) firstHit = i;
+            if (lastHit !== -1 && i === lastHit + 1) consecutive += 1;
+            if (i === 0 || /[\s\-_/:·—(]/.test(raw[i - 1])) wordBonus += 18;
+            lastHit = i;
+            qi += 1;
+          }
+        }
+        if (qi === q.length) {
+          const spread = Math.max(0, lastHit - firstHit + 1 - q.length);
+          score = Math.max(40, 260 + consecutive * 22 + wordBonus - spread * 4);
+        }
+      }
+    }
+    const weighted = Math.round(score * fieldWeight);
+    if (weighted > best) best = weighted;
+  }
+  return best;
+}
+
+/** Extract a concise single-line failure reason from a routine's latest failed run output. */
+export function extractTaskFailureReason(
+  runs: Array<{ task_id: string; status: string; output?: string | null; started_at?: string | null }>,
+  taskId: string
+): string | null {
+  const matching = runs.filter(
+    (r) => r.task_id === taskId && (r.status === 'failed' || r.status === 'error')
+  );
+  if (!matching.length) return null;
+  // Sort newest first by ISO started_at when present
+  matching.sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+  const raw = (matching[0].output || '').trim();
+  if (!raw) return null;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^[-=]{3,}$/.test(l));
+  if (!lines.length) return null;
+  const priority =
+    lines.find((l) => /(error|failed|exception|denied|not found|timeout|exit|falh|erro)/i.test(l)) ??
+    lines[0];
+  return priority.length > 130 ? `${priority.slice(0, 129)}…` : priority;
+}

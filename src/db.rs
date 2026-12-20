@@ -16,6 +16,8 @@ pub struct MemoryItem {
     pub id: String,
     pub kind: String,
     pub scope: String,
+    #[serde(default)]
+    pub repo_key: String,
     pub title: String,
     pub content: String,
     pub source_provider: String,
@@ -820,7 +822,7 @@ pub struct SessionHandoff {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewSessionHandoff {
     pub source_provider: String,
     pub source_session_id: Option<String>,
@@ -962,6 +964,18 @@ impl Db {
                             } else {
                                 0i64
                             })
+                        },
+                    )?;
+                    // P2-11 + R2-P2-05: Unicode case-folding inside SQLite so non-ASCII & multi-char foldings
+                    // (`AÇÃO` == `ação`, `Straße` == `STRASSE`) match identically across list and FTS queries.
+                    conn.create_scalar_function(
+                        "equinox_lower",
+                        1,
+                        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                        |ctx| {
+                            let val = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                            Ok(unicode_casefold(&val))
                         },
                     )?;
                     let db = Self {
@@ -1581,6 +1595,7 @@ impl Db {
             ("spawned_sessions", "delivered_msg_generations", "ALTER TABLE spawned_sessions ADD COLUMN delivered_msg_generations TEXT NOT NULL DEFAULT '{}'"),
             ("spawned_sessions", "delivery_trusted", "ALTER TABLE spawned_sessions ADD COLUMN delivery_trusted INTEGER NOT NULL DEFAULT 0"),
             ("spawned_sessions", "state_updated_at", "ALTER TABLE spawned_sessions ADD COLUMN state_updated_at TEXT"),
+            ("memories", "repo_key", "ALTER TABLE memories ADD COLUMN repo_key TEXT NOT NULL DEFAULT ''"),
             ("spawned_sessions", "checkout_canon_key", "ALTER TABLE spawned_sessions ADD COLUMN checkout_canon_key TEXT"),
             ("spawned_sessions", "checkout_requires_git", "ALTER TABLE spawned_sessions ADD COLUMN checkout_requires_git INTEGER"),
             ("spawned_sessions", "claim_token", "ALTER TABLE spawned_sessions ADD COLUMN claim_token TEXT"),
@@ -2852,17 +2867,31 @@ impl Db {
     // ---------- MEMORIES ----------
 
     pub fn insert_memory(&self, item: NewMemory) -> Result<MemoryItem> {
+        self.insert_memory_with_repo_key(item, None)
+    }
+
+    pub fn insert_memory_with_repo_key(
+        &self,
+        item: NewMemory,
+        repo_key: Option<&str>,
+    ) -> Result<MemoryItem> {
         let now = Utc::now().to_rfc3339();
         let id = format!("mem_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let tags_json = serde_json::to_string(&item.tags)?;
+        let canon_repo = repo_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::config::canonical_repo_key)
+            .unwrap_or_default();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO memories (id, kind, scope, title, content, source_provider, tags, pinned, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO memories (id, kind, scope, repo_key, title, content, source_provider, tags, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 item.kind,
                 item.scope,
+                canon_repo,
                 item.title,
                 item.content,
                 item.source_provider,
@@ -2876,6 +2905,7 @@ impl Db {
             id,
             kind: item.kind,
             scope: item.scope,
+            repo_key: canon_repo,
             title: item.title,
             content: item.content,
             source_provider: item.source_provider,
@@ -2892,35 +2922,134 @@ impl Db {
         kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryItem>> {
-        let conn = self.conn.lock().unwrap();
-        let mut sql = String::from(
-            "SELECT id, kind, scope, title, content, source_provider, tags, pinned, created_at, updated_at FROM memories WHERE 1=1",
-        );
-        let mut bind_vals: Vec<String> = Vec::new();
-        if let Some(s) = scope.filter(|s| !s.trim().is_empty()) {
-            sql.push_str(" AND (scope = ? OR scope = 'global')");
-            bind_vals.push(s.to_string());
+        let (items, _) = self.list_memories_paged_scoped(scope, None, kind, false, limit, 0)?;
+        Ok(items)
+    }
+
+    /// Normalize a memory scope filter symmetrically so `"Equinox"` and `"project:Equinox"` produce
+    /// the exact same bare + prefixed lookup variants (and full Unicode case-folding via `equinox_lower`).
+    fn memory_scope_variants(raw: &str) -> (bool, String, String) {
+        let trimmed = raw.trim();
+        let lower_ascii_prefix = trimmed.len() >= 8
+            && trimmed
+                .as_bytes()
+                .get(..8)
+                .map(|b| b.eq_ignore_ascii_case(b"project:"))
+                .unwrap_or(false);
+        let bare = if lower_ascii_prefix {
+            trimmed[8..].trim()
+        } else {
+            trimmed
+        };
+        if bare.eq_ignore_ascii_case("global") {
+            (true, "global".to_string(), "global".to_string())
+        } else {
+            (false, bare.to_string(), format!("project:{bare}"))
         }
-        if let Some(k) = kind.filter(|k| !k.trim().is_empty()) {
-            sql.push_str(" AND kind = ?");
+    }
+
+    #[cfg(test)]
+    pub fn list_memories_paged(
+        &self,
+        scope: Option<&str>,
+        kind: Option<&str>,
+        pinned_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MemoryItem>, i64)> {
+        self.list_memories_paged_scoped(scope, None, kind, pinned_only, limit, offset)
+    }
+
+    /// R2-P1-06 + R2-P2-05: Stable checkout-scoped memory listing with canonical `repo_key` isolation
+    /// (preserves POSIX case; never mixes duplicate checkouts; retains untagged legacy project notes + global)
+    /// and deterministic `id ASC` tie-breaker for rock-solid offset pagination.
+    pub fn list_memories_paged_scoped(
+        &self,
+        scope: Option<&str>,
+        repo_key: Option<&str>,
+        kind: Option<&str>,
+        pinned_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MemoryItem>, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let mut where_sql = String::from("WHERE 1=1");
+        let mut bind_vals: Vec<String> = Vec::new();
+        let canon_repo = repo_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::config::canonical_repo_key)
+            .filter(|s| !s.is_empty());
+        if let Some(rk) = canon_repo {
+            if let Some(s) = scope.filter(|s| !s.trim().is_empty()) {
+                let (is_global, bare, prefixed) = Self::memory_scope_variants(s);
+                if is_global {
+                    where_sql.push_str(" AND equinox_lower(scope) = 'global'");
+                } else if !bare.is_empty() {
+                    // R3-P1-03 + R4: Strict checkout isolation — never admit unkeyed handoffs OR unkeyed
+                    // same-name rows (whether stored as `Alpha` or `project:Alpha`) whenever ANY other
+                    // checkout (`m2.repo_key != ?`) shares either scope alias!
+                    where_sql.push_str(
+                        " AND (repo_key = ? OR (repo_key = '' AND equinox_lower(kind) != 'handoff' AND NOT EXISTS (SELECT 1 FROM memories m2 WHERE m2.repo_key != '' AND m2.repo_key != ? AND (equinox_lower(m2.scope) = equinox_lower(?) OR equinox_lower(m2.scope) = equinox_lower(?))) AND (equinox_lower(scope) = equinox_lower(?) OR equinox_lower(scope) = equinox_lower(?))) OR equinox_lower(scope) = 'global')",
+                    );
+                    bind_vals.push(rk.clone());
+                    bind_vals.push(rk);
+                    bind_vals.push(bare.clone());
+                    bind_vals.push(prefixed.clone());
+                    bind_vals.push(bare);
+                    bind_vals.push(prefixed);
+                } else {
+                    where_sql.push_str(" AND (repo_key = ? OR equinox_lower(scope) = 'global')");
+                    bind_vals.push(rk);
+                }
+            } else {
+                where_sql.push_str(" AND (repo_key = ? OR equinox_lower(scope) = 'global')");
+                bind_vals.push(rk);
+            }
+        } else if let Some(s) = scope.filter(|s| !s.trim().is_empty()) {
+            let (is_global, bare, prefixed) = Self::memory_scope_variants(s);
+            if is_global {
+                where_sql.push_str(" AND equinox_lower(scope) = 'global'");
+            } else if !bare.is_empty() {
+                where_sql.push_str(
+                    " AND (equinox_lower(scope) = equinox_lower(?) OR equinox_lower(scope) = equinox_lower(?) OR equinox_lower(scope) = 'global')",
+                );
+                bind_vals.push(bare);
+                bind_vals.push(prefixed);
+            }
+        }
+        if let Some(k) = kind.map(str::trim).filter(|k| !k.is_empty()) {
+            where_sql.push_str(" AND equinox_lower(kind) = equinox_lower(?)");
             bind_vals.push(k.to_string());
         }
-        sql.push_str(" ORDER BY pinned DESC, updated_at DESC LIMIT ?");
+        if pinned_only {
+            where_sql.push_str(" AND pinned = 1");
+        }
+
+        let count_sql = format!("SELECT COUNT(*) FROM memories {where_sql}");
+        let mut count_params: Vec<&dyn rusqlite::ToSql> =
+            bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let total_matching: i64 =
+            conn.query_row(&count_sql, count_params.as_slice(), |r| r.get(0))?;
+
+        let sql = format!(
+            "SELECT id, kind, scope, title, content, source_provider, tags, pinned, created_at, updated_at, repo_key
+             FROM memories {where_sql}
+             ORDER BY pinned DESC, updated_at DESC, id ASC
+             LIMIT ? OFFSET ?"
+        );
+        let limit_i64 = limit as i64;
+        let offset_i64 = offset as i64;
+        count_params.push(&limit_i64);
+        count_params.push(&offset_i64);
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = match bind_vals.len() {
-            0 => stmt.query_map(params![limit as i64], map_memory_row)?,
-            1 => stmt.query_map(params![bind_vals[0], limit as i64], map_memory_row)?,
-            _ => stmt.query_map(
-                params![bind_vals[0], bind_vals[1], limit as i64],
-                map_memory_row,
-            )?,
-        };
+        let rows = stmt.query_map(count_params.as_slice(), map_memory_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
-        Ok(out)
+        Ok((out, total_matching))
     }
 
     pub fn search_memories(
@@ -2929,42 +3058,123 @@ impl Db {
         scope: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryItem>> {
+        let (items, _) = self.search_memories_paged_scoped(query, scope, None, None, false, limit, 0)?;
+        Ok(items)
+    }
+
+    #[cfg(test)]
+    pub fn search_memories_paged(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        kind: Option<&str>,
+        pinned_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MemoryItem>, i64)> {
+        self.search_memories_paged_scoped(query, scope, None, kind, pinned_only, limit, offset)
+    }
+
+    pub fn search_memories_paged_scoped(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        repo_key: Option<&str>,
+        kind: Option<&str>,
+        pinned_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MemoryItem>, i64)> {
         let tokens: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
             .filter(|w| !w.is_empty())
             .map(|w| format!("\"{}\"*", w.replace('"', "")))
             .collect();
         if tokens.is_empty() {
-            return self.list_memories(scope, None, limit);
+            return self.list_memories_paged_scoped(scope, repo_key, kind, pinned_only, limit, offset);
         }
         let fts_expr = tokens.join(" OR ");
         let conn = self.conn.lock().unwrap();
-        let sql = if scope.is_some() {
-            "SELECT m.id, m.kind, m.scope, m.title, m.content, m.source_provider, m.tags, m.pinned, m.created_at, m.updated_at
+
+        let mut where_sql = String::from("WHERE memories_fts MATCH ?");
+        let mut bind_vals: Vec<String> = vec![fts_expr];
+        let canon_repo = repo_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::config::canonical_repo_key)
+            .filter(|s| !s.is_empty());
+        if let Some(rk) = canon_repo {
+            if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+                let (is_global, bare, prefixed) = Self::memory_scope_variants(sc);
+                if is_global {
+                    where_sql.push_str(" AND equinox_lower(m.scope) = 'global'");
+                } else if !bare.is_empty() {
+                    // R3-P1-03 + R4: Strict checkout isolation across both `Alpha` and `project:Alpha` aliases on FTS search too!
+                    where_sql.push_str(
+                        " AND (m.repo_key = ? OR (m.repo_key = '' AND equinox_lower(m.kind) != 'handoff' AND NOT EXISTS (SELECT 1 FROM memories m2 WHERE m2.repo_key != '' AND m2.repo_key != ? AND (equinox_lower(m2.scope) = equinox_lower(?) OR equinox_lower(m2.scope) = equinox_lower(?))) AND (equinox_lower(m.scope) = equinox_lower(?) OR equinox_lower(m.scope) = equinox_lower(?))) OR equinox_lower(m.scope) = 'global')",
+                    );
+                    bind_vals.push(rk.clone());
+                    bind_vals.push(rk);
+                    bind_vals.push(bare.clone());
+                    bind_vals.push(prefixed.clone());
+                    bind_vals.push(bare);
+                    bind_vals.push(prefixed);
+                } else {
+                    where_sql.push_str(" AND (m.repo_key = ? OR equinox_lower(m.scope) = 'global')");
+                    bind_vals.push(rk);
+                }
+            } else {
+                where_sql.push_str(" AND (m.repo_key = ? OR equinox_lower(m.scope) = 'global')");
+                bind_vals.push(rk);
+            }
+        } else if let Some(sc) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            let (is_global, bare, prefixed) = Self::memory_scope_variants(sc);
+            if is_global {
+                where_sql.push_str(" AND equinox_lower(m.scope) = 'global'");
+            } else if !bare.is_empty() {
+                where_sql.push_str(
+                    " AND (equinox_lower(m.scope) = equinox_lower(?) OR equinox_lower(m.scope) = equinox_lower(?) OR equinox_lower(m.scope) = 'global')",
+                );
+                bind_vals.push(bare);
+                bind_vals.push(prefixed);
+            }
+        }
+        if let Some(k) = kind.map(str::trim).filter(|k| !k.is_empty()) {
+            where_sql.push_str(" AND equinox_lower(m.kind) = equinox_lower(?)");
+            bind_vals.push(k.to_string());
+        }
+        if pinned_only {
+            where_sql.push_str(" AND m.pinned = 1");
+        }
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM memories_fts f JOIN memories m ON m.id = f.id {where_sql}"
+        );
+        let mut params_vec: Vec<&dyn rusqlite::ToSql> =
+            bind_vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let total_matching: i64 =
+            conn.query_row(&count_sql, params_vec.as_slice(), |r| r.get(0))?;
+
+        let sql = format!(
+            "SELECT m.id, m.kind, m.scope, m.title, m.content, m.source_provider, m.tags, m.pinned, m.created_at, m.updated_at, m.repo_key
              FROM memories_fts f
              JOIN memories m ON m.id = f.id
-             WHERE memories_fts MATCH ?1 AND (m.scope = ?2 OR m.scope = 'global')
-             ORDER BY m.pinned DESC, bm25(memories_fts)
-             LIMIT ?3"
-        } else {
-            "SELECT m.id, m.kind, m.scope, m.title, m.content, m.source_provider, m.tags, m.pinned, m.created_at, m.updated_at
-             FROM memories_fts f
-             JOIN memories m ON m.id = f.id
-             WHERE memories_fts MATCH ?1
-             ORDER BY m.pinned DESC, bm25(memories_fts)
-             LIMIT ?2"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = if let Some(sc) = scope {
-            stmt.query_map(params![fts_expr, sc, limit as i64], map_memory_row)?
-        } else {
-            stmt.query_map(params![fts_expr, limit as i64], map_memory_row)?
-        };
+             {where_sql}
+             ORDER BY m.pinned DESC, bm25(memories_fts), m.id ASC
+             LIMIT ? OFFSET ?"
+        );
+        let limit_i64 = limit as i64;
+        let offset_i64 = offset as i64;
+        params_vec.push(&limit_i64);
+        params_vec.push(&offset_i64);
+
+        let mut stmt = conn.prepare(&sql)?;
+        let iter = stmt.query_map(params_vec.as_slice(), map_memory_row)?;
         let mut out = Vec::new();
-        for r in rows {
+        for r in iter {
             out.push(r?);
         }
-        Ok(out)
+        Ok((out, total_matching))
     }
 
     pub fn toggle_memory_pin(&self, id: &str, pinned: bool) -> Result<bool> {
@@ -3557,25 +3767,33 @@ impl Db {
         notify_policy: &str,
         tier: &str,
         provider: &str,
-        escalate_provider: Option<&str>,
+        escalate_provider: Option<Option<&str>>,
         command: Option<&str>,
         prompt: Option<&str>,
         repo_path: Option<&str>,
     ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
+        let (update_escalate, escalate_val) = match escalate_provider {
+            Some(opt) => (1i64, opt),
+            None => (0i64, None),
+        };
+        // R2-P2-09: Atomic single-statement conditional update so omitted `escalate_provider`
+        // preserves concurrent edits without a separate read-modify-write race!
         let n = conn.execute(
             "UPDATE scheduled_tasks SET
                 name = ?1, schedule = ?2, notify_policy = ?3, tier = ?4, provider = ?5,
-                escalate_provider = ?6, command = ?7, prompt = ?8, repo_path = ?9, updated_at = ?10
-             WHERE id = ?11",
+                escalate_provider = CASE WHEN ?6 = 1 THEN ?7 ELSE escalate_provider END,
+                command = ?8, prompt = ?9, repo_path = ?10, updated_at = ?11
+             WHERE id = ?12",
             params![
                 name,
                 schedule,
                 notify_policy,
                 tier,
                 provider,
-                escalate_provider,
+                update_escalate,
+                escalate_val,
                 command,
                 prompt,
                 repo_path,
@@ -3671,7 +3889,28 @@ impl Db {
         Ok(out)
     }
 
-    // ---------- HUB CHAT ----------
+    /// P2-10: Returns the latest `limit` global runs PLUS guarantees the latest run per task
+    /// is always included so a busy routine can never evict another routine's latest failure.
+    pub fn list_task_runs_for_overview(&self, limit: usize) -> Result<Vec<TaskRun>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "
+            SELECT id, task_id, tier_used, provider_used, status, escalated, silent, output, local_tokens, frontier_tokens_saved, duration_ms, started_at, finished_at
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, id DESC) AS rn
+                FROM task_runs
+            )
+            WHERE rn = 1
+               OR id IN (SELECT id FROM task_runs ORDER BY started_at DESC, id DESC LIMIT ?1)
+            ORDER BY started_at DESC, id DESC
+        ";
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![limit as i64], map_task_run_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 
     pub fn insert_chat_message(
         &self,
@@ -3768,6 +4007,7 @@ impl Db {
                 id,
                 kind: "project".into(),
                 scope: scope.into(),
+                repo_key: String::new(),
                 title: title.into(),
                 content: content.into(),
                 source_provider: "equinox".into(),
@@ -10422,13 +10662,53 @@ fn map_handoff_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionHandoff> {
     })
 }
 
+/// Full Unicode CaseFolding (C+F rules per Unicode CaseFolding.txt) for SQLite `equinox_lower`:
+/// handles `ß`/`ẞ` -> `ss`, long s `ſ` -> `s`, `İ` -> `i\u{0307}` (preserving default folding dot),
+/// Greek final sigma `ς` -> `σ`, micro sign `µ` -> `μ`, Kelvin `K` -> `k`, Ångström `Å` -> `å`,
+/// and common multi-char ligatures (`ﬀ`/`ﬁ`/`ﬂ`/`ﬃ`/`ﬄ`/`ﬅ`/`ﬆ`).
+fn unicode_casefold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ſ' => out.push('s'),
+            'ẛ' => out.push_str("s\u{0307}"),
+            'İ' => out.push_str("i\u{0307}"),
+            'ς' => out.push('σ'),
+            'µ' => out.push('μ'),
+            'K' => out.push('k'),
+            'Å' => out.push('å'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if lc == 'ß' {
+                        out.push_str("ss");
+                    } else if lc == 'ſ' {
+                        out.push('s');
+                    } else {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn map_memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
     let tags_raw: String = r.get(6)?;
     let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    let repo_key: String = r.get::<_, String>(10).unwrap_or_default();
     Ok(MemoryItem {
         id: r.get(0)?,
         kind: r.get(1)?,
         scope: r.get(2)?,
+        repo_key,
         title: r.get(3)?,
         content: r.get(4)?,
         source_provider: r.get(5)?,
@@ -10603,6 +10883,283 @@ mod tests {
         let after = db.get_work_order("wo_stale_test").unwrap().unwrap();
         assert_eq!(after.status, "failed");
         assert!(after.finished_at.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_paged_fts_kind_unicode_and_task_runs_overview() {
+        let dir = std::env::temp_dir().join(format!("equinox_c3_test_{}", Uuid::new_v4()));
+        let db = Db::open(&dir.join("test.db")).unwrap();
+
+        // P1-11: 120 pinned decisions + 1 lesson all matching "needle" -> SQL kind filter finds lesson with limit=10!
+        for i in 0..120 {
+            db.insert_memory(NewMemory {
+                kind: "decision".into(),
+                scope: "project:AÇÃO".into(),
+                title: format!("Decision {i} needle"),
+                content: "needle payload".into(),
+                source_provider: "claude".into(),
+                tags: vec![],
+                pinned: true,
+            })
+            .unwrap();
+        }
+        let lesson = db
+            .insert_memory(NewMemory {
+                kind: "lesson".into(),
+                scope: "ação".into(),
+                title: "Lesson needle".into(),
+                content: "needle lesson body".into(),
+                source_provider: "codex".into(),
+                tags: vec![],
+                pinned: false,
+            })
+            .unwrap();
+
+        // P1-11 + P2-11: Unicode case-folding + symmetric `project:` scope + SQL-level kind filter
+        let (lessons, total_lessons) = db
+            .search_memories_paged("needle", Some("AÇÃO"), Some("lesson"), false, 10, 0)
+            .unwrap();
+        assert_eq!(total_lessons, 1);
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].id, lesson.id);
+
+        // Symmetric `project:` prefix on query matches bare `ação`
+        let (lessons_prefixed, total_pref) = db
+            .list_memories_paged(Some("project:AÇÃO"), Some("lesson"), false, 10, 0)
+            .unwrap();
+        assert_eq!(total_pref, 1);
+        assert_eq!(lessons_prefixed.len(), 1);
+
+        // P1-12: True server-side offset pagination beyond 120 items
+        let (page1, total_dec) = db
+            .list_memories_paged(Some("ação"), Some("decision"), true, 50, 0)
+            .unwrap();
+        let (page3, _) = db
+            .list_memories_paged(Some("ação"), Some("decision"), true, 50, 100)
+            .unwrap();
+        assert_eq!(total_dec, 120);
+        assert_eq!(page1.len(), 50);
+        assert_eq!(page3.len(), 20);
+        assert_eq!(db.memory_count().unwrap(), 121);
+
+        // P2-10: Latest failure for task A is preserved even after 110 runs of task B
+        let now = Utc::now().to_rfc3339();
+        db.upsert_task(&ScheduledTask {
+            id: "tsk_a".into(),
+            name: "Task A".into(),
+            description: "".into(),
+            source: "equinox".into(),
+            source_path: None,
+            tier: "t0_script".into(),
+            provider: "script".into(),
+            escalate_provider: None,
+            schedule: "manual".into(),
+            rrule_raw: None,
+            enabled: true,
+            notify_policy: "always".into(),
+            command: Some("echo a".into()),
+            prompt: None,
+            repo_path: None,
+            last_run_at: None,
+            last_status: Some("failed".into()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        db.upsert_task(&ScheduledTask {
+            id: "tsk_b".into(),
+            name: "Task B".into(),
+            description: "".into(),
+            source: "equinox".into(),
+            source_path: None,
+            tier: "t0_script".into(),
+            provider: "script".into(),
+            escalate_provider: None,
+            schedule: "manual".into(),
+            rrule_raw: None,
+            enabled: true,
+            notify_policy: "always".into(),
+            command: Some("echo b".into()),
+            prompt: None,
+            repo_path: None,
+            last_run_at: None,
+            last_status: Some("succeeded".into()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        db.insert_task_run(&TaskRun {
+            id: "run_a_fail".into(),
+            task_id: "tsk_a".into(),
+            tier_used: "t0_script".into(),
+            provider_used: "script".into(),
+            status: "failed".into(),
+            escalated: false,
+            silent: false,
+            output: "boom".into(),
+            local_tokens: 0,
+            frontier_tokens_saved: 0,
+            duration_ms: 10,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: Some("2026-01-01T00:00:01Z".into()),
+        })
+        .unwrap();
+        for i in 0..110 {
+            db.insert_task_run(&TaskRun {
+                id: format!("run_b_{i:03}"),
+                task_id: "tsk_b".into(),
+                tier_used: "t0_script".into(),
+                provider_used: "script".into(),
+                status: "succeeded".into(),
+                escalated: false,
+                silent: false,
+                output: "ok".into(),
+                local_tokens: 0,
+                frontier_tokens_saved: 0,
+                duration_ms: 5,
+                started_at: format!("2026-01-02T00:{:02}:{:02}Z", i / 60, i % 60),
+                finished_at: Some(format!("2026-01-02T00:{:02}:{:02}Z", i / 60, i % 60)),
+            })
+            .unwrap();
+        }
+        let overview_runs = db.list_task_runs_for_overview(40).unwrap();
+        assert!(
+            overview_runs.iter().any(|r| r.id == "run_a_fail"),
+            "overview runs must retain latest run for tsk_a even after 110 tsk_b runs"
+        );
+
+        // R2-P2-05 + R3-P2-05: Full Unicode case-folding (`Straße` == `STRASSE`, `ſ` == `s`, `İ` == `i\u{0307}`)
+        let strasse = db
+            .insert_memory(NewMemory {
+                kind: "decision".into(),
+                scope: "Straße".into(),
+                title: "German street note".into(),
+                content: "casefold check".into(),
+                source_provider: "user".into(),
+                tags: vec![],
+                pinned: false,
+            })
+            .unwrap();
+        let (cf_items, cf_total) = db
+            .list_memories_paged(Some("STRASSE"), None, false, 10, 0)
+            .unwrap();
+        assert_eq!(cf_total, 1);
+        assert_eq!(cf_items[0].id, strasse.id);
+        assert_eq!(unicode_casefold("ſ"), "s");
+        assert_eq!(unicode_casefold("İ"), "i\u{0307}");
+
+        // R2-P1-06 + R3-P1-03: Stable canonical `repo_key` isolates same-basename checkouts AND blocks
+        // unkeyed/handoff leaks between checkouts!
+        let _unkeyed_alpha_handoff = db
+            .insert_memory(NewMemory {
+                kind: "handoff".into(),
+                scope: "Alpha".into(),
+                title: "Legacy unkeyed handoff".into(),
+                content: "must not leak across checkouts".into(),
+                source_provider: "codex".into(),
+                tags: vec![],
+                pinned: true,
+            })
+            .unwrap();
+        let m_a = db
+            .insert_memory_with_repo_key(
+                NewMemory {
+                    kind: "decision".into(),
+                    scope: "Alpha".into(),
+                    title: "Alpha A secret".into(),
+                    content: "checkout A".into(),
+                    source_provider: "user".into(),
+                    tags: vec![],
+                    pinned: false,
+                },
+                Some("/a/work/Alpha"),
+            )
+            .unwrap();
+        let _m_b = db
+            .insert_memory_with_repo_key(
+                NewMemory {
+                    kind: "decision".into(),
+                    scope: "Alpha".into(),
+                    title: "Alpha B secret".into(),
+                    content: "checkout B".into(),
+                    source_provider: "user".into(),
+                    tags: vec![],
+                    pinned: false,
+                },
+                Some("/b/work/Alpha"),
+            )
+            .unwrap();
+        let _m_unkeyed_alias = db
+            .insert_memory(NewMemory {
+                kind: "decision".into(),
+                scope: "project:Alpha".into(),
+                title: "Ambiguous Alpha alias decision".into(),
+                content: "unkeyed checkout note".into(),
+                source_provider: "user".into(),
+                tags: vec![],
+                pinned: false,
+            })
+            .unwrap();
+        let (only_a, total_a) = db
+            .list_memories_paged_scoped(Some("Alpha"), Some("/a/work/Alpha"), None, false, 10, 0)
+            .unwrap();
+        assert_eq!(total_a, 1, "unkeyed project:Alpha row must be hidden when two keyed Alpha checkouts exist");
+        assert_eq!(only_a[0].id, m_a.id);
+        let (fts_a, fts_total_a) = db
+            .search_memories_paged_scoped("checkout", Some("Alpha"), Some("/a/work/Alpha"), None, false, 10, 0)
+            .unwrap();
+        assert_eq!(fts_total_a, 1, "FTS search must also hide unkeyed project:Alpha row across colliding checkouts");
+        assert_eq!(fts_a[0].id, m_a.id);
+
+        // R2-P2-09: Atomic update_task_details preserves escalate_provider when None and clears when Some(None)
+        db.update_task_details(
+            "tsk_a",
+            "Task A",
+            "manual",
+            "always",
+            "t0_script",
+            "script",
+            Some(Some("codex")),
+            Some("echo a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.get_task("tsk_a").unwrap().unwrap().escalate_provider.as_deref(), Some("codex"));
+        db.update_task_details(
+            "tsk_a",
+            "Task A Renamed",
+            "manual",
+            "always",
+            "t0_script",
+            "script",
+            None,
+            Some("echo a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_task("tsk_a").unwrap().unwrap().escalate_provider.as_deref(),
+            Some("codex"),
+            "omitted escalate_provider must preserve existing value atomically"
+        );
+        db.update_task_details(
+            "tsk_a",
+            "Task A Cleared",
+            "manual",
+            "always",
+            "t0_script",
+            "script",
+            Some(None),
+            Some("echo a"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.get_task("tsk_a").unwrap().unwrap().escalate_provider, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

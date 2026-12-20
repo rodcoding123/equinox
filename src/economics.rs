@@ -204,6 +204,8 @@ pub struct EconomicsReport {
     pub cost_mix: CostMix,
     pub providers: Vec<ProviderEconomics>,
     pub projects: Vec<ProjectEconomics>,
+    #[serde(default)]
+    pub tail_projects: Vec<ProjectEconomics>,
     pub models: Vec<ModelEconomics>,
     pub daily: Vec<DailyCostPoint>,
     pub opportunities: Vec<SavingsOpportunity>,
@@ -721,6 +723,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         })
         .collect();
 
+    let mut pending_tail: Vec<PendingRow> = Vec::new();
     if !tail.is_empty() {
         let rest_count = tail.len();
         let mut rest_api = 0.0;
@@ -729,6 +732,22 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         let mut rest_sess = 0u64;
         let mut rest_by_prov: HashMap<String, f64> = HashMap::new();
         for (_, acc) in tail {
+            let item_top_provider = acc
+                .by_provider
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(p, _)| p.clone())
+                .unwrap_or_else(|| "local".into());
+            pending_tail.push(PendingRow {
+                project: acc.display_name.clone(),
+                raw_api: acc.api_usd,
+                raw_saved: acc.local_saved_usd,
+                tasks: acc.tasks,
+                sessions: acc.sessions,
+                top_provider: item_top_provider,
+                is_other_bucket: false,
+                other_count: 0,
+            });
             rest_api += acc.api_usd;
             rest_saved += acc.local_saved_usd;
             rest_tasks += acc.tasks;
@@ -758,6 +777,40 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let raw_saved_vec: Vec<f64> = pending.iter().map(|r| r.raw_saved).collect();
     let alloc_api_cents = allocate_exact_cents(&raw_api_vec, target_api_cents);
     let alloc_saved_cents = allocate_exact_cents(&raw_saved_vec, target_saved_cents);
+
+    // R2-P2-06: Allocate exact integer cents inside `tail_projects` against the exact cent budget
+    // allocated to the "Outros projetos" aggregate bucket so `sum(tail_projects) === other_bucket`!
+    let tail_projects: Vec<ProjectEconomics> = if !pending_tail.is_empty() {
+        let other_idx = pending.len() - 1;
+        let other_api_cents = alloc_api_cents[other_idx];
+        let other_saved_cents = alloc_saved_cents[other_idx];
+        let tail_raw_api: Vec<f64> = pending_tail.iter().map(|r| r.raw_api).collect();
+        let tail_raw_saved: Vec<f64> = pending_tail.iter().map(|r| r.raw_saved).collect();
+        let tail_alloc_api = allocate_exact_cents(&tail_raw_api, other_api_cents);
+        let tail_alloc_saved = allocate_exact_cents(&tail_raw_saved, other_saved_cents);
+        pending_tail
+            .into_iter()
+            .enumerate()
+            .map(|(idx, row)| ProjectEconomics {
+                project: row.project,
+                api_equivalent_usd: (tail_alloc_api[idx] as f64) / 100.0,
+                share_pct: round1((row.raw_api / safe_total) * 100.0),
+                tasks_count: row.tasks,
+                sessions_count: row.sessions,
+                cost_per_task_usd: if row.tasks > 0 {
+                    round2(row.raw_api / row.tasks as f64)
+                } else {
+                    0.0
+                },
+                top_provider: row.top_provider,
+                local_savings_usd: (tail_alloc_saved[idx] as f64) / 100.0,
+                is_other_bucket: false,
+                other_count: 0,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let projects: Vec<ProjectEconomics> = pending
         .into_iter()
@@ -941,6 +994,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
         cost_mix: reconciled_cost_mix,
         providers,
         projects,
+        tail_projects,
         models,
         daily,
         opportunities,

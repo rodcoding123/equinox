@@ -18,7 +18,7 @@ import {
 import { fetchCached, getCached, invalidateCachedPrefix, setCached } from '../cache';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
-import { savedUsd } from '../selectors';
+import { matchesProjectScope, ProjectScope, savedUsd } from '../selectors';
 import { providerColor } from './providerColor';
 
 const DailyCostChart = lazy(() =>
@@ -29,6 +29,9 @@ interface Props {
   days: 7 | 30;
   refreshTick: number;
   adaptive?: AdaptiveDashboard | null;
+  projectScope?: ProjectScope | null;
+  duplicateProjectNames?: Set<string>;
+  onClearProjectScope?: () => void;
   onCurrencyChange?: (next: 'USD' | 'BRL') => void;
   onOpenGateway: () => void;
   onOpenAdaptive?: () => void;
@@ -41,6 +44,9 @@ export function EconomicsPanel({
   days,
   refreshTick,
   adaptive,
+  projectScope,
+  duplicateProjectNames,
+  onClearProjectScope,
   onCurrencyChange,
   onOpenGateway,
   onOpenAdaptive,
@@ -534,13 +540,58 @@ export function EconomicsPanel({
         </div>
 
         <div className="st-panel">
-          {ledgerTab === 'projects' ? (
-            report.projects.length === 0 ? (
+          {ledgerTab === 'projects' ? (() => {
+            const scopeHasDuplicateName = Boolean(
+              projectScope && duplicateProjectNames?.has(projectScope.name.trim().toLowerCase())
+            );
+            // P1-03: Search BOTH top-12 projects AND individual tail_projects so billed projects outside
+            // top 12 still show their exact row instead of falsely reporting "No billed cost".
+            const allIndividualProjects = [
+              ...report.projects.filter((pr) => !pr.is_other_bucket),
+              ...(report.tail_projects ?? []),
+            ];
+            const displayProjects = projectScope
+              ? allIndividualProjects.filter((pr) =>
+                  matchesProjectScope({ project: pr.project }, projectScope)
+                )
+              : report.projects;
+            return displayProjects.length === 0 ? (
               <div className="eq-empty" style={{ padding: 24 }}>
-                {t('Nenhum projeto com sessões faturadas neste período.', 'No projects with billed sessions in this window.')}
+                <div>
+                  {projectScope
+                    ? t(`Nenhum custo faturado registrado para ${projectScope.name} neste período.`, `No billed cost recorded for ${projectScope.name} in this window.`)
+                    : t('Nenhum projeto com sessões faturadas neste período.', 'No projects with billed sessions in this window.')}
+                </div>
+                {projectScope && onClearProjectScope && (
+                  <button
+                    type="button"
+                    className="eq-btn soft sm"
+                    style={{ marginTop: 10 }}
+                    onClick={onClearProjectScope}
+                  >
+                    {t('Ver todos os projetos', 'Show all projects')}
+                  </button>
+                )}
               </div>
             ) : (
-              report.projects.map((pr) => {
+              <>
+                {scopeHasDuplicateName && projectScope && (
+                  <div
+                    style={{
+                      padding: '8px 14px',
+                      fontSize: 12,
+                      color: 'var(--eq-ink-2)',
+                      background: 'var(--eq-canvas)',
+                      borderBottom: '1px solid var(--eq-line)',
+                    }}
+                  >
+                    {t(
+                      `Custo agrupado por nome do projeto (inclui todos os checkouts chamados "${projectScope.name}").`,
+                      `Combined across checkouts named "${projectScope.name}" (billing logs aggregate by project name).`
+                    )}
+                  </div>
+                )}
+                {displayProjects.map((pr) => {
                 const widthPct = Math.max(4, (pr.api_equivalent_usd / maxProjectUsd) * 100);
                 const rawProj = (pr.project || '').trim();
                 const isGeneral =
@@ -595,9 +646,10 @@ export function EconomicsPanel({
                     </div>
                   </div>
                 );
-              })
-            )
-          ) : report.models.length === 0 ? (
+              })}
+              </>
+            );
+          })() : report.models.length === 0 ? (
             <div className="eq-empty" style={{ padding: 24 }}>
               {t('Nenhum modelo medido neste período.', 'No models measured in this window.')}
             </div>

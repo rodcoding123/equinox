@@ -1395,11 +1395,19 @@ fn inspect_gemini_session(
 
 // ---------- SEAMLESS SESSION HANDOFF PACKAGER ("PASSAGEM DE BASTÃO") ----------
 
-pub fn capture_session_handoff(
-    db: &Db,
-    tx: &broadcast::Sender<String>,
+/// R2-P1-04 + R3-P2-02 + R4: Dry-run handoff builder sharing the EXACT same Git/session assembly
+/// logic as `capture_session_handoff` without committing WIP or writing to SQLite, also returning
+/// full uncapped dirty file count and failing closed when the target repository directory is missing.
+pub fn preview_session_handoff_with_counts(
     req: CaptureHandoffReq,
-) -> Result<SessionHandoff> {
+) -> Result<(NewSessionHandoff, usize)> {
+    build_handoff_draft(req, false)
+}
+
+fn build_handoff_draft(
+    req: CaptureHandoffReq,
+    allow_wip_commit: bool,
+) -> Result<(NewSessionHandoff, usize)> {
     let discovered = req.live_session_id.as_deref().and_then(|want| {
         discover_live_sessions(30)
             .into_iter()
@@ -1422,21 +1430,27 @@ pub fn capture_session_handoff(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "any".into());
 
-    let repo_path = req
+    let explicit_repo = req
         .repo_path
-        .filter(|s| !s.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let repo_path = explicit_repo
+        .clone()
         .or_else(|| discovered.as_ref().and_then(|s| s.repo_path.clone()))
         .unwrap_or_else(|| ".".into());
 
-    let mut git = if Path::new(&repo_path).exists() {
-        Some(inspect_git_snapshot(Path::new(&repo_path)))
-    } else {
-        None
-    };
+    // R3-P2-02 + R4: Never fabricate a clean-tree preview/capture for a missing or non-directory repo_path!
+    if !Path::new(&repo_path).is_dir() {
+        anyhow::bail!("Repository directory not found: {repo_path}");
+    }
 
-    // Optional safe WIP commit ONLY when explicitly requested by operator/caller
+    let mut git = Some(inspect_git_snapshot(Path::new(&repo_path)));
+
+    // Optional safe WIP commit ONLY when explicitly requested AND not a dry-run preview
     let mut wip_note = String::new();
-    if req.auto_wip_commit {
+    if allow_wip_commit && req.auto_wip_commit {
         if let Some(ref g) = git {
             if !g.dirty_files.is_empty() {
                 if let Some(ref root) = g.git_root {
@@ -1595,41 +1609,66 @@ pub fn capture_session_handoff(
         pending_next_steps
     );
 
-    let saved = db.insert_session_handoff(NewSessionHandoff {
-        source_provider: source_provider.clone(),
-        source_session_id,
-        target_provider: target_provider.clone(),
-        project: project.clone(),
-        repo_path: repo_path.clone(),
-        worktree_path,
-        git_branch: git_branch.clone(),
-        git_head: git_head.clone(),
-        title: title.clone(),
-        objective,
-        completed_summary: completed.clone(),
-        pending_next_steps: pending_next_steps.clone(),
-        touched_files,
-        git_diff_stat,
-        resume_prompt,
-    })?;
-
-    // Also mirror as a concise handoff in Shared Brain so `equinox_get_context` surfaces it immediately
-    let _ = db.insert_memory(NewMemory {
-        kind: "handoff".into(),
-        scope: project.clone(),
-        title: format!("Bastão {} ({} → {}): {}", saved.id, source_provider, target_provider, title),
-        content: format!(
-            "Branch: {} @ {}. Repo: {}. Próximo passo: {}. Use equinox_resume_handoff(handoff_id=\"{}\") para retomar sem perda de contexto.",
-            git_branch.as_deref().unwrap_or("n/a"),
-            git_head.as_deref().unwrap_or("n/a"),
+    let total_dirty_files = git.as_ref().map(|g| g.dirty_files.len()).unwrap_or(touched_files.len());
+    Ok((
+        NewSessionHandoff {
+            source_provider,
+            source_session_id,
+            target_provider,
+            project,
             repo_path,
-            compact_snippet(&pending_next_steps, 180),
-            saved.id
-        ),
-        source_provider: source_provider.clone(),
-        tags: vec!["session-handoff".into(), saved.id.clone(), target_provider.clone()],
-        pinned: true,
-    });
+            worktree_path,
+            git_branch,
+            git_head,
+            title,
+            objective,
+            completed_summary: completed,
+            pending_next_steps,
+            touched_files,
+            git_diff_stat,
+            resume_prompt,
+        },
+        total_dirty_files,
+    ))
+}
+
+pub fn capture_session_handoff(
+    db: &Db,
+    tx: &broadcast::Sender<String>,
+    req: CaptureHandoffReq,
+) -> Result<SessionHandoff> {
+    let (draft, _) = build_handoff_draft(req, true)?;
+    let source_provider = draft.source_provider.clone();
+    let target_provider = draft.target_provider.clone();
+    let project = draft.project.clone();
+    let repo_path = draft.repo_path.clone();
+    let git_branch = draft.git_branch.clone();
+    let git_head = draft.git_head.clone();
+    let title = draft.title.clone();
+    let pending_next_steps = draft.pending_next_steps.clone();
+    let saved = db.insert_session_handoff(draft)?;
+
+    // R3-P1-03: Mirror handoff into Shared Brain WITH canonical `repo_key` so same-basename
+    // checkouts (e.g. two `Alpha` checkouts) NEVER leak handoff notes across checkouts!
+    let _ = db.insert_memory_with_repo_key(
+        NewMemory {
+            kind: "handoff".into(),
+            scope: project.clone(),
+            title: format!("Bastão {} ({} → {}): {}", saved.id, source_provider, target_provider, title),
+            content: format!(
+                "Branch: {} @ {}. Repo: {}. Próximo passo: {}. Use equinox_resume_handoff(handoff_id=\"{}\") para retomar sem perda de contexto.",
+                git_branch.as_deref().unwrap_or("n/a"),
+                git_head.as_deref().unwrap_or("n/a"),
+                repo_path,
+                compact_snippet(&pending_next_steps, 180),
+                saved.id
+            ),
+            source_provider: source_provider.clone(),
+            tags: vec!["session-handoff".into(), saved.id.clone(), target_provider.clone()],
+            pinned: true,
+        },
+        Some(&repo_path),
+    );
 
     let _ = db.log_event(
         "handoff",
@@ -3333,6 +3372,23 @@ mod tests {
         assert_eq!(claimed.status, "claimed");
         assert_eq!(claimed.claimed_by.as_deref(), Some("claude"));
         assert!(md.contains("assumido por `claude`"));
+
+        // R3-P2-02 + R4: Missing repository directory MUST fail closed on preview (never fake clean HEAD!)
+        let missing_preview = preview_session_handoff_with_counts(CaptureHandoffReq {
+            live_session_id: None,
+            source_provider: Some("codex".into()),
+            source_session_id: None,
+            target_provider: Some("claude".into()),
+            project: Some("MissingApp".into()),
+            repo_path: Some(dir.join("nonexistent_checkout").to_string_lossy().to_string()),
+            title: None,
+            objective: None,
+            completed_summary: None,
+            pending_next_steps: None,
+            touched_files: vec![],
+            auto_wip_commit: false,
+        });
+        assert!(missing_preview.is_err(), "missing repo_path must fail closed instead of returning a clean-tree preview");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

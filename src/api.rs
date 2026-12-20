@@ -219,10 +219,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/metrics/providers", get(get_provider_metrics))
         .route("/api/sessions/live", get(get_live_sessions))
         .route("/api/handoffs", get(list_handoffs))
+        .route("/api/handoffs/preview", post(preview_handoff))
         .route("/api/handoffs/capture", post(capture_handoff))
         .route("/api/handoffs/{id}/claim", post(claim_handoff))
         .route("/api/handoffs/{id}/complete", post(complete_handoff))
-        .route("/api/handoffs/{id}", delete(delete_handoff))
+        .route("/api/handoffs/{id}", get(get_handoff_by_id).delete(delete_handoff))
         // Tiered Scheduler
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/import", post(import_tasks))
@@ -230,6 +231,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tasks/{id}/toggle", patch(toggle_task))
         .route("/api/tasks/{id}/tier", patch(update_task_tier))
         .route("/api/tasks/{id}/run", post(trigger_task_run))
+        .route("/api/tasks/{id}/runs", get(list_task_runs_for_task))
         // Providers, Local Engine & 1-Click Setup
         .route("/api/setup/status", get(get_setup_status))
         .route("/api/setup/connect", post(connect_provider_oneclick))
@@ -455,6 +457,13 @@ async fn scan_repos(
     }
 }
 
+fn deserialize_opt_opt<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 #[derive(Deserialize)]
 struct UpdateTaskBody {
     name: String,
@@ -462,7 +471,8 @@ struct UpdateTaskBody {
     notify_policy: String,
     tier: String,
     provider: String,
-    escalate_provider: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt")]
+    escalate_provider: Option<Option<String>>,
     command: Option<String>,
     prompt: Option<String>,
     repo_path: Option<String>,
@@ -473,6 +483,26 @@ async fn update_task(
     Path(id): Path<String>,
     Json(body): Json<UpdateTaskBody>,
 ) -> impl IntoResponse {
+    // R2-P2-09: Pass Option<Option<&str>> directly to atomic SQL UPDATE (None = preserve DB value;
+    // Some(None) = clear to NULL; Some(Some(v)) = update).
+    let escalate_owned: Option<Option<String>> = body.escalate_provider.map(|opt| {
+        opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    });
+    let escalate_arg: Option<Option<&str>> = escalate_owned
+        .as_ref()
+        .map(|opt| opt.as_deref());
+    let cmd_clean = body
+        .command
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let prompt_clean = body
+        .prompt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let repo_clean = body
+        .repo_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     match state.db.update_task_details(
         &id,
         &body.name,
@@ -480,10 +510,10 @@ async fn update_task(
         &body.notify_policy,
         &body.tier,
         &body.provider,
-        body.escalate_provider.as_deref(),
-        body.command.as_deref(),
-        body.prompt.as_deref(),
-        body.repo_path.as_deref(),
+        escalate_arg,
+        cmd_clean.as_deref(),
+        prompt_clean.as_deref(),
+        repo_clean.as_deref(),
     ) {
         Ok(true) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
         Ok(false) => err_json(StatusCode::NOT_FOUND, "Task not found".into()),
@@ -638,6 +668,37 @@ async fn list_handoffs(
     }
 }
 
+/// R2-P1-02: Strictly read-only handoff fetch returning full untruncated `resume_prompt`
+/// without mutating ownership (`claimed_by` / `status`).
+async fn get_handoff_by_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.db.get_session_handoff(&id) {
+        Ok(Some(h)) => (StatusCode::OK, Json(h)).into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "Handoff not found".into()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// R2-P1-04 + R3-P2-02: Dry-run preview sharing the EXACT same backend prompt builder as
+/// `capture_handoff` (zero DB writes, zero WIP commits) plus full uncapped `dirty_files_count`.
+async fn preview_handoff(
+    Json(req): Json<CaptureHandoffReq>,
+) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || telemetry::preview_session_handoff_with_counts(req)).await {
+        Ok(Ok((draft, dirty_files_count))) => {
+            let mut val = serde_json::to_value(draft).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("dirty_files_count".into(), json!(dirty_files_count));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn capture_handoff(
     State(state): State<AppState>,
     Json(req): Json<CaptureHandoffReq>,
@@ -746,32 +807,77 @@ async fn update_queue_config(
 struct BrainQuery {
     q: Option<String>,
     scope: Option<String>,
+    repo_key: Option<String>,
     kind: Option<String>,
+    pinned: Option<bool>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn list_or_search_brain(
     State(state): State<AppState>,
     Query(q): Query<BrainQuery>,
 ) -> impl IntoResponse {
-    let limit = q.limit.unwrap_or(60).min(200);
+    let limit = q.limit.unwrap_or(60).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0);
+    let pinned_only = q.pinned.unwrap_or(false);
+    let kind_filter = q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let res = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(query) => state.db.search_memories(query, q.scope.as_deref(), limit),
-        None => state
-            .db
-            .list_memories(q.scope.as_deref(), q.kind.as_deref(), limit),
+        Some(query) => state.db.search_memories_paged_scoped(
+            query,
+            q.scope.as_deref(),
+            q.repo_key.as_deref(),
+            kind_filter,
+            pinned_only,
+            limit,
+            offset,
+        ),
+        None => state.db.list_memories_paged_scoped(
+            q.scope.as_deref(),
+            q.repo_key.as_deref(),
+            kind_filter,
+            pinned_only,
+            limit,
+            offset,
+        ),
     };
+    let total_all = state.db.memory_count().unwrap_or(0);
     match res {
-        Ok(items) => (StatusCode::OK, Json(json!({"items": items}))).into_response(),
+        Ok((items, total_matching)) => {
+            let has_more = (offset + items.len()) < (total_matching.max(0) as usize);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "items": items,
+                    "total_all": total_all,
+                    "total_matching": total_matching,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": has_more,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
+#[derive(Deserialize)]
+struct CreateMemoryBody {
+    #[serde(flatten)]
+    memory: NewMemory,
+    #[serde(default)]
+    repo_key: Option<String>,
+}
+
 async fn create_brain_memory(
     State(state): State<AppState>,
-    Json(body): Json<NewMemory>,
+    Json(body): Json<CreateMemoryBody>,
 ) -> impl IntoResponse {
-    match state.db.insert_memory(body) {
+    match state
+        .db
+        .insert_memory_with_repo_key(body.memory, body.repo_key.as_deref())
+    {
         Ok(item) => {
             let _ = state.db.log_event(
                 "memory",
@@ -1229,8 +1335,28 @@ async fn escalate_work_order(
 
 async fn list_tasks(State(state): State<AppState>) -> impl IntoResponse {
     let tasks = state.db.list_tasks().unwrap_or_default();
-    let runs = state.db.list_task_runs(None, 40).unwrap_or_default();
+    let runs = state
+        .db
+        .list_task_runs_for_overview(100)
+        .unwrap_or_default();
     Json(json!({"tasks": tasks, "runs": runs}))
+}
+
+#[derive(Deserialize, Default)]
+struct TaskRunsQuery {
+    limit: Option<usize>,
+}
+
+async fn list_task_runs_for_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<TaskRunsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    match state.db.list_task_runs(Some(&id), limit) {
+        Ok(runs) => (StatusCode::OK, Json(json!({"runs": runs}))).into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn create_task(
@@ -2978,7 +3104,7 @@ struct NotesQuery {
 async fn list_project_notes(Query(q): Query<NotesQuery>) -> impl IntoResponse {
     match orchestrator::list_project_notes(q.repo_path.as_deref()) {
         Ok(items) => (StatusCode::OK, Json(json!({ "items": items }))).into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 

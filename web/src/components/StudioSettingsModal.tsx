@@ -1,4 +1,4 @@
-import { lazy, MutableRefObject, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, MutableRefObject, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Brain,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Pin,
   Plug,
   RefreshCw,
   ShieldCheck,
@@ -21,6 +22,7 @@ import { getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
 import {
   beginDualLaneRequest,
+  buildProjectCheckoutLabelMap,
   classifyEndpointToBackend,
   createDualLaneWatermark,
   DualLaneWatermark,
@@ -29,6 +31,8 @@ import {
   hasEndpointControlChars,
   isLoopbackEndpointUrl,
   isProviderQuotaExhausted,
+  normalizeRepoKey,
+  ProjectScope,
   qrSvgToDataUri,
   reconcileDualLaneResponse,
   resolveProviderQuotaSnapshot,
@@ -50,6 +54,8 @@ export type SettingsTab = 'connections' | 'local' | 'memory' | 'rules' | 'remote
 interface Props {
   initialTab: SettingsTab;
   setup: SetupStatus | null;
+  projectScope?: ProjectScope | null;
+  availableProjects?: Array<ProjectScope & { label?: string }>;
   dualLaneWatermarkRef?: MutableRefObject<DualLaneWatermark>;
   getSetupDaemonState?: () => {
     retiredInstanceIds: ReadonlySet<string>;
@@ -60,9 +66,13 @@ interface Props {
   onToast: ShowToastFn;
 }
 
+const MEM_PAGE_SIZE = 25;
+
 export function StudioSettingsModal({
   initialTab,
   setup,
+  projectScope,
+  availableProjects = [],
   dualLaneWatermarkRef,
   getSetupDaemonState,
   onClose,
@@ -73,10 +83,74 @@ export function StudioSettingsModal({
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [busy, setBusy] = useState<string | null>(null);
 
+  // R2-P1-06 + R3-P1-04: Stable checkout identity remembered in a ref across Agora refreshes so
+  // even if a selected checkout temporarily disappears from live projects, its exact `{scope, repo_key}`
+  // is preserved intact and NEVER degraded to a bare scope!
+  const knownProjectOptionsRef = useRef<
+    Map<string, { optionValue: string; key: string; scope: string; repoKey?: string; label: string }>
+  >(new Map());
+
+  const projectScopeOptions = useMemo(() => {
+    const dedup = new Map<string, ProjectScope>();
+    for (const p of [...(projectScope ? [projectScope] : []), ...availableProjects]) {
+      const k = p.key || normalizeRepoKey(p.repoPath) || p.name;
+      if (!dedup.has(k)) dedup.set(k, { key: k, name: p.name, repoPath: p.repoPath ?? null });
+    }
+    const list = Array.from(dedup.values());
+    const labelMap = buildProjectCheckoutLabelMap(list);
+    const liveOpts = list.map((p) => {
+      const opt = {
+        optionValue: `proj:${p.key}`,
+        key: p.key,
+        scope: p.name,
+        repoKey: p.repoPath || undefined,
+        label: labelMap.get(p.key) ?? p.name,
+      };
+      knownProjectOptionsRef.current.set(opt.optionValue, opt);
+      return opt;
+    });
+    return liveOpts;
+  }, [projectScope, availableProjects]);
+
+  const initialProjOption = projectScope
+    ? `proj:${projectScope.key || normalizeRepoKey(projectScope.repoPath) || projectScope.name}`
+    : null;
+
   const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [memTotalAll, setMemTotalAll] = useState<number | null>(null);
+  const [memTotalMatching, setMemTotalMatching] = useState<number | null>(null);
+  const [memHasMore, setMemHasMore] = useState(false);
+  const [memLoading, setMemLoading] = useState(false);
+  const [memLoadingMore, setMemLoadingMore] = useState(false);
+  const [memError, setMemError] = useState<string | null>(null);
+  const [pinningIds, setPinningIds] = useState<Set<string>>(() => new Set());
   const [memQuery, setMemQuery] = useState('');
+  const [memScopeFilter, setMemScopeFilter] = useState<string>(() => initialProjOption ?? 'all');
+  const [memKindFilter, setMemKindFilter] = useState<'all' | 'pinned' | 'decision' | 'lesson' | 'handoff'>('all');
+  const [expandedMemId, setExpandedMemId] = useState<string | null>(null);
   const [newMemTitle, setNewMemTitle] = useState('');
   const [newMemBody, setNewMemBody] = useState('');
+  const [newMemScope, setNewMemScope] = useState<string>(() => initialProjOption ?? 'global');
+
+  const resolveOptionToApi = useCallback(
+    (optVal: string): { scope?: string; repo_key?: string } => {
+      if (optVal === 'all') return {};
+      if (optVal === 'global') return { scope: 'global' };
+      const hit =
+        projectScopeOptions.find((o) => o.optionValue === optVal) ??
+        knownProjectOptionsRef.current.get(optVal);
+      if (hit) return { scope: hit.scope, repo_key: hit.repoKey };
+      return { scope: optVal.replace(/^proj:/, '') };
+    },
+    [projectScopeOptions]
+  );
+
+  // Track both latest UI filters AND the filter key of the currently rendered rows (R2-P1-07!)
+  const memFilterRef = useRef({ query: memQuery, scope: memScopeFilter, kind: memKindFilter });
+  memFilterRef.current = { query: memQuery, scope: memScopeFilter, kind: memKindFilter };
+  const loadedFilterKeyRef = useRef<string>('');
+  const memCountRef = useRef(0);
+  memCountRef.current = memories.length;
 
   const [rules, setRules] = useState<SsotRule[]>([]);
   const [newRuleTitle, setNewRuleTitle] = useState('');
@@ -432,15 +506,141 @@ export function StudioSettingsModal({
     }
   }
 
+  // P1-12 + P1-13 + R2-P1-07/08 + R3-P1-05 + R3-P2-03:
+  // - Immediately clears stale rows on non-append filter replacement so failed filter B NEVER shows project A's actionable rows.
+  // - Supports preserving windows > 200 items across multi-page fetches on Pin/Unpin/Delete reconciliation.
+  const loadMemoriesPage = useCallback(
+    async (opts: {
+      offset: number;
+      append: boolean;
+      targetCount?: number;
+      clearOnStart?: boolean;
+      query: string;
+      scope: string;
+      kind: typeof memKindFilter;
+    }) => {
+      const filterKey = `${opts.query.trim()}|${opts.scope}|${opts.kind}`;
+      if (opts.append && loadedFilterKeyRef.current !== filterKey) return;
+      const seq = ++memSeqRef.current;
+      if (opts.append) {
+        setMemLoadingMore(true);
+      } else {
+        setMemLoading(true);
+        setMemHasMore(false);
+        if (opts.clearOnStart !== false) {
+          setMemories([]);
+          setMemTotalMatching(null);
+        }
+      }
+      setMemError(null);
+      const apiScope = resolveOptionToApi(opts.scope);
+      try {
+        if (!opts.append && (opts.targetCount ?? MEM_PAGE_SIZE) > 200) {
+          const want = opts.targetCount!;
+          const accumulated: MemoryItem[] = [];
+          const seen = new Set<string>();
+          let curOffset = 0;
+          let lastTotalAll: number | undefined;
+          let lastTotalMatch: number | undefined;
+          let lastHasMore = false;
+          while (accumulated.length < want) {
+            const chunkLimit = Math.min(200, want - accumulated.length);
+            const res = await api.brainList({
+              q: opts.query.trim() || undefined,
+              scope: apiScope.scope,
+              repo_key: apiScope.repo_key,
+              kind: opts.kind !== 'all' && opts.kind !== 'pinned' ? opts.kind : undefined,
+              pinned: opts.kind === 'pinned' ? true : undefined,
+              limit: chunkLimit,
+              offset: curOffset,
+            });
+            if (!mountedRef.current || seq !== memSeqRef.current) return;
+            for (const item of res.items) {
+              if (!seen.has(item.id)) {
+                seen.add(item.id);
+                accumulated.push(item);
+              }
+            }
+            if (typeof res.total_all === 'number') lastTotalAll = res.total_all;
+            if (typeof res.total_matching === 'number') lastTotalMatch = res.total_matching;
+            lastHasMore = Boolean(res.has_more);
+            if (!lastHasMore || res.items.length === 0) break;
+            curOffset += res.items.length;
+          }
+          loadedFilterKeyRef.current = filterKey;
+          setMemories(accumulated);
+          if (typeof lastTotalAll === 'number') setMemTotalAll(lastTotalAll);
+          if (typeof lastTotalMatch === 'number') setMemTotalMatching(lastTotalMatch);
+          setMemHasMore(lastHasMore);
+        } else {
+          const res = await api.brainList({
+            q: opts.query.trim() || undefined,
+            scope: apiScope.scope,
+            repo_key: apiScope.repo_key,
+            kind: opts.kind !== 'all' && opts.kind !== 'pinned' ? opts.kind : undefined,
+            pinned: opts.kind === 'pinned' ? true : undefined,
+            limit: Math.min(200, opts.targetCount ?? MEM_PAGE_SIZE),
+            offset: opts.offset,
+          });
+          if (!mountedRef.current || seq !== memSeqRef.current) return;
+          loadedFilterKeyRef.current = filterKey;
+          setMemories((prev) => {
+            if (!opts.append) return res.items;
+            const seen = new Set(prev.map((x) => x.id));
+            return [...prev, ...res.items.filter((x) => !seen.has(x.id))];
+          });
+          if (typeof res.total_all === 'number') setMemTotalAll(res.total_all);
+          if (typeof res.total_matching === 'number') setMemTotalMatching(res.total_matching);
+          setMemHasMore(Boolean(res.has_more));
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== memSeqRef.current) return;
+        if (!opts.append) {
+          setMemories([]);
+          setMemTotalMatching(null);
+          setMemHasMore(false);
+        }
+        setMemError(
+          err instanceof Error
+            ? err.message
+            : t('Não foi possível carregar as notas agora.', 'Could not load notes right now.')
+        );
+      } finally {
+        if (mountedRef.current && seq === memSeqRef.current) {
+          setMemLoading(false);
+          setMemLoadingMore(false);
+        }
+      }
+    },
+    [resolveOptionToApi, t]
+  );
+
   useEffect(() => {
     if (tab === 'memory') {
-      const seq = ++memSeqRef.current;
-      api
-        .brainList({ q: memQuery || undefined })
-        .then((r) => {
-          if (seq === memSeqRef.current) setMemories(r.items);
-        })
-        .catch(() => {});
+      // R3-P1-05 + R4: Synchronously invalidate any in-flight request BEFORE the debounce window
+      // so a delayed filter-A response can NEVER restore actionable rows while filter B is active!
+      memSeqRef.current += 1;
+      loadedFilterKeyRef.current = '';
+      setMemLoading(true);
+      setMemLoadingMore(false);
+      setMemHasMore(false);
+      setMemError(null);
+      setMemories([]);
+      setMemTotalMatching(null);
+      const timer = window.setTimeout(() => {
+        void loadMemoriesPage({
+          offset: 0,
+          append: false,
+          clearOnStart: true,
+          query: memQuery,
+          scope: memScopeFilter,
+          kind: memKindFilter,
+        });
+      }, memQuery.trim() ? 180 : 0);
+      return () => {
+        window.clearTimeout(timer);
+        memSeqRef.current += 1;
+      };
     } else if (tab === 'rules') {
       api.rulesList().then((r) => setRules(r.rules)).catch(() => {});
     } else if (tab === 'remote') {
@@ -462,7 +662,7 @@ export function StudioSettingsModal({
           if (seq === remoteSeqRef.current) setRemoteLoading(false);
         });
     }
-  }, [tab, memQuery]);
+  }, [tab, memQuery, memScopeFilter, memKindFilter]);
 
   async function handleConnect(p: 'claude' | 'codex' | 'gemini') {
     setBusy(p);
@@ -1067,112 +1267,359 @@ equinox filter -- git status`
             </div>
           )}
 
-          {/* TAB 3: SHARED MEMORY */}
-          {tab === 'memory' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <input
-                  className="eq-input"
-                  style={{ flex: 1, minWidth: 160 }}
-                  placeholder={t('Buscar na memória compartilhada…', 'Search shared memory…')}
-                  value={memQuery}
-                  onChange={(e) => setMemQuery(e.target.value)}
-                />
-                <button
-                  className="eq-btn soft sm"
-                  onClick={async () => {
-                    const r = await api.wikiAutoMem();
-                    onToast(
-                      t(
-                        `${tn(r.sessions_ingested, ['sessão lida', 'sessões lidas'], ['session read', 'sessions read'])}, ${tn(r.memories_created, ['nota salva', 'notas salvas'], ['note saved', 'notes saved'])}.`,
-                        `Read ${tn(r.sessions_ingested, ['sessão', 'sessões'], ['session', 'sessions'])}, saved ${tn(r.memories_created, ['nota', 'notas'], ['note', 'notes'])}.`
-                      )
-                    );
-                    api.brainList().then((b) => setMemories(b.items)).catch(() => {});
-                  }}
-                >
-                  <Sparkles size={12} /> {t('Capturar sessões', 'Capture sessions')}
-                </button>
-                <button
-                  className="eq-btn soft sm"
-                  onClick={async () => {
-                    const r = await api.brainConsolidate();
-                    onToast(
-                      t(
-                        `${tn(r.created.length, ['resumo consolidado', 'resumos consolidados'], ['summary consolidated', 'summaries consolidated'])} na GPU.`,
-                        `Consolidated ${tn(r.created.length, ['resumo', 'resumos'], ['summary', 'summaries'])} on local GPU.`
-                      )
-                    );
-                    api.brainList().then((b) => setMemories(b.items)).catch(() => {});
-                  }}
-                >
-                  {t('Consolidar', 'Consolidate')}
-                </button>
-              </div>
-
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newMemTitle.trim() || !newMemBody.trim()) return;
-                  await api.brainCreate({
-                    kind: 'decision',
-                    scope: 'global',
-                    title: newMemTitle.trim(),
-                    content: newMemBody.trim(),
-                    source_provider: 'user',
-                    tags: [],
-                    pinned: true,
+          {/* TAB 3: SHARED MEMORY & NOTES (Server-paginated, checkout-isolated, accessible) */}
+          {tab === 'memory' && (() => {
+            const optionByValue = new Map<string, { key: string; value: string; label: string }>();
+            optionByValue.set('global', { key: '__global__', value: 'global', label: t('Global', 'Global') });
+            for (const o of projectScopeOptions) {
+              optionByValue.set(o.optionValue, { key: o.key, value: o.optionValue, label: o.label });
+            }
+            // R3-P1-04: Retain currently selected offline checkout option in dropdowns so its identity never vanishes!
+            for (const activeVal of [memScopeFilter, newMemScope]) {
+              if (activeVal && activeVal !== 'all' && !optionByValue.has(activeVal)) {
+                const remembered = knownProjectOptionsRef.current.get(activeVal);
+                if (remembered) {
+                  optionByValue.set(activeVal, {
+                    key: remembered.key,
+                    value: remembered.optionValue,
+                    label: remembered.label,
                   });
-                  setNewMemTitle('');
-                  setNewMemBody('');
-                  onToast(t('Nota salva na memória de todas as IAs.', 'Saved to shared memory for all AIs.'));
-                  api.brainList().then((b) => setMemories(b.items)).catch(() => {});
-                }}
-                style={{ display: 'flex', gap: 8 }}
-              >
-                <input
-                  className="eq-input"
-                  placeholder={t('Título rápido', 'Short title')}
-                  value={newMemTitle}
-                  onChange={(e) => setNewMemTitle(e.target.value)}
-                  required
-                />
-                <input
-                  className="eq-input"
-                  placeholder={t('Preferência ou decisão', 'Preference or decision')}
-                  value={newMemBody}
-                  onChange={(e) => setNewMemBody(e.target.value)}
-                  required
-                />
-                <button className="eq-btn primary sm" type="submit">
-                  {t('Salvar', 'Save')}
-                </button>
-              </form>
+                }
+              }
+            }
+            const scopeOptionList = Array.from(optionByValue.values());
 
-              <div className="st-panel">
-                {memories.slice(0, 12).map((m) => (
-                  <div key={m.id} className="st-row">
-                    <div style={{ minWidth: 0 }}>
-                      <div className="st-row-title">{m.title}</div>
-                      <div className="st-row-sub">
-                        {m.scope} · {m.content.slice(0, 110)}
-                      </div>
-                    </div>
-                    <button
-                      className="st-icon-btn"
-                      aria-label={t('Remover nota', 'Delete note')}
-                      onClick={async () => {
-                        await api.brainDelete(m.id);
-                        setMemories((prev) => prev.filter((x) => x.id !== m.id));
-                      }}
-                    >
-                      <Trash2 size={13} />
+            const reloadMemoriesLatest = (preserveWindow = false) => {
+              const f = memFilterRef.current;
+              const latestKey = `${f.query.trim()}|${f.scope}|${f.kind}`;
+              const targetCount = preserveWindow
+                ? Math.max(MEM_PAGE_SIZE, memCountRef.current)
+                : MEM_PAGE_SIZE;
+              void loadMemoriesPage({
+                offset: 0,
+                append: false,
+                targetCount,
+                clearOnStart: !preserveWindow || loadedFilterKeyRef.current !== latestKey,
+                query: f.query,
+                scope: f.scope,
+                kind: f.kind,
+              });
+            };
+            const matchingTotal = memTotalMatching ?? memories.length;
+            const remainingCount = Math.max(0, matchingTotal - memories.length);
+            const numLoc = locale === 'en' ? 'en-US' : 'pt-BR';
+            const currentFilterKey = `${memQuery.trim()}|${memScopeFilter}|${memKindFilter}`;
+            const canLoadMore = memHasMore && !memLoading && !memLoadingMore && loadedFilterKeyRef.current === currentFilterKey;
+
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                {/* Search + Project Scope + Utility actions */}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    type="search"
+                    className="eq-input"
+                    style={{ flex: '1 1 180px' }}
+                    placeholder={t('Buscar notas, decisões ou projetos…', 'Search notes, decisions, or projects…')}
+                    aria-label={t('Buscar na memória compartilhada', 'Search shared memory')}
+                    value={memQuery}
+                    onChange={(e) => setMemQuery(e.target.value)}
+                  />
+                  <select
+                    className="eq-input"
+                    style={{ width: 'auto', minWidth: 132 }}
+                    aria-label={t('Filtrar por escopo', 'Filter by project scope')}
+                    value={memScopeFilter}
+                    onChange={(e) => setMemScopeFilter(e.target.value)}
+                  >
+                    <option value="all">{t('Todos os escopos', 'All scopes')}</option>
+                    {scopeOptionList.map((sc) => (
+                      <option key={sc.key} value={sc.value}>
+                        {sc.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="eq-btn soft sm"
+                    onClick={async () => {
+                      try {
+                        const r = await api.wikiAutoMem();
+                        onToast(
+                          t(
+                            `${tn(r.sessions_ingested, ['sessão lida', 'sessões lidas'], ['session read', 'sessions read'])}, ${tn(r.memories_created, ['nota salva', 'notas salvas'], ['note saved', 'notes saved'])}.`,
+                            `Read ${tn(r.sessions_ingested, ['sessão', 'sessões'], ['session', 'sessions'])}, saved ${tn(r.memories_created, ['nota', 'notas'], ['note', 'notes'])}.`
+                          )
+                        );
+                        reloadMemoriesLatest();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Falha ao capturar sessões.', 'Could not capture sessions.'));
+                      }
+                    }}
+                  >
+                    <Sparkles size={12} /> {t('Capturar sessões', 'Capture sessions')}
+                  </button>
+                  <button
+                    type="button"
+                    className="eq-btn soft sm"
+                    onClick={async () => {
+                      try {
+                        const r = await api.brainConsolidate();
+                        onToast(
+                          t(
+                            `${tn(r.created.length, ['resumo consolidado', 'resumos consolidados'], ['summary consolidated', 'summaries consolidated'])} na GPU.`,
+                            `Consolidated ${tn(r.created.length, ['resumo', 'resumos'], ['summary', 'summaries'])} on local GPU.`
+                          )
+                        );
+                        reloadMemoriesLatest();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : t('Falha ao consolidar memória.', 'Could not consolidate memory.'));
+                      }
+                    }}
+                  >
+                    {t('Consolidar', 'Consolidate')}
+                  </button>
+                </div>
+
+                {/* Kind filter pills + exact server count summary */}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="eq-seg" role="group" aria-label={t('Filtrar tipo de nota', 'Filter note kind')}>
+                    {([
+                      { id: 'all', label: t('Todas', 'All') },
+                      { id: 'pinned', label: t('Fixadas', 'Pinned') },
+                      { id: 'decision', label: t('Decisões', 'Decisions') },
+                      { id: 'lesson', label: t('Lições', 'Lessons') },
+                      { id: 'handoff', label: t('Bastões', 'Handoffs') },
+                    ] as const).map((k) => (
+                      <button
+                        key={k.id}
+                        type="button"
+                        className={`eq-seg-btn ${memKindFilter === k.id ? 'active' : ''}`}
+                        onClick={() => setMemKindFilter(k.id)}
+                      >
+                        {k.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
+                    {memLoading
+                      ? t('Buscando…', 'Searching…')
+                      : t(
+                          `Mostrando ${memories.length.toLocaleString(numLoc)} de ${matchingTotal.toLocaleString(numLoc)} ${matchingTotal === 1 ? 'nota' : 'notas'}${memTotalAll != null && memTotalAll > matchingTotal ? ` (${memTotalAll.toLocaleString(numLoc)} no total)` : ''}`,
+                          `Showing ${memories.length.toLocaleString(numLoc)} of ${matchingTotal.toLocaleString(numLoc)} ${matchingTotal === 1 ? 'note' : 'notes'}${memTotalAll != null && memTotalAll > matchingTotal ? ` (${memTotalAll.toLocaleString(numLoc)} total)` : ''}`
+                        )}
+                  </span>
+                </div>
+
+                {memError && (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: '8px 12px',
+                      borderRadius: 8,
+                      border: '1px solid rgba(220, 38, 38, 0.35)',
+                      background: 'rgba(220, 38, 38, 0.08)',
+                      color: 'var(--eq-red)',
+                      fontSize: 12.5,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span>{memError}</span>
+                    <button type="button" className="eq-btn ghost sm" onClick={() => reloadMemoriesLatest()}>
+                      {t('Tentar novamente', 'Retry')}
                     </button>
                   </div>
-                ))}
+                )}
+
+                {/* Quick-add scoped note */}
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!newMemTitle.trim() || !newMemBody.trim()) return;
+                    const resolvedNew = resolveOptionToApi(newMemScope || 'global');
+                    try {
+                      await api.brainCreate({
+                        kind: 'decision',
+                        scope: resolvedNew.scope || 'global',
+                        repo_key: resolvedNew.repo_key,
+                        title: newMemTitle.trim(),
+                        content: newMemBody.trim(),
+                        source_provider: 'user',
+                        tags: [],
+                        pinned: true,
+                      });
+                      setNewMemTitle('');
+                      setNewMemBody('');
+                      onToast(t('Nota salva na memória compartilhada.', 'Saved to shared memory.'));
+                      reloadMemoriesLatest(true);
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : t('Não foi possível salvar a nota.', 'Could not save note.'));
+                    }
+                  }}
+                  style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}
+                >
+                  <select
+                    className="eq-input"
+                    style={{ width: 'auto', minWidth: 108 }}
+                    aria-label={t('Escopo da nova nota', 'Scope for new note')}
+                    value={newMemScope}
+                    onChange={(e) => setNewMemScope(e.target.value)}
+                  >
+                    {scopeOptionList.map((sc) => (
+                      <option key={sc.key} value={sc.value}>
+                        {sc.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="eq-input"
+                    style={{ flex: '1 1 130px' }}
+                    placeholder={t('Título rápido', 'Short title')}
+                    value={newMemTitle}
+                    onChange={(e) => setNewMemTitle(e.target.value)}
+                    required
+                  />
+                  <input
+                    className="eq-input"
+                    style={{ flex: '2 1 180px' }}
+                    placeholder={t('Preferência ou decisão', 'Preference or decision')}
+                    value={newMemBody}
+                    onChange={(e) => setNewMemBody(e.target.value)}
+                    required
+                  />
+                  <button className="eq-btn primary sm" type="submit">
+                    {t('Salvar', 'Save')}
+                  </button>
+                </form>
+
+                {/* Server-paginated, keyboard-accessible expandable notes list (P2-07) */}
+                <div className="st-panel">
+                  {memories.length === 0 ? (
+                    <div className="eq-empty" style={{ padding: 20 }}>
+                      {memLoading
+                        ? t('Carregando notas…', 'Loading notes…')
+                        : t('Nenhuma nota encontrada para este filtro.', 'No notes match this filter.')}
+                    </div>
+                  ) : (
+                    memories.map((m) => {
+                      const isExpanded = expandedMemId === m.id;
+                      const isPinning = pinningIds.has(m.id);
+                      return (
+                        <div key={m.id} className="st-row" style={{ alignItems: 'flex-start', gap: 10 }}>
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={() => setExpandedMemId(isExpanded ? null : m.id)}
+                            style={{
+                              minWidth: 0,
+                              flex: 1,
+                              textAlign: 'left',
+                              background: 'transparent',
+                              border: 'none',
+                              padding: 0,
+                              color: 'inherit',
+                              font: 'inherit',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span>{m.title}</span>
+                              <span className="eq-pill gray" style={{ fontSize: 10 }}>{m.scope}</span>
+                              <span className="eq-pill gray" style={{ fontSize: 10 }}>{m.kind}</span>
+                            </div>
+                            <div
+                              className="st-row-sub"
+                              style={{
+                                whiteSpace: isExpanded ? 'pre-wrap' : undefined,
+                                wordBreak: 'break-word',
+                                marginTop: 2,
+                              }}
+                            >
+                              {isExpanded ? m.content : m.content.length > 120 ? `${m.content.slice(0, 120)}…` : m.content}
+                            </div>
+                          </button>
+                          <div style={{ display: 'inline-flex', gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="st-icon-btn"
+                              disabled={isPinning}
+                              aria-pressed={m.pinned}
+                              aria-label={m.pinned ? t('Desafixar nota', 'Unpin note') : t('Fixar nota', 'Pin note')}
+                              title={m.pinned ? t('Desafixar', 'Unpin') : t('Fixar', 'Pin')}
+                              onClick={async () => {
+                                if (pinningIds.has(m.id)) return;
+                                const nextPinned = !m.pinned;
+                                setPinningIds((prev) => new Set(prev).add(m.id));
+                                try {
+                                  await api.brainPin(m.id, nextPinned);
+                                  // R2-P1-08: Reconcile server-side membership, ordering, counts & offsets cleanly!
+                                  reloadMemoriesLatest(true);
+                                } catch (err) {
+                                  onToast(err instanceof Error ? err.message : t('Falha ao atualizar fixação.', 'Could not update pin.'));
+                                } finally {
+                                  setPinningIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(m.id);
+                                    return next;
+                                  });
+                                }
+                              }}
+                            >
+                              <Pin size={13} color={m.pinned ? 'var(--eq-blue)' : undefined} />
+                            </button>
+                            <button
+                              type="button"
+                              className="st-icon-btn"
+                              aria-label={t('Remover nota', 'Delete note')}
+                              onClick={async () => {
+                                try {
+                                  await api.brainDelete(m.id);
+                                  reloadMemoriesLatest(true);
+                                } catch (err) {
+                                  onToast(err instanceof Error ? err.message : t('Não foi possível remover a nota.', 'Could not delete note.'));
+                                }
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {canLoadMore && (
+                  <div style={{ display: 'flex', justifyContent: 'center' }}>
+                    <button
+                      type="button"
+                      className="eq-btn soft sm"
+                      disabled={memLoading || memLoadingMore}
+                      onClick={() => {
+                        const f = memFilterRef.current;
+                        void loadMemoriesPage({
+                          offset: memories.length,
+                          append: true,
+                          query: f.query,
+                          scope: f.scope,
+                          kind: f.kind,
+                        });
+                      }}
+                    >
+                      {memLoadingMore
+                        ? t('Carregando…', 'Loading…')
+                        : t(
+                            `Carregar mais (${remainingCount.toLocaleString(numLoc)} restantes)`,
+                            `Load more (${remainingCount.toLocaleString(numLoc)} remaining)`
+                          )}
+                    </button>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* TAB 4: UNIFIED RULES */}
           {tab === 'rules' && (

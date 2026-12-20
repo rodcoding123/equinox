@@ -2876,4 +2876,93 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.equal(rcRecomputed.split('. ').length, 1, 'P2-11: Takeaway must be strictly ONE sentence!');
 }
 
+// 24. Cycle 3 Global Project Scope, Fuzzy Command Palette & Automation Diagnostics
+{
+  const {
+    normalizeRepoKey,
+    matchesProjectScope,
+    buildDuplicateProjectNameSet,
+    formatProjectCheckoutLabel,
+    findProjectForSession,
+    fuzzyScoreCommand,
+    extractTaskFailureReason,
+  } = selectors;
+
+  // normalizeRepoKey preserves POSIX case & literal backslashes while folding Windows paths
+  assert.equal(normalizeRepoKey('D:\\Dev\\outfight\\Equinox\\'), 'd:/dev/outfight/equinox');
+  assert.equal(normalizeRepoKey('d:/dev/outfight/equinox'), 'd:/dev/outfight/equinox');
+  assert.notEqual(normalizeRepoKey('/srv/Alpha'), normalizeRepoKey('/srv/alpha'));
+  assert.notEqual(normalizeRepoKey('/srv/Alpha\\Repo'), normalizeRepoKey('/srv/alpha/repo'));
+
+  // matchesProjectScope isolates same-basename checkouts cleanly via projectKey AND repoPath (P1-02)
+  const scopeOne = { key: 'p_one', name: 'Alpha', repoPath: 'D:/one/Alpha' };
+  assert.equal(matchesProjectScope({ repoPath: 'd:\\one\\alpha', project: 'Alpha' }, scopeOne), true);
+  assert.equal(matchesProjectScope({ repoPath: 'D:/two/Alpha', project: 'Alpha' }, scopeOne), false);
+  assert.equal(matchesProjectScope({ projectKey: 'p_two', project: 'Alpha' }, scopeOne), false, 'P1-02: Distinct projectKey must NOT fall back to display name!');
+  assert.equal(matchesProjectScope({ project: 'Alpha' }, scopeOne), true);
+  assert.equal(matchesProjectScope({ project: 'Beta' }, scopeOne), false);
+  assert.equal(matchesProjectScope({ project: 'Anything' }, null), true);
+
+  // buildDuplicateProjectNameSet + formatProjectCheckoutLabel disambiguate duplicate checkouts
+  const dupSet = buildDuplicateProjectNameSet([
+    { project: 'Alpha' },
+    { project: 'alpha' },
+    { project: 'Equinox' },
+  ]);
+  assert.equal(dupSet.has('alpha'), true);
+  assert.equal(dupSet.has('equinox'), false);
+  assert.equal(formatProjectCheckoutLabel('Equinox', 'D:\\Dev\\Equinox', dupSet), 'Equinox');
+  assert.equal(formatProjectCheckoutLabel('Alpha', '/mnt/work/Alpha', dupSet), 'Alpha (work/Alpha)');
+  assert.notEqual(
+    formatProjectCheckoutLabel('Alpha', '/mnt/one/Alpha', dupSet),
+    formatProjectCheckoutLabel('Alpha', '/mnt/two/Alpha', dupSet)
+  );
+
+  // buildProjectCheckoutLabelMap disambiguates deep-matching duplicate checkouts (`/a/work/Alpha` vs `/b/work/Alpha` — R2-P1-06!)
+  const deepLabels = selectors.buildProjectCheckoutLabelMap([
+    { key: '/a/work/Alpha', name: 'Alpha', repoPath: '/a/work/Alpha' },
+    { key: '/b/work/Alpha', name: 'Alpha', repoPath: '/b/work/Alpha' },
+    { key: 'D:/Dev/Equinox', name: 'Equinox', repoPath: 'D:/Dev/Equinox' },
+  ]);
+  assert.equal(deepLabels.get('D:/Dev/Equinox'), 'Equinox');
+  assert.equal(deepLabels.get('/a/work/Alpha'), 'Alpha (a/work/Alpha)');
+  assert.equal(deepLabels.get('/b/work/Alpha'), 'Alpha (b/work/Alpha)');
+  assert.notEqual(deepLabels.get('/a/work/Alpha'), deepLabels.get('/b/work/Alpha'));
+
+  // findProjectForSession matches exact session id BEFORE path, and preserves POSIX case (Codex P1-02 repro!)
+  const posixProjects = [
+    { project: 'Alpha', project_key: '/mnt/alpha', repo_path: '/mnt/alpha', sessions: [{ id: 's1' }] },
+    { project: 'Alpha', project_key: '/mnt/ALPHA', repo_path: '/mnt/ALPHA', sessions: [{ id: 's2' }] },
+  ];
+  assert.equal(
+    findProjectForSession(posixProjects, { id: 's2', repo_path: '/mnt/alpha', project: 'Alpha' })?.project_key,
+    '/mnt/ALPHA',
+    'P1-02: Exact session id match must win over earlier path!'
+  );
+  assert.equal(
+    findProjectForSession(posixProjects, { id: 's9', repo_path: '/mnt/ALPHA', project: 'Alpha' })?.project_key,
+    '/mnt/ALPHA',
+    'P1-02: POSIX repo match must remain case-sensitive!'
+  );
+
+  // fuzzyScoreCommand ranks exact > prefix > word-boundary > subsequence > non-match
+  const sExact = fuzzyScoreCommand('health', 'Health');
+  const sPrefix = fuzzyScoreCommand('hea', 'Health — Limits');
+  const sSubseq = fuzzyScoreCommand('hlim', 'Health — Limits');
+  const sNone = fuzzyScoreCommand('zzz', 'Health — Limits');
+  assert.ok(sExact > sPrefix && sPrefix > sSubseq && sSubseq > 0 && sNone === 0);
+
+  // extractTaskFailureReason picks highest-signal diagnostic line from newest failed run
+  const reason = extractTaskFailureReason(
+    [
+      { task_id: 't1', status: 'failed', started_at: '2026-12-19T10:00:00Z', output: 'old error' },
+      { task_id: 't1', status: 'failed', started_at: '2026-12-20T10:00:00Z', output: '---\nStarting check...\nError: cargo test exited with code 101\n' },
+      { task_id: 't2', status: 'ok', started_at: '2026-12-20T11:00:00Z', output: 'all green' },
+    ],
+    't1'
+  );
+  assert.equal(reason, 'Error: cargo test exited with code 101');
+  assert.equal(extractTaskFailureReason([{ task_id: 't2', status: 'ok', output: 'ok' }], 't2'), null);
+}
+
 console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

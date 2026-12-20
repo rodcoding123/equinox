@@ -241,6 +241,55 @@ pub async fn run_task(
         .get_task(&task_id)?
         .ok_or_else(|| anyhow!("Scheduled task `{task_id}` not found"))?;
 
+    // P1-18: Validate required command/prompt BEFORE inserting a "running" task_run record so
+    // misconfigured routines can never leave permanently stuck "running" rows in SQLite.
+    match task.tier.as_str() {
+        "t0_script" => {
+            if task
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(anyhow!("T0 script task `{}` has no command set", task.name));
+            }
+        }
+        "t1_local" => {
+            if task
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(anyhow!("T1 local task `{}` has no prompt", task.name));
+            }
+        }
+        "t2_hybrid" => {
+            if task
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(anyhow!("T2 hybrid task `{}` has no prompt", task.name));
+            }
+        }
+        _ => {
+            if task
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(anyhow!("T3 frontier task `{}` has no prompt", task.name));
+            }
+        }
+    }
+
     let started = Utc::now().to_rfc3339();
     let t0 = Instant::now();
     let mut run = TaskRun {
@@ -364,24 +413,39 @@ pub async fn run_task(
                         }
                         Err(e) => format!("Local engine unavailable/failed: {e}"),
                     };
-                    let target = task
+                    // R2-P1-01: Respect explicit opt-out (`escalate_provider = Some("none")`) on
+                    // `t2_hybrid` so local failures NEVER transmit prompts to cloud when opted out.
+                    let explicit_opt_out = task
                         .escalate_provider
                         .as_deref()
-                        .unwrap_or(&cfg.routing.default_escalate_provider);
-                    let esc_prompt = format!(
-                        "Equinox Tier-2 Hybrid Escalation for scheduled task `{}`.\nLocal first-pass note:\n{}\n\nOriginal task instructions:\n{}",
-                        task.name, reason, prompt
-                    );
-                    match run_provider_prompt(&db, &cfg, &engine, target, &esc_prompt, task.repo_path.as_deref()).await {
-                        Ok((esc_out, _)) => {
-                            run.status = "escalated".to_string();
-                            run.escalated = true;
-                            run.provider_used = target.to_string();
-                            run.output = format!("--- LOCAL TRIAGE ---\n{reason}\n\n--- ESCALATED TO {target} ---\n{esc_out}");
-                        }
-                        Err(e) => {
-                            run.status = "failed".to_string();
-                            run.output = format!("{reason}\n\nEscalation to {target} failed: {e}");
+                        .map(str::trim)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+                    if explicit_opt_out {
+                        run.status = "failed".to_string();
+                        run.provider_used = "local".to_string();
+                        run.output = format!("{reason}\n\nEscalation disabled for this routine.");
+                    } else {
+                        let target = task
+                            .escalate_provider
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&cfg.routing.default_escalate_provider);
+                        let esc_prompt = format!(
+                            "Equinox Tier-2 Hybrid Escalation for scheduled task `{}`.\nLocal first-pass note:\n{}\n\nOriginal task instructions:\n{}",
+                            task.name, reason, prompt
+                        );
+                        match run_provider_prompt(&db, &cfg, &engine, target, &esc_prompt, task.repo_path.as_deref()).await {
+                            Ok((esc_out, _)) => {
+                                run.status = "escalated".to_string();
+                                run.escalated = true;
+                                run.provider_used = target.to_string();
+                                run.output = format!("--- LOCAL TRIAGE ---\n{reason}\n\n--- ESCALATED TO {target} ---\n{esc_out}");
+                            }
+                            Err(e) => {
+                                run.status = "failed".to_string();
+                                run.output = format!("{reason}\n\nEscalation to {target} failed: {e}");
+                            }
                         }
                     }
                 }

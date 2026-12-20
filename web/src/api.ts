@@ -2130,6 +2130,7 @@ export interface EconomicsReport {
   cost_mix: CostMix;
   providers: ProviderEconomics[];
   projects: ProjectEconomics[];
+  tail_projects?: ProjectEconomics[];
   models: ModelEconomics[];
   daily: DailyCostPoint[];
   opportunities: SavingsOpportunity[];
@@ -2402,16 +2403,36 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   overview: () => req<OverviewPayload>('/api/overview'),
-  brainList: (params?: { q?: string; scope?: string; kind?: string }) => {
+  brainList: (params?: {
+    q?: string;
+    scope?: string;
+    repo_key?: string;
+    kind?: string;
+    pinned?: boolean;
+    limit?: number;
+    offset?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.q) qs.set('q', params.q);
     if (params?.scope) qs.set('scope', params.scope);
+    if (params?.repo_key) qs.set('repo_key', params.repo_key);
     if (params?.kind) qs.set('kind', params.kind);
-    return req<{ items: MemoryItem[] }>(`/api/brain?${qs.toString()}`);
+    if (params?.pinned) qs.set('pinned', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    return req<{
+      items: MemoryItem[];
+      total_all?: number;
+      total_matching?: number;
+      offset?: number;
+      limit?: number;
+      has_more?: boolean;
+    }>(`/api/brain?${qs.toString()}`);
   },
   brainCreate: (body: {
     kind: string;
     scope: string;
+    repo_key?: string;
     title: string;
     content: string;
     source_provider: string;
@@ -2522,7 +2543,7 @@ export const api = {
       notify_policy: string;
       tier: string;
       provider: string;
-      escalate_provider?: string;
+      escalate_provider?: string | null;
       command?: string;
       prompt?: string;
       repo_path?: string;
@@ -2561,6 +2582,8 @@ export const api = {
     }),
   taskDelete: (id: string) => req<{ ok: boolean }>(`/api/tasks/${id}`, { method: 'DELETE' }),
   taskRun: (id: string) => req<TaskRun>(`/api/tasks/${id}/run`, { method: 'POST', body: '{}' }),
+  taskRuns: (id: string, limit = 20) =>
+    req<{ runs: TaskRun[] }>(`/api/tasks/${encodeURIComponent(id)}/runs?limit=${limit}`),
   providers: () => req<ProvidersPayload>('/api/providers'),
   setupStatus: () => req<SetupStatus>('/api/setup/status'),
   setupConnect: (provider: 'claude' | 'codex' | 'gemini') =>
@@ -2674,6 +2697,33 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return req<{ items: SessionHandoff[] }>(`/api/handoffs${suffix}`);
   },
+  handoffGet: (id: string) =>
+    req<SessionHandoff>(`/api/handoffs/${encodeURIComponent(id)}`),
+  handoffPreview: (body: {
+    live_session_id?: string;
+    source_provider?: string;
+    target_provider?: string;
+    project?: string;
+    repo_path?: string;
+    title?: string;
+    objective?: string;
+    completed_summary?: string;
+    pending_next_steps?: string;
+  }) =>
+    req<{
+      source_provider: string;
+      target_provider: string;
+      project: string;
+      repo_path: string;
+      git_branch: string | null;
+      git_head: string | null;
+      touched_files: string[];
+      dirty_files_count?: number;
+      resume_prompt: string;
+    }>('/api/handoffs/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   handoffCapture: (body: {
     live_session_id?: string;
     source_provider?: string;
@@ -2681,6 +2731,8 @@ export const api = {
     project?: string;
     repo_path?: string;
     title?: string;
+    objective?: string;
+    completed_summary?: string;
     pending_next_steps?: string;
     auto_wip_commit?: boolean;
   }) =>

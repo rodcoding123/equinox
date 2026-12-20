@@ -43,10 +43,13 @@ import {
   buildNeeds,
   isProviderQuotaExhausted,
   laneView,
+  matchesProjectScope,
   NeedCard,
   nextAi,
   normalizeProviderId,
+  normalizeRepoKey,
   pickBestAvailableProvider,
+  ProjectScope,
   providerName,
   QUOTA_EXHAUSTED_PCT,
   resolveProviderQuotaSnapshot,
@@ -57,7 +60,12 @@ import type { HealthDrawer } from './HealthView';
 interface Props {
   overview: OverviewPayload;
   setup: SetupStatus;
+  topology?: LiveTopologySnapshot | null;
   refreshTick: number;
+  projectScope?: ProjectScope | null;
+  onClearProjectScope?: () => void;
+  requestedHandoffOpen?: boolean;
+  onClearRequestedHandoff?: () => void;
   onNavigate: (tab: 'now' | 'flow' | 'health') => void;
   onCoordinateCollision?: (intent: CoordinateIntent) => void;
   onOpenSettings: (section?: 'connections' | 'local' | 'memory' | 'rules' | 'remote') => void;
@@ -87,7 +95,12 @@ function PhaseDisc({
 export function NowView({
   overview,
   setup,
+  topology: topologyProp,
   refreshTick,
+  projectScope,
+  onClearProjectScope,
+  requestedHandoffOpen,
+  onClearRequestedHandoff,
   onNavigate,
   onCoordinateCollision,
   onOpenSettings,
@@ -97,7 +110,24 @@ export function NowView({
 }: Props) {
   const { locale, t, tn } = useLocale();
   const [agora, setAgora] = useState<AgoraSnapshot | null>(() => getCached('agora'));
-  const [topology, setTopology] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
+  const [topologyState, setTopology] = useState<LiveTopologySnapshot | null>(() => getCached('topology'));
+  const topology = topologyState ?? topologyProp ?? null;
+  const [lastSavedHandoff, setLastSavedHandoff] = useState<{
+    projectKey: string;
+    target: string;
+    prompt: string;
+  } | null>(null);
+  const [hfServerPreview, setHfServerPreview] = useState<{
+    repoKey: string;
+    sessionId: string | undefined;
+    prompt: string;
+    branch: string | null;
+    dirtyCount: number;
+  } | null>(null);
+  const [hfPreviewLoading, setHfPreviewLoading] = useState(false);
+  const [hfPreviewError, setHfPreviewError] = useState<string | null>(null);
+  const hfPreviewSeqRef = useRef(0);
+  const handoffModalGenRef = useRef(0);
   const [econ, setEcon] = useState<EconomicsReport | null>(() => getCached('economics:30'));
   const [adaptive, setAdaptive] = useState<AdaptiveDashboard | null>(() => getCached('adaptive'));
   const [econStatus, setEconStatus] = useState<'loading' | 'ready' | 'error'>(() =>
@@ -183,6 +213,9 @@ export function NowView({
   const [asking, setAsking] = useState(false);
 
   const [handoffOpen, setHandoffOpen] = useState(false);
+  const [hfPreviewOpen, setHfPreviewOpen] = useState(false);
+  const [copyFallback, setCopyFallback] = useState<{ title: string; text: string } | null>(null);
+  const copyFallbackRef = useRef<HTMLTextAreaElement>(null);
   const [hfProj, setHfProj] = useState('');
   const [hfRepo, setHfRepo] = useState('');
   const [hfFrom, setHfFrom] = useState<'claude' | 'codex' | 'gemini'>('claude');
@@ -285,6 +318,7 @@ export function NowView({
     activeProjKeyRef.current = null;
     setSelectedProjKey(null);
     setActiveBlocker(null);
+    setLastSavedHandoff(null);
   }
 
   function fetchGuardStatusForRepo(reqKey: string, repoPath: string) {
@@ -472,34 +506,42 @@ export function NowView({
     }
   }
 
-  async function handleClaimHandoff(id: string) {
+  async function copyWithFallback(text: string, title: string, successToast: string) {
+    if (!navigator.clipboard?.writeText) {
+      setCopyFallback({ title, text });
+      return;
+    }
     try {
-      const res = await api.handoffClaim(id, 'dashboard');
-      if (!navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      onToast(successToast);
+    } catch {
+      setCopyFallback({ title, text });
+    }
+  }
+
+  // P1-10 + R2-P1-02: Fetch full untruncated resume_prompt via read-only GET /api/handoffs/{id}
+  // (never truncates via Agora summary, never mutates ownership via handoffClaim!).
+  async function handleCopyPendingHandoff(handoffId: string | null, directPrompt?: string | null) {
+    let text = (directPrompt || '').trim();
+    if (!text && handoffId) {
+      try {
+        const full = await api.handoffGet(handoffId);
+        text = (full.resume_prompt || full.pending_next_steps || '').trim();
+      } catch (err) {
         onToast(
-          t(
-            'Bastão obtido, mas o navegador bloqueou a cópia automática.',
-            'Handoff claimed, but the browser blocked clipboard access.'
-          )
+          err instanceof Error
+            ? err.message
+            : t('Não foi possível carregar o prompt completo de retomada.', 'Could not load full resume prompt.')
         );
-        onRefresh();
         return;
       }
-      try {
-        await navigator.clipboard.writeText(res.markdown);
-        onToast(t('Prompt de retomada copiado.', 'Resume prompt copied.'));
-      } catch {
-        onToast(
-          t(
-            'Bastão obtido, mas não foi possível copiar automaticamente.',
-            'Handoff claimed, but automatic copy failed.'
-          )
-        );
-      }
-      onRefresh();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : t('Erro ao copiar retomada.', 'Could not copy resume prompt.'));
     }
+    if (!text) return;
+    await copyWithFallback(
+      text,
+      t('Copiar prompt de retomada', 'Copy resume prompt'),
+      t('Prompt de retomada copiado.', 'Resume prompt copied.')
+    );
   }
 
   async function handleGenerateReview(engine: 'local' | 'codex' | 'claude') {
@@ -769,9 +811,86 @@ export function NowView({
   }, [needs.urgentCount]);
 
   function closeHandoffModal() {
+    handoffModalGenRef.current += 1;
+    hfPreviewSeqRef.current += 1;
     setHandoffOpen(false);
+    setHfPreviewOpen(false);
+    setHfServerPreview(null);
+    setHfPreviewError(null);
+    setHfPreviewLoading(false);
     setHfSessionId(undefined);
   }
+
+  // R3-P1-01: Immediately clear cached server preview whenever target repo/session/route changes
+  // so collapsing Preview on checkout A and switching to B NEVER shows A's branch or dirty count!
+  useEffect(() => {
+    hfPreviewSeqRef.current += 1;
+    setHfServerPreview(null);
+    setHfPreviewError(null);
+  }, [hfRepo, hfProj, hfFrom, hfTo, hfSessionId]);
+
+  // R2-P1-04 + R3-P2-02: Fetch exact backend-assembled dry-run handoff preview with uncapped
+  // `dirty_files_count` and explicit error reporting (never silently substituting an approximate prompt).
+  useEffect(() => {
+    if (!handoffOpen || !hfPreviewOpen) return;
+    const seq = ++hfPreviewSeqRef.current;
+    const reqRepoKey = normalizeRepoKey(hfRepo);
+    const reqSessionId = hfSessionId;
+    setHfPreviewLoading(true);
+    setHfPreviewError(null);
+    const timer = window.setTimeout(() => {
+      api
+        .handoffPreview({
+          live_session_id: reqSessionId,
+          project: hfProj.trim() || undefined,
+          repo_path: hfRepo.trim() || undefined,
+          source_provider: hfFrom,
+          target_provider: hfTo,
+          title: hfProj.trim() ? `${t('Bastão', 'Handoff')}: ${hfProj.trim()}` : undefined,
+          completed_summary: hfDone.trim() || undefined,
+          pending_next_steps: hfNext.trim() || undefined,
+        })
+        .then((res) => {
+          if (seq !== hfPreviewSeqRef.current) return;
+          setHfServerPreview({
+            repoKey: reqRepoKey,
+            sessionId: reqSessionId,
+            prompt: res.resume_prompt,
+            branch: res.git_branch,
+            dirtyCount: res.dirty_files_count ?? res.touched_files.length,
+          });
+          setHfPreviewError(null);
+        })
+        .catch((err) => {
+          if (seq !== hfPreviewSeqRef.current) return;
+          setHfServerPreview(null);
+          setHfPreviewError(
+            err instanceof Error
+              ? err.message
+              : t('Não foi possível gerar a prévia exata agora.', 'Could not generate exact prompt preview right now.')
+          );
+        })
+        .finally(() => {
+          if (seq === hfPreviewSeqRef.current) setHfPreviewLoading(false);
+        });
+    }, 150);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [handoffOpen, hfPreviewOpen, hfSessionId, hfProj, hfRepo, hfFrom, hfTo, hfDone, hfNext]);
+
+  // Cycle 3 + P2-05: Wait until Agora has loaded before consuming cold-start Ctrl+K handoff request
+  // so active projectScope pre-fills the composer reliably instead of opening empty.
+  useEffect(() => {
+    if (!requestedHandoffOpen || !agora) return;
+    const scopedProj = projectScope
+      ? (agora.projects ?? []).find((p) =>
+          matchesProjectScope({ projectKey: p.project_key, project: p.project, repoPath: p.repo_path }, projectScope)
+        )
+      : (agora.projects ?? [])[0];
+    openHandoffForm(scopedProj);
+    onClearRequestedHandoff?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedHandoffOpen, agora]);
 
   const connectedProviders: Array<'claude' | 'codex' | 'gemini'> = useMemo(() => {
     const out: Array<'claude' | 'codex' | 'gemini'> = [];
@@ -817,6 +936,9 @@ export function NowView({
     toOverride?: 'claude' | 'codex' | 'gemini' | 'any',
     sessionIdOverride?: string
   ) {
+    handoffModalGenRef.current += 1;
+    setHfServerPreview(null);
+    setHfPreviewError(null);
     setHfDone('');
     setHfNext('');
     const isEligibleTarget = (prov: 'claude' | 'codex' | 'gemini') =>
@@ -879,25 +1001,68 @@ export function NowView({
       return;
     }
     setSavingHf(true);
+    const captureModalGen = handoffModalGenRef.current;
+    const captureProjKey = activeProjKeyRef.current;
+    const captureRepoKey = normalizeRepoKey(hfRepo);
     try {
-      await api.handoffCapture({
+      const cleanProj = hfProj.trim();
+      const cleanRepo = hfRepo.trim();
+      const cleanDone = hfDone.trim();
+      const cleanNext = hfNext.trim();
+      // P1-08 + R2-P1-04: Send exact `completed_summary` and `pending_next_steps` without duplicating
+      // next-step into `objective`, matching `POST /api/handoffs/preview` byte-for-byte!
+      const saved = await api.handoffCapture({
         live_session_id: hfSessionId,
-        project: hfProj.trim(),
-        repo_path: hfRepo.trim(),
+        project: cleanProj,
+        repo_path: cleanRepo,
         source_provider: hfFrom,
         target_provider: hfTo,
-        title: hfDone.trim() || `${t('Bastão', 'Handoff')} ${hfProj.trim()}`,
-        pending_next_steps: hfNext.trim(),
+        title: `${t('Bastão', 'Handoff')}: ${cleanProj}`,
+        completed_summary: cleanDone || undefined,
+        pending_next_steps: cleanNext,
       });
-      setHandoffOpen(false);
-      setHfSessionId(undefined);
-      setHfDone('');
-      setHfNext('');
+      const finalPrompt = saved?.resume_prompt || '';
+      const targetLabel = hfTo === 'any' ? t('qualquer IA conectada', 'any connected AI') : providerName(hfTo, locale);
+      // P1-09 + R2-P1-05 + R3-P1-02: Only populate inline drawer Copy banner if the SAME drawer
+      // is STILL open right now (read live `activeProjKeyRef.current`, NEVER stale closure!),
+      // and only close/reset modal if the user hasn't already closed or reopened a newer composer!
+      if (
+        captureProjKey &&
+        activeProjKeyRef.current === captureProjKey &&
+        (!selectedProject?.repo_path || normalizeRepoKey(selectedProject.repo_path) === captureRepoKey)
+      ) {
+        setLastSavedHandoff({
+          projectKey: captureProjKey,
+          target: targetLabel,
+          prompt: finalPrompt,
+        });
+      }
+      if (handoffModalGenRef.current === captureModalGen) {
+        setHandoffOpen(false);
+        setHfPreviewOpen(false);
+        setHfServerPreview(null);
+        setHfPreviewError(null);
+        setHfSessionId(undefined);
+        setHfDone('');
+        setHfNext('');
+      }
       onToast(
         t(
-          `Bastão salvo para ${providerName(hfTo, 'pt')}.`,
-          `Handoff saved for ${providerName(hfTo, 'en')}.`
-        )
+          `Bastão salvo para ${hfTo === 'any' ? 'qualquer IA conectada' : providerName(hfTo, 'pt')}.`,
+          `Handoff saved for ${hfTo === 'any' ? 'any connected AI' : providerName(hfTo, 'en')}.`
+        ),
+        finalPrompt
+          ? {
+              label: t('Copiar prompt', 'Copy prompt'),
+              onClick: () => {
+                void copyWithFallback(
+                  finalPrompt,
+                  t('Copiar prompt de retomada', 'Copy resume prompt'),
+                  t('Prompt de retomada copiado.', 'Resume prompt copied.')
+                );
+              },
+            }
+          : undefined
       );
       onRefresh();
     } catch (err) {
@@ -905,6 +1070,47 @@ export function NowView({
     } finally {
       setSavingHf(false);
     }
+  }
+
+  // P1-07 + R2-P1-03 + R3-P1-01: Only read `hfServerPreview` when its `repoKey` & `sessionId`
+  // match the CURRENT form inputs so switching checkout A -> B never leaks A's branch or dirty count!
+  function resolveVerifiedHandoffContext() {
+    const repoKey = normalizeRepoKey(hfRepo);
+    const projects = agora?.projects ?? [];
+    const matchedProj = repoKey
+      ? projects.find((p) => normalizeRepoKey(p.repo_path) === repoKey)
+      : (() => {
+          const want = hfProj.trim().toLowerCase();
+          if (!want) return undefined;
+          const byName = projects.filter((p) => p.project.trim().toLowerCase() === want);
+          return byName.length === 1 ? byName[0] : undefined;
+        })();
+
+    const topoSessions = (topology?.providers ?? []).flatMap((pn) =>
+      (pn.sessions ?? []).map((s) => ({ ...s, providerId: normalizeProviderId(pn.provider) }))
+    );
+    const repoMatches = (sRepo: string | null | undefined) =>
+      !repoKey || normalizeRepoKey(sRepo) === repoKey;
+    const linkedTopo = hfSessionId
+      ? topoSessions.find((s) => s.id === hfSessionId && repoMatches(s.repo_path))
+      : repoKey
+        ? topoSessions.find((s) => normalizeRepoKey(s.repo_path) === repoKey && s.providerId === hfFrom)
+        : undefined;
+    const linkedAgora = hfSessionId
+      ? matchedProj?.sessions.find((s) => s.id === hfSessionId && repoMatches(s.repo_path))
+      : matchedProj?.sessions.find((s) => normalizeProviderId(s.provider) === hfFrom);
+
+    const previewMatches =
+      hfServerPreview &&
+      hfServerPreview.repoKey === repoKey &&
+      hfServerPreview.sessionId === hfSessionId;
+    const branch = (previewMatches ? hfServerPreview.branch : null) || linkedTopo?.git_branch?.trim() || undefined;
+    const dirtyCount =
+      (previewMatches ? hfServerPreview.dirtyCount : undefined) ??
+      linkedTopo?.dirty_files_count ??
+      linkedAgora?.dirty_files_count ??
+      0;
+    return { matchedProj, linkedTopo, branch, dirtyCount };
   }
 
   async function handleOpportunityAction(opp: SavingsOpportunity) {
@@ -1037,8 +1243,13 @@ export function NowView({
   const topOpportunity = econ?.opportunities?.[0] ?? null;
   const potentialMoreUsd = econ?.potential_monthly_savings_usd ?? topOpportunity?.est_monthly_usd ?? 0;
 
-  // Projects list (56px rows; NEVER classify a project with any working/attention/review session as "quiet"!)
+  // Projects list (56px rows; honors global topbar ProjectScope + never buckets active projects as quiet!)
   const allProjects = agora?.projects ?? [];
+  const scopedProjects = projectScope
+    ? allProjects.filter((p) =>
+        matchesProjectScope({ projectKey: p.project_key, project: p.project, repoPath: p.repo_path }, projectScope)
+      )
+    : allProjects;
   const isProjectActive = (p: ProjectPulse) =>
     p.state !== 'calm' ||
     (p.provider_lanes ?? []).some(
@@ -1047,20 +1258,49 @@ export function NowView({
     p.sessions.some((s) => s.state === 'working' || s.state === 'needs_attention');
   const queryNorm = projFilter.trim().toLowerCase();
   const filteredProjects = queryNorm
-    ? allProjects.filter(
+    ? scopedProjects.filter(
         (p) =>
           p.project.toLowerCase().includes(queryNorm) ||
           p.headline_pt.toLowerCase().includes(queryNorm) ||
           (p.headline_en || '').toLowerCase().includes(queryNorm) ||
           p.providers.some((pr) => pr.toLowerCase().includes(queryNorm))
       )
-    : allProjects;
+    : scopedProjects;
   const activeProjects = filteredProjects.filter(isProjectActive);
   const idleProjects = filteredProjects.filter((p) => !isProjectActive(p));
   const visibleProjects =
-    queryNorm || showIdleProjects || activeProjects.length === 0 ? filteredProjects : activeProjects;
+    projectScope || queryNorm || showIdleProjects || activeProjects.length === 0 ? filteredProjects : activeProjects;
 
-  const activeWorkingProjects = allProjects.filter(
+  // Scope urgent & suggestion cards cleanly when global ProjectScope is active (preserving global non-project alerts!)
+  const scopedNeeds = useMemo(() => {
+    if (!projectScope) return needs;
+    const keepCard = (c: NeedCard) => {
+      if (!c.projectKey && !c.project) return true;
+      return matchesProjectScope(
+        {
+          projectKey: c.projectKey ?? c.project?.project_key ?? null,
+          project: c.project?.project ?? null,
+          repoPath: c.project?.repo_path ?? null,
+        },
+        projectScope
+      );
+    };
+    const urgent = needs.urgent.filter(keepCard);
+    const suggestions = needs.suggestions.filter(keepCard);
+    const top = urgent.slice(0, 2);
+    const all = [...urgent, ...suggestions];
+    return {
+      ...needs,
+      urgent,
+      urgentCount: urgent.length,
+      suggestions,
+      top,
+      all,
+      overflowCount: Math.max(0, urgent.length - top.length) + suggestions.length,
+    };
+  }, [needs, projectScope]);
+
+  const activeWorkingProjects = scopedProjects.filter(
     (p) => p.state === 'working' || (p.provider_lanes ?? []).some((l) => l.state === 'working')
   ).length;
   const workingAiCount = (topology?.providers ?? []).filter((p) => p.active_count > 0).length;
@@ -1068,10 +1308,10 @@ export function NowView({
   // Calm Hero Headline (Blueprint §3.1)
   const heroTitle = !agora
     ? t('Sincronizando suas IAs…', 'Syncing your AIs…')
-    : needs.urgentCount === 1
+    : scopedNeeds.urgentCount === 1
       ? t('1 coisa precisa de você', '1 thing needs you')
-      : needs.urgentCount > 1
-        ? t(`${needs.urgentCount} coisas precisam de você`, `${needs.urgentCount} things need you`)
+      : scopedNeeds.urgentCount > 1
+        ? t(`${scopedNeeds.urgentCount} coisas precisam de você`, `${scopedNeeds.urgentCount} things need you`)
         : activeWorkingProjects > 0
           ? t(
               `Tudo certo. ${tn(Math.max(1, workingAiCount), ['IA trabalhando', 'IAs trabalhando'], ['AI working', 'AIs working'])} em ${tn(activeWorkingProjects, ['projeto', 'projetos'], ['project', 'projects'])}.`,
@@ -1204,11 +1444,11 @@ export function NowView({
       )}
 
       {/* 2. URGENT NEEDS STACK — Strictly matches hero urgentCount + quiet suggestions disclosure */}
-      {(needs.top.length > 0 || needs.suggestions.length > 0) && (
+      {(scopedNeeds.top.length > 0 || scopedNeeds.suggestions.length > 0) && (
         <section aria-label={t('O que precisa de você', 'What needs you')} style={{ marginBottom: 14 }}>
-          {needs.top.length > 0 && (
+          {scopedNeeds.top.length > 0 && (
             <div className="eq-need-stack">
-              {needs.top.map((card) => (
+              {scopedNeeds.top.map((card) => (
                 <div
                   key={card.id}
                   className={`eq-need ${card.tone === 'need' ? 'is-need' : card.tone === 'fail' ? 'is-fail' : ''}`}
@@ -1236,26 +1476,26 @@ export function NowView({
               ))}
             </div>
           )}
-          {needs.overflowCount > 0 && (
+          {scopedNeeds.overflowCount > 0 && (
             <div className="eq-need-more-row">
               <button
                 type="button"
                 className="eq-btn ghost sm"
                 onClick={() => setMoreNeedsOpen(true)}
               >
-                {needs.top.length === 0
+                {scopedNeeds.top.length === 0
                   ? tn(
-                      needs.suggestions.length,
+                      scopedNeeds.suggestions.length,
                       ['sugestão opcional', 'sugestões opcionais'],
                       ['optional suggestion', 'optional suggestions']
                     )
-                  : needs.urgent.length > needs.top.length
+                  : scopedNeeds.urgent.length > scopedNeeds.top.length
                     ? t(
-                        `Ver mais ${needs.overflowCount} (avisos e sugestões)`,
-                        `View ${needs.overflowCount} more items & suggestions`
+                        `Ver mais ${scopedNeeds.overflowCount} (avisos e sugestões)`,
+                        `View ${scopedNeeds.overflowCount} more items & suggestions`
                       )
                     : tn(
-                        needs.suggestions.length,
+                        scopedNeeds.suggestions.length,
                         ['sugestão opcional', 'sugestões opcionais'],
                         ['optional suggestion', 'optional suggestions']
                       )}
@@ -1303,6 +1543,10 @@ export function NowView({
             {queryNorm ? (
               <button className="eq-btn soft sm" style={{ marginTop: 14 }} onClick={() => setProjFilter('')}>
                 {t('Mostrar todos', 'Show all')}
+              </button>
+            ) : projectScope && onClearProjectScope ? (
+              <button className="eq-btn soft sm" style={{ marginTop: 14 }} onClick={onClearProjectScope}>
+                {t('Ver todos os projetos', 'Show all projects')}
               </button>
             ) : (
               <button
@@ -1694,19 +1938,19 @@ export function NowView({
       >
         <div className="st-drawer-head">
           <h3 className="st-drawer-title">
-            {t('Avisos e sugestões', 'Items and suggestions')} ({needs.all.length})
+            {t('Avisos e sugestões', 'Items and suggestions')} ({scopedNeeds.all.length})
           </h3>
           <button className="st-icon-btn" aria-label={t('Fechar', 'Close')} onClick={() => setMoreNeedsOpen(false)}>
             <X size={14} />
           </button>
         </div>
         <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {needs.urgent.length > 0 && (
+          {scopedNeeds.urgent.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="st-section-label">
-                {t('Precisa da sua decisão', 'Needs your decision')} ({needs.urgent.length})
+                {t('Precisa da sua decisão', 'Needs your decision')} ({scopedNeeds.urgent.length})
               </div>
-              {needs.urgent.map((card) => (
+              {scopedNeeds.urgent.map((card) => (
                 <div
                   key={card.id}
                   className={`eq-need ${card.tone === 'need' ? 'is-need' : card.tone === 'fail' ? 'is-fail' : ''}`}
@@ -1735,12 +1979,12 @@ export function NowView({
             </div>
           )}
 
-          {needs.suggestions.length > 0 && (
+          {scopedNeeds.suggestions.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="st-section-label">
-                {t('Sugestões opcionais', 'Optional suggestions')} ({needs.suggestions.length})
+                {t('Sugestões opcionais', 'Optional suggestions')} ({scopedNeeds.suggestions.length})
               </div>
-              {needs.suggestions.map((card) => (
+              {scopedNeeds.suggestions.map((card) => (
                 <div key={card.id} className="eq-need">
                   <div className="eq-need-kicker">
                     <span className="eq-dot gray" />
@@ -1839,6 +2083,47 @@ export function NowView({
             </div>
 
             <div className="st-drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* R2-P1-05 + R2-P2-03: Inline Copy banner scoped strictly to exact projectKey & visible across ALL drawer tabs */}
+              {lastSavedHandoff && lastSavedHandoff.projectKey === projKey(selectedProject) && (
+                <div
+                  className="st-panel-pad"
+                  role="status"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    borderColor: 'rgba(0, 102, 255, 0.28)',
+                    background: 'var(--eq-blue-soft)',
+                  }}
+                >
+                  <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--eq-ink-1)' }}>
+                    {t(
+                      `Bastão salvo para ${lastSavedHandoff.target}.`,
+                      `Handoff saved for ${lastSavedHandoff.target}.`
+                    )}
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="eq-btn primary sm"
+                      onClick={() => handleCopyPendingHandoff(null, lastSavedHandoff.prompt)}
+                    >
+                      <Copy size={12} aria-hidden="true" /> {t('Copiar prompt', 'Copy prompt')}
+                    </button>
+                    <button
+                      type="button"
+                      className="st-icon-btn"
+                      aria-label={t('Dispensar', 'Dismiss')}
+                      onClick={() => setLastSavedHandoff(null)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* TAB A: SUMMARY */}
               {drawerTab === 'summary' && (
                 <>
@@ -1927,8 +2212,14 @@ export function NowView({
                           {t('Bastão', 'Handoff')} ({providerName(selectedProject.pending_handoff.source_provider, locale)} → {providerName(selectedProject.pending_handoff.target_provider, locale)})
                         </span>
                         <button
+                          type="button"
                           className="eq-btn primary sm"
-                          onClick={() => handleClaimHandoff(selectedProject.pending_handoff!.id)}
+                          onClick={() =>
+                            handleCopyPendingHandoff(
+                              selectedProject.pending_handoff!.id,
+                              selectedProject.pending_handoff!.resume_prompt
+                            )
+                          }
                         >
                           <Copy size={12} /> {t('Copiar retomada', 'Copy resume prompt')}
                         </button>
@@ -2453,6 +2744,7 @@ export function NowView({
           </button>
         </div>
         <form
+          className="st-modal-body"
           onSubmit={handleSaveHandoff}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !savingHf && hfNext.trim()) {
@@ -2462,7 +2754,32 @@ export function NowView({
           }}
           style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}
         >
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          {/* Cycle 3 + P1-07: Context-Verified Handoff Preview Strip (strict canonical repo + live TopologySessionBrief branch) */}
+          {(() => {
+            const { branch, dirtyCount } = resolveVerifiedHandoffContext();
+            return (
+              <div className="eq-handoff-preview" aria-label={t('Contexto verificado do bastão', 'Verified handoff context')}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 600, color: 'var(--eq-ink-1)' }}>
+                    {providerName(hfFrom, locale)} →{' '}
+                    {hfTo === 'any' ? t('Qualquer IA conectada', 'Any connected AI') : providerName(hfTo, locale)}
+                  </span>
+                  <span className={`eq-pill ${hfSessionId ? 'green' : 'gray'}`} style={{ fontSize: 10.5 }}>
+                    {hfSessionId
+                      ? t(`Sessão vinculada (${hfSessionId.slice(0, 8)})`, `Live session (${hfSessionId.slice(0, 8)})`)
+                      : t('Bastão manual', 'Manual handoff')}
+                  </span>
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--eq-ink-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {hfRepo.trim() || t('Informe a pasta do repositório abaixo', 'Enter repository path below')}
+                  {branch ? ` · ${branch}` : ''}
+                  {dirtyCount > 0 ? ` · ${tn(dirtyCount, ['arquivo aberto', 'arquivos abertos'], ['open file', 'open files'])}` : ''}
+                </div>
+              </div>
+            );
+          })()}
+
+          <div className="eq-grid-2-resp" style={{ display: 'grid', gap: 8 }}>
             <input
               className="eq-input"
               placeholder={t('Projeto (ex: Equinox)', 'Project (e.g. Equinox)')}
@@ -2484,7 +2801,7 @@ export function NowView({
               required
             />
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+          <div className="eq-grid-2-resp" style={{ display: 'grid', gap: 8 }}>
             <select
               className="eq-input"
               value={hfFrom}
@@ -2541,15 +2858,123 @@ export function NowView({
             value={hfNext}
             onChange={(e) => setHfNext(e.target.value)}
           />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="eq-btn soft" onClick={closeHandoffModal}>
-              {t('Cancelar', 'Cancel')}
+          {hfPreviewOpen &&
+            (hfPreviewError ? (
+              <div
+                role="alert"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: '1px solid var(--eq-fail-line)',
+                  background: 'rgba(220, 38, 38, 0.08)',
+                  color: 'var(--eq-red)',
+                  fontSize: 12,
+                }}
+              >
+                {hfPreviewError}
+              </div>
+            ) : (
+              <pre
+                className="eq-code-box mono"
+                style={{ margin: 0, fontSize: 11.5, maxHeight: 165, overflow: 'auto', whiteSpace: 'pre-wrap' }}
+              >
+                {hfPreviewLoading
+                  ? t('Gerando prévia exata do prompt…', 'Generating exact handoff prompt preview…')
+                  : hfServerPreview?.prompt || t('Preencha o projeto e a pasta para ver a prévia exata.', 'Enter project and repository path to generate exact preview.')}
+              </pre>
+            ))}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="eq-btn ghost sm"
+              onClick={() => setHfPreviewOpen((v) => !v)}
+            >
+              {hfPreviewOpen ? t('Ocultar prévia', 'Hide preview') : t('Ver prompt gerado', 'Preview prompt')}
             </button>
-            <button type="submit" className="eq-btn primary" disabled={savingHf || !hfNext.trim()}>
-              <Check size={13} /> {savingHf ? t('Salvando…', 'Saving…') : t('Salvar bastão', 'Save handoff')}
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="eq-btn soft" onClick={closeHandoffModal}>
+                {t('Cancelar', 'Cancel')}
+              </button>
+              <button type="submit" className="eq-btn primary" disabled={savingHf || !hfNext.trim()}>
+                <Check size={13} /> {savingHf ? t('Salvando…', 'Saving…') : t('Salvar bastão', 'Save handoff')}
+              </button>
+            </div>
           </div>
         </form>
+      </Overlay>
+
+      {/* Cycle 3: Visible Copy Fallback Modal when browser blocks clipboard access */}
+      <Overlay
+        open={Boolean(copyFallback)}
+        onClose={() => setCopyFallback(null)}
+        variant="modal"
+        ariaLabel={copyFallback?.title || t('Copiar texto', 'Copy text')}
+        style={{ maxWidth: 540 }}
+      >
+        {copyFallback && (
+          <>
+            <div className="st-drawer-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Copy size={14} aria-hidden="true" />
+                <h3 className="st-drawer-title">{copyFallback.title}</h3>
+              </div>
+              <button
+                type="button"
+                className="st-icon-btn"
+                aria-label={t('Fechar', 'Close')}
+                onClick={() => setCopyFallback(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
+                {t(
+                  'O navegador bloqueou a cópia automática. Pressione Ctrl+C (ou ⌘C) para copiar o prompt abaixo:',
+                  'Your browser blocked automatic clipboard access. Press Ctrl+C (or ⌘C) to copy the prompt below:'
+                )}
+              </p>
+              <textarea
+                ref={copyFallbackRef}
+                data-autofocus
+                readOnly
+                className="eq-textarea mono"
+                style={{ minHeight: 160, fontSize: 12 }}
+                value={copyFallback.text}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="eq-btn soft sm"
+                  onClick={() => {
+                    copyFallbackRef.current?.focus();
+                    copyFallbackRef.current?.select();
+                  }}
+                >
+                  {t('Selecionar tudo', 'Select all')}
+                </button>
+                <button
+                  type="button"
+                  className="eq-btn primary sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(copyFallback.text);
+                      onToast(t('Copiado!', 'Copied!'));
+                      setCopyFallback(null);
+                    } catch {
+                      copyFallbackRef.current?.focus();
+                      copyFallbackRef.current?.select();
+                      onToast(t('Use Ctrl+C para copiar o texto selecionado.', 'Press Ctrl+C to copy the selected text.'));
+                    }
+                  }}
+                >
+                  <Copy size={12} aria-hidden="true" /> {t('Tentar copiar novamente', 'Try copy again')}
+                </button>
+              </div>
+            </div>
+          </>
+        )}
       </Overlay>
     </div>
   );
