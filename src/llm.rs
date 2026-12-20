@@ -160,6 +160,9 @@ struct ResidencyState {
     /// R15: Per-write 128-bit UUID nonce from the last synced IPC state file so delete-and-recreate
     /// ABA resets reusing the same `(lane, state_revision)` can NEVER preserve stale residency state!
     last_synced_ipc_nonce: Option<String>,
+    /// R16: Persistent chain UUID for the active IPC state file lineage (preserved across normal writes,
+    /// freshly minted only when starting a new state file chain after absence/deletion).
+    last_synced_ipc_chain_id: Option<String>,
     /// C12-M04: Per-origin incarnation numbers synchronized from IPC state so remove-then-readd
     /// transitions across skipped IPC revisions invalidate stale in-memory Ollama ownership!
     synced_origin_generations: std::collections::BTreeMap<String, u64>,
@@ -199,6 +202,9 @@ struct GpuIpcStateRecord {
     /// R15: Fresh UUID minted on every authoritative IPC state write to defeat delete-and-recreate ABA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_nonce: Option<String>,
+    /// R16: Persistent UUID identifying this IPC state file lineage across normal writes; changes on delete-and-recreate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_chain_id: Option<String>,
 }
 
 /// C2-H03 + H-03 + M1 + F-M01 + C10-M04 + C11-M05 + C12-M04: Crash-consistent cross-process GPU
@@ -216,27 +222,36 @@ struct CrossProcessGpuLock {
     observed_unresolved_ollama_origins: Vec<String>,
     observed_state_revision: u64,
     observed_state_nonce: Option<String>,
+    observed_state_chain_id: Option<String>,
     observed_ollama_origin_generations: std::collections::BTreeMap<String, u64>,
     observed_owned_ollama_models: Vec<(String, String)>,
     observed_has_state_file: bool,
 }
 
-/// C12-M04 + R15: Records that `w` is fully synchronized with the IPC state just persisted by `lk`.
+/// C12-M04 + R15 + R16: Records that `w` is fully synchronized with the IPC state just persisted by `lk`.
 fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
     w.last_synced_ipc_revision = lk.observed_state_revision;
     w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
+    w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
     w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
 }
 
-/// C11-M05 + C12-M04 + R15: Reconciles in-memory `ResidencyState` against the authoritative versioned
-/// IPC state record held under exclusive lock so authoritative removals, remove-then-readd incarnation
-/// changes, AND delete-and-recreate ABA resets purge stale local ownership!
+/// C11-M05 + C12-M04 + R15 + R16: Reconciles in-memory `ResidencyState` against the authoritative
+/// versioned IPC state record held under exclusive lock so authoritative removals, remove-then-readd
+/// incarnation changes, AND delete-and-recreate ABA resets (including restarted generation counters)
+/// purge stale local ownership!
 fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
     let was_initial_sync = w.last_synced_ipc_revision == 0;
     let nonce_diverged = !was_initial_sync
         && (lk.observed_state_nonce.is_none() || lk.observed_state_nonce != w.last_synced_ipc_nonce);
+    let chain_reset = !was_initial_sync
+        && (lk.observed_state_chain_id.is_none()
+            || lk.observed_state_chain_id != w.last_synced_ipc_chain_id);
     if lk.observed_has_state_file
-        && (lk.observed_state_revision > w.last_synced_ipc_revision || was_initial_sync || nonce_diverged)
+        && (lk.observed_state_revision > w.last_synced_ipc_revision
+            || was_initial_sync
+            || nonce_diverged
+            || chain_reset)
     {
         let auth_set: std::collections::HashSet<String> = lk
             .observed_unresolved_ollama_origins
@@ -244,12 +259,17 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             .cloned()
             .collect();
         let revision_advanced =
-            lk.observed_state_revision > w.last_synced_ipc_revision || nonce_diverged;
+            lk.observed_state_revision > w.last_synced_ipc_revision || nonce_diverged || chain_reset;
         let is_origin_invalidated = |origin: &str| -> bool {
-            if !auth_set.contains(origin) {
+            if chain_reset || !auth_set.contains(origin) {
                 return true;
             }
             if revision_advanced {
+                // R16: On a nonce divergence without strictly advancing revision, generation
+                // counters may have restarted at 1 — fail closed!
+                if nonce_diverged && lk.observed_state_revision <= w.last_synced_ipc_revision {
+                    return true;
+                }
                 // Continuity through skipped IPC revisions requires matching non-zero incarnation
                 // generation; missing or changed generation invalidates local ownership fail-closed!
                 let ipc_gen = lk.observed_ollama_origin_generations.get(origin).copied();
@@ -316,6 +336,18 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
         w.last_synced_ipc_revision = lk.observed_state_revision;
         w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
+        w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
+    } else if !lk.observed_has_state_file && !was_initial_sync {
+        // R16: State file disappeared after a prior sync — purge all cached ownership fail-closed!
+        w.owned_ollama_models.clear();
+        w.externally_owned_ollama_models.clear();
+        w.unresolved_ollama_origins.clear();
+        w.last_known_ollama_origin = None;
+        w.synced_origin_generations.clear();
+        w.last_synced_ipc_revision = 0;
+        w.last_synced_ipc_nonce = None;
+        w.last_synced_ipc_chain_id = None;
+        w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
     } else if !lk.observed_unresolved_ollama_origins.is_empty() {
         for origin in &lk.observed_unresolved_ollama_origins {
             w.unresolved_ollama_origins.insert(origin.clone());
@@ -402,6 +434,7 @@ impl CrossProcessGpuLock {
         Vec<String>,
         u64,
         Option<String>,
+        Option<String>,
         std::collections::BTreeMap<String, u64>,
         Vec<(String, String)>,
         bool,
@@ -474,6 +507,7 @@ impl CrossProcessGpuLock {
                 owned_models.sort_unstable();
                 owned_models.dedup();
                 let state_nonce = rec.state_nonce.filter(|s| !s.trim().is_empty());
+                let state_chain_id = rec.state_chain_id.filter(|s| !s.trim().is_empty());
                 return Ok((
                     lane,
                     rec.managed_pid,
@@ -482,6 +516,7 @@ impl CrossProcessGpuLock {
                     unresolved,
                     rec.state_revision,
                     state_nonce,
+                    state_chain_id,
                     origin_gens,
                     owned_models,
                     true,
@@ -512,6 +547,7 @@ impl CrossProcessGpuLock {
                 None,
                 Vec::new(),
                 0,
+                None,
                 None,
                 std::collections::BTreeMap::new(),
                 Vec::new(),
@@ -551,6 +587,7 @@ impl CrossProcessGpuLock {
             None,
             Vec::new(),
             0,
+            None,
             None,
             std::collections::BTreeMap::new(),
             Vec::new(),
@@ -655,6 +692,10 @@ impl CrossProcessGpuLock {
         use std::io::Write;
         let next_revision = self.observed_state_revision.saturating_add(1).max(1);
         let next_nonce = uuid::Uuid::new_v4().simple().to_string();
+        let chain_id = self
+            .observed_state_chain_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let rec = GpuIpcStateRecord {
             version: 2,
             lane: lane.as_tag().to_string(),
@@ -666,6 +707,7 @@ impl CrossProcessGpuLock {
             ollama_origin_generations: self.observed_ollama_origin_generations.clone(),
             owned_ollama_models: self.observed_owned_ollama_models.clone(),
             state_nonce: Some(next_nonce.clone()),
+            state_chain_id: Some(chain_id.clone()),
         };
         let payload = serde_json::to_vec(&rec)?;
         let tmp_name = format!(
@@ -703,6 +745,7 @@ impl CrossProcessGpuLock {
         self.observed_startup_pending_bin_name = startup_pending_bin_name;
         self.observed_state_revision = next_revision;
         self.observed_state_nonce = Some(next_nonce);
+        self.observed_state_chain_id = Some(chain_id);
         self.observed_has_state_file = true;
         Ok(())
     }
@@ -738,6 +781,7 @@ impl CrossProcessGpuLock {
                 observed_unresolved_ollama_origins,
                 observed_state_revision,
                 observed_state_nonce,
+                observed_state_chain_id,
                 observed_ollama_origin_generations,
                 observed_owned_ollama_models,
                 observed_has_state_file,
@@ -752,6 +796,7 @@ impl CrossProcessGpuLock {
                 observed_unresolved_ollama_origins,
                 observed_state_revision,
                 observed_state_nonce,
+                observed_state_chain_id,
                 observed_ollama_origin_generations,
                 observed_owned_ollama_models,
                 observed_has_state_file,
@@ -1023,6 +1068,7 @@ impl LocalEngineManager {
                 ownership_epoch: 1,
                 last_synced_ipc_revision: 0,
                 last_synced_ipc_nonce: None,
+                last_synced_ipc_chain_id: None,
                 synced_origin_generations: std::collections::BTreeMap::new(),
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -6621,6 +6667,7 @@ mod tests {
                     ollama_origin_generations: std::collections::BTreeMap::new(),
                     owned_ollama_models: vec![],
                     state_nonce: None,
+                    state_chain_id: None,
                 })
                 .unwrap(),
             )
@@ -7515,6 +7562,7 @@ mod tests {
                     ollama_origin_generations: std::collections::BTreeMap::new(),
                     owned_ollama_models: vec![],
                     state_nonce: None,
+                    state_chain_id: None,
                 })
                 .unwrap(),
             )
