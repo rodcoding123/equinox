@@ -332,9 +332,31 @@ export function HealthView({
     if (!isEn) return raw;
     return raw
       .replace(
-        /Maior salto no Turno #(\d+) \(([^)]+)\), elevando o contexto para ([^.]+)\.?/gi,
-        'Largest jump on Turn #$1 ($2), pushing context to $3.'
+        /Maior salto no Turno #(\d+):\s*\+([^\s]+)\s*tokens\s*\(([^)]+)\)\s*elevando o contexto para\s*([^.]+)\.?/gi,
+        (_, turnNo: string, delta: string, tools: string, ctx: string) => {
+          const cleanTools = tools.replace(/leitura\/mensagem longa/gi, 'long read/message');
+          return `Largest jump on Turn #${turnNo}: +${delta} tokens (${cleanTools}), raising context to ${ctx}.`;
+        }
       )
+      .replace(
+        /Maior salto no Turno #(\d+) \(([^)]+)\), elevando o contexto para ([^.]+)\.?/gi,
+        (_, turnNo: string, tools: string, ctx: string) => {
+          const cleanTools = tools.replace(/leitura\/mensagem longa/gi, 'long read/message');
+          return `Largest jump on Turn #${turnNo} (${cleanTools}), pushing context to ${ctx}.`;
+        }
+      )
+      .replace(
+        /Sessão sem log granular de turnos\s*\(ex\.:\s*protobuf compactado do Antigravity ou arquivo movido\)\.?/gi,
+        'Session has no per-turn log (e.g. compressed Antigravity log or moved file).'
+      )
+      .replace(
+        /Crescimento gradual até pico de\s+([^\s]+)\s+em\s+(\d+)\s+turnos?\.?/gi,
+        (_, peak: string, nStr: string) => {
+          const n = Number(nStr);
+          return `Gradual growth up to a peak of ${peak} across ${n} ${n === 1 ? 'turn' : 'turns'}.`;
+        }
+      )
+      .replace(/leitura\/mensagem longa/gi, 'long read/message')
       .replace(/lidera em qualidade/gi, 'leads in quality')
       .replace(/tarefas reais/gi, 'real tasks')
       .replace(/sessão\(ões\) obesa\(s\)/gi, 'long sessions')

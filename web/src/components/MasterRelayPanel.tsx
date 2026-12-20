@@ -3,6 +3,7 @@ import { Copy, Gauge, Play, Radio, RefreshCw, Send, ShieldCheck, X } from 'lucid
 import { ActiveEconomyStatus, api, fmtTime, MasterRelayStatus, SpawnedSession } from '../api';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useLocale } from '../i18n';
+import { platformSubmitShortcut } from '../selectors';
 
 interface Props {
   refreshTick: number;
@@ -12,10 +13,10 @@ interface Props {
 }
 
 const TARGETS = [
-  { id: 'gemini' as const, label: 'Antigravity', defaultModel: 'gemini-4-neon-xhigh' },
-  { id: 'codex' as const, label: 'Codex', defaultModel: 'gpt-6.3-astra' },
-  { id: 'claude' as const, label: 'Claude', defaultModel: 'sonnet' },
-  { id: 'local' as const, label: 'GPU Local ($0)', defaultModel: '' },
+  { id: 'gemini' as const, labelPt: 'Antigravity', labelEn: 'Antigravity', defaultModel: 'gemini-4-neon-xhigh' },
+  { id: 'codex' as const, labelPt: 'Codex', labelEn: 'Codex', defaultModel: 'gpt-6.3-astra' },
+  { id: 'claude' as const, labelPt: 'Claude', labelEn: 'Claude', defaultModel: 'sonnet' },
+  { id: 'local' as const, labelPt: 'GPU Local ($0)', labelEn: 'Local GPU ($0)', defaultModel: '' },
 ];
 
 function sessTone(st: string): 'green' | 'blue' | 'amber' | 'red' | 'gray' {
@@ -120,8 +121,8 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, hideHeaderDispatch
       if (nextAe) setEconomy(nextAe);
       onToast(
         enteringQuiet
-          ? t('Modo Benchmark ativado — GPU local (Shadow Copilot) e Auto-Wake silenciados para medição limpa.', 'Benchmark Mode enabled — Local GPU (Shadow Copilot) and Auto-Wake silenced for clean measurements.')
-          : t('Modo Benchmark encerrado — Shadow Copilot e Watchdog Proativo reativados.', 'Benchmark Mode ended — Shadow Copilot and Proactive Watchdog re-enabled.')
+          ? t('Modo Benchmark ativado — revisão local automática e retomada automática pausadas para medição limpa.', 'Benchmark Mode enabled — automatic local review and auto-resume paused for clean measurements.')
+          : t('Modo Benchmark encerrado — revisão local automática e monitoramento proativo reativados.', 'Benchmark Mode ended — automatic local review and proactive checks re-enabled.')
       );
     } catch (e) {
       onToast(e instanceof Error ? e.message : t('Erro ao alternar Modo Benchmark.', 'Failed to toggle Benchmark Mode.'));
@@ -262,7 +263,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, hideHeaderDispatch
             className="eq-btn soft sm"
             disabled={busy !== null}
             onClick={handleToggleBenchmarkQuiet}
-            title={t('Silencia GPU local (Shadow Copilot) + Watchdog Auto-Wake em 1 clique para benchmarks de FPS ou builds exclusivos', 'Silence local GPU (Shadow Copilot) + Watchdog Auto-Wake in 1 click for exclusive builds or benchmarks')}
+            title={t('Pausa a revisão local automática e retomadas em 1 clique para benchmarks de FPS ou builds exclusivos', 'Pause automatic local review and auto-resume in 1 click for exclusive builds or benchmarks')}
           >
             <Gauge size={12} /> {benchmarkQuiet ? t('Sair do Benchmark', 'Exit Benchmark') : t('Modo Benchmark', 'Benchmark Mode')}
           </button>
@@ -419,7 +420,7 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, hideHeaderDispatch
                         setModel(tgt.defaultModel);
                       }}
                     >
-                      {tgt.id === 'local' ? t('GPU Local ($0)', 'Local GPU ($0)') : tgt.label}
+                      {isEn ? tgt.labelEn : tgt.labelPt}
                     </button>
                   ))}
                 </div>
@@ -487,7 +488,10 @@ export function MasterRelayPanel({ refreshTick, defaultRepos, hideHeaderDispatch
                   {t('Cancelar', 'Cancel')}
                 </button>
                 <button type="submit" className="eq-btn primary" disabled={busy === 'spawn'}>
-                  <Send size={12} /> {busy === 'spawn' ? t('Despachando…', 'Dispatching…') : t('Despachar agora (⌘↵)', 'Dispatch now (⌘↵)')}
+                  <Send size={12} />{' '}
+                  {busy === 'spawn'
+                    ? t('Despachando…', 'Dispatching…')
+                    : t(`Despachar agora (${platformSubmitShortcut()})`, `Dispatch now (${platformSubmitShortcut()})`)}
                 </button>
               </div>
             </form>

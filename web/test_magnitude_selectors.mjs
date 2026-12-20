@@ -2469,14 +2469,14 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   assert.ok(rank4Card, 'Rank 4 quota card should be emitted for Claude 95%');
   assert.equal(rank4Card.sourceSessionId, 's_claude_q', 'P1-07: Rank 4 Claude->Codex handoff MUST bind Claude session ID, NOT Codex!');
 
-  // P1-06 laneView: heavy obese attention session MUST show "Needs attention", NEVER "Waiting on you"
+  // P1-06 + Cycle 4 laneView: heavy obese attention session MUST show compact "Attention", NEVER "Waiting on you"
   const { laneView } = selectors;
   const lvHeavy = laneView(
     agoraQuotaSess.projects[0].provider_lanes[0],
     agoraQuotaSess.projects[0],
     'en'
   );
-  assert.equal(lvHeavy.label, 'Needs attention', 'P1-06: Obese attention lane MUST NOT claim Waiting on you!');
+  assert.equal(lvHeavy.label, 'Attention', 'P1-06: Obese attention lane MUST NOT claim Waiting on you!');
 
   // P1-07 duplicate project names across distinct checkouts MUST bind exact repo/session, NOT overwrite by display name!
   const agoraDup = {
@@ -2638,7 +2638,7 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   );
   assert.equal(
     translateAdaptiveText('Envelope de recursos ativo protegeu seu PC: RAM livre (0.9 GB) abaixo do piso (1.5 GB) · VRAM em 92% (teto 85%) · CPU em 88% (teto 80%) · GPU ocupada externamente em 74% (teto 60%). Escalada de complexidade pausada automaticamente até liberar folga.', true),
-    'Active host resource envelope protected your PC: Free RAM (0.9 GB) below floor (1.5 GB) · VRAM at 92% (cap 85%) · CPU at 88% (cap 80%) · GPU busy externally at 74% (cap 60%). Complexity scaling paused automatically until headroom recovers.'
+    'Active computer limits protected your PC: Free RAM (0.9 GB) below floor (1.5 GB) · VRAM at 92% (cap 85%) · CPU at 88% (cap 80%) · GPU busy externally at 74% (cap 60%). Complexity scaling paused automatically until headroom recovers.'
   );
   assert.equal(
     translateAdaptiveText('Escalada pausada — GPU ocupada externamente em 74% (teto 60%).', true),
@@ -2646,7 +2646,7 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   );
   assert.equal(
     translateAdaptiveText('Dentro do envelope (78% folga · 14.2 GB RAM livre · CPU 22%).', true),
-    'Within resource budget (78% headroom · 14.2 GB free RAM · CPU 22%).'
+    'Within computer limits (78% headroom · 14.2 GB free RAM · CPU 22%).'
   );
 }
 
@@ -2963,6 +2963,165 @@ assert.equal(hasEndpointControlChars('  http://127.0.0.1:10100/inference/v1  '),
   );
   assert.equal(reason, 'Error: cargo test exited with code 101');
   assert.equal(extractTaskFailureReason([{ task_id: 't2', status: 'ok', output: 'ok' }], 't2'), null);
+}
+
+// 29. Cycle 4: Craft, platform shortcuts, zero-truncation lane pill & EN provider/age/jargon localization
+{
+  const {
+    laneView,
+    platformSubmitShortcut,
+    platformCopyShortcut,
+    localizeRelativeAge,
+    localizeResetDay,
+    localizeProjectName,
+    localizeProviderText,
+    localizeRecentJobStatus,
+    localizeRecentJobTitle,
+    localizeReviewKindLabel,
+    localizeGpuAction,
+    summarizeRunFailure,
+    translateAdaptiveText,
+  } = selectors;
+
+  assert.equal(platformSubmitShortcut(true), '⌘↵');
+  assert.equal(platformSubmitShortcut(false), 'Ctrl↵');
+  assert.equal(platformCopyShortcut(true), '⌘C');
+  assert.equal(platformCopyShortcut(false), 'Ctrl+C');
+
+  // Relative ages localize cleanly in EN (including `Há 3m`, `recente`, `agora`) and stay untouched in PT
+  assert.equal(localizeRelativeAge('há 32s', 'en'), '32s ago');
+  assert.equal(localizeRelativeAge('Há 3m', 'en'), '3m ago');
+  assert.equal(localizeRelativeAge('agora', 'en'), 'just now');
+  assert.equal(localizeRelativeAge('recente', 'en'), 'recent');
+  assert.equal(localizeRelativeAge('há 32s', 'pt'), 'há 32s');
+
+  // Reset weekdays localize ONLY via `localizeResetDay` (structured weekday field)
+  assert.equal(localizeResetDay('Qua', 'en'), 'Wed');
+  assert.equal(localizeResetDay('Sáb', 'en'), 'Sat');
+  assert.equal(localizeResetDay('Reseta Qui', 'en'), 'Resets Thu');
+
+  // Generic project bucket translation NEVER touches real user project names
+  assert.equal(localizeProjectName('Sessões gerais', 'en'), 'General sessions');
+  assert.equal(localizeProjectName('Outros projetos', 'en'), 'Other projects');
+  assert.equal(localizeProjectName('GPU Autônoma', 'en'), 'Local GPU');
+  assert.equal(localizeProjectName('Dom', 'en'), 'Dom');
+  assert.equal(localizeProjectName('EditandoApp', 'en'), 'EditandoApp');
+
+  // Free-form session titles/filenames MUST NEVER corrupt English code identifiers (`Dom.ts`, `Sex`, `Seg_2.ts`, `editAndOpen.ts`, `v2 arq.ts`)!
+  assert.equal(localizeProviderText('Quarter Segment Terminal', 'en'), 'Quarter Segment Terminal');
+  assert.equal(localizeProviderText('Fix Dom.ts and DomParser', 'en'), 'Fix Dom.ts and DomParser');
+  assert.equal(localizeProviderText('Add Sex field to form', 'en'), 'Add Sex field to form');
+  assert.equal(localizeProviderText('Fix editAndOpen.ts', 'en'), 'Fix editAndOpen.ts');
+  assert.equal(localizeProviderText('Fix v2 arq.ts', 'en'), 'Fix v2 arq.ts');
+  assert.equal(localizeProviderText('Editando src/editAndOpen.ts', 'en'), 'Editing src/editAndOpen.ts');
+  assert.equal(localizeProviderText('Trabalhando em Dom', 'en'), 'Working on Dom');
+  assert.equal(localizeProviderText('Editando Dom/Seg_2.ts', 'en'), 'Editing Dom/Seg_2.ts');
+
+  // Real backend PT activity templates (including nested parenthesized project names & trailing ` (há 3m)` age!) localize cleanly
+  assert.equal(localizeProviderText('Automação Codex (DIVISA)', 'en'), 'Codex automation (DIVISA)');
+  assert.equal(localizeProviderText('Automação Codex (App) (há 3m)', 'en'), 'Codex automation (App) (3m ago)');
+  assert.equal(
+    localizeProviderText('Automação Codex (Atlas (Beta)) (há 3m)', 'en'),
+    'Codex automation (Atlas (Beta)) (3m ago)'
+  );
+  assert.equal(
+    localizeRecentJobStatus('pre-review', 'en'),
+    'Pre-review'
+  );
+  assert.equal(localizeRecentJobStatus('testes', 'en'), 'Tests');
+  assert.equal(localizeRecentJobStatus('dossiê', 'en'), 'Brief');
+  assert.equal(
+    localizeRecentJobTitle('Shadow Pre-Review grátis ($0) em Equinox', 'shadow_review', 'en'),
+    'Local pre-review free ($0) in Equinox'
+  );
+  assert.equal(
+    localizeRecentJobTitle('Compressor Local poupou ~800 tokens (3 arq.) — 5000 chars -> 900 chars', 'context_compress', 'en'),
+    'Local compressor saved ~800 tokens (3 files) — 5000 chars -> 900 chars'
+  );
+  assert.equal(
+    localizeRecentJobTitle('Compressor Local poupou ~420 tokens (1 arq.)', 'context_compress', 'en'),
+    'Local compressor saved ~420 tokens (1 file)'
+  );
+  // Work orders & missing-kind titles MUST remain 100% byte-for-byte untouched (including whitespace)!
+  assert.equal(
+    localizeRecentJobTitle('  Shadow Pre-Review: fix parser.ts  ', 'work_order', 'en'),
+    '  Shadow Pre-Review: fix parser.ts  '
+  );
+  assert.equal(
+    localizeRecentJobTitle('  Add unit tests for auth.ts  ', null, 'pt'),
+    '  Add unit tests for auth.ts  '
+  );
+  assert.ok(!localizeRecentJobTitle('Shadow Pre-Review grátis ($0) em Equinox', 'shadow_review', 'pt').includes('Shadow'));
+  assert.equal(
+    localizeProviderText('Desenvolvimento ativo em Equinox (2 arquivos alterados)', 'en'),
+    'Active development in Equinox (2 changed files)'
+  );
+  assert.equal(
+    localizeProviderText('Desenvolvimento ativo em App (1 arquivo alterado) (há 3m)', 'en'),
+    'Active development in App (1 changed file) (3m ago)'
+  );
+  assert.equal(
+    localizeProviderText('Última sessão de Codex concluída em Equinox', 'en'),
+    'Last Codex session completed in Equinox'
+  );
+  assert.equal(
+    localizeProviderText('Codex ativo agora · clique para inspecionar.', 'en'),
+    'Codex active now · click to inspect.'
+  );
+  assert.equal(localizeProviderText('1 arq.', 'en'), '1 file');
+  assert.equal(localizeProviderText('3 arq.', 'en'), '3 files');
+  assert.equal(localizeProviderText('Sessões gerais', 'en'), 'General sessions');
+  assert.equal(localizeProviderText('recente', 'en'), 'recent');
+
+  // Zero internal jargon in review labels, GPU live status, Runs failure summaries & adaptive text (BOTH PT and EN!)
+  assert.equal(localizeReviewKindLabel('Revisão Shadow', 'shadow', 'en'), 'Automatic review');
+  assert.equal(localizeReviewKindLabel('Shadow Pre-Review', 'shadow_review', 'en'), 'Local pre-review');
+  assert.equal(localizeReviewKindLabel('Shadow Pre-Review', 'shadow_review', 'pt'), 'Pré-revisão local');
+  assert.equal(localizeReviewKindLabel('Blueprint Testes', 'shadow_test_draft', 'en'), 'Test blueprint');
+  assert.equal(localizeReviewKindLabel('Dossiê Arquivo', 'shadow_digest', 'en'), 'File brief');
+  assert.equal(
+    localizeGpuAction('Shadow Copilot revisando diff de Equinox para Codex…', 'en'),
+    'Reviewing Equinox diff for Codex…'
+  );
+  assert.equal(
+    localizeGpuAction('Shadow Copilot criando blueprint de testes (Rust) para db.rs…', 'en'),
+    'Drafting Rust test blueprint for db.rs…'
+  );
+  assert.equal(
+    localizeGpuAction('Shadow Copilot gerando dossiê de api.rs (4400L · Equinox)…', 'en'),
+    'Building file brief for api.rs (4400L · Equinox)…'
+  );
+  assert.ok(!localizeGpuAction('Shadow Copilot revisando diff de Equinox para Codex…', 'pt').includes('Shadow'));
+  assert.equal(
+    summarizeRunFailure({ status: 'failed', error: 'Falha ao isolar git worktree: dirty' }, 'en'),
+    'Isolated copy was unavailable'
+  );
+  assert.equal(
+    summarizeRunFailure({ status: 'failed', error: 'Falha ao isolar git worktree: dirty' }, 'pt'),
+    'A cópia isolada não estava disponível'
+  );
+  assert.ok(
+    !translateAdaptiveText('Envelope pausou L2', true).toLowerCase().includes('envelope'),
+    'EN adaptive text must use Computer limits instead of Envelope'
+  );
+  assert.equal(
+    translateAdaptiveText('Dentro do envelope (78% folga)', false),
+    'Dentro dos limites (78% folga)',
+    'PT adaptive text must also replace internal Envelope jargon with Limites'
+  );
+  assert.equal(
+    translateAdaptiveText('Envelope pausou L2', false),
+    'Limites pausaram L2'
+  );
+
+  // Compact EN attention pill never overflows into "Needs attenti..."
+  const attnPill = laneView(
+    { provider: 'codex', state: 'attention', status_pt: 'Atenção', count: 1 },
+    { project: 'Equinox', sessions: [], provider_lanes: [] },
+    'en'
+  );
+  assert.equal(attnPill.tone, 'need');
+  assert.equal(attnPill.label, 'Attention');
 }
 
 console.log('CYCLE21_MAGNITUDE_SELECTORS_TEST_PASS (all executable assertions passed)');

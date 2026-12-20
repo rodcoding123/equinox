@@ -51,7 +51,17 @@ import { useLocale } from '../i18n';
 import {
   extractTaskFailureReason,
   isProviderQuotaExhausted,
+  localizeGpuAction,
+  localizeProjectName,
+  localizeProviderText,
+  localizeRecentJobStatus,
+  localizeRecentJobTitle,
+  localizeRelativeAge,
+  localizeResetDay,
+  localizeReviewKindLabel,
   matchesProjectScope,
+  platformCopyShortcut,
+  platformSubmitShortcut,
   ProjectScope,
   providerName,
   resolveProviderQuotaSnapshot,
@@ -744,7 +754,7 @@ export function FlowView({
       const res = await api.activeEconomyTrigger(false);
       onToast(
         res?.code === 'active_economy_shadow_triggered'
-          ? t('Economia Ativa disparada com Shadow Copilot.', 'Active Economy triggered with Shadow Copilot.')
+          ? t('Uso da GPU ociosa acionado com revisão local automática.', 'Idle GPU check triggered with automatic local review.')
           : t('Pedido de trabalho enviado às IAs ativas.', 'Work request sent to active AIs.')
       );
       window.setTimeout(() => refreshWorkOrders(true, Math.max(30, workOrders.length || 30)), 1200);
@@ -1338,7 +1348,7 @@ export function FlowView({
       await loadAll();
       onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : t('Erro ao rodar onda.', 'Failed to run wave.'));
+      onToast(err instanceof Error ? err.message : t('Erro ao executar etapas prontas.', 'Failed to run ready steps.'));
     } finally {
       setBusy(null);
     }
@@ -1452,12 +1462,12 @@ export function FlowView({
     if (woPendingById[wo.id]) return;
     const loaded = fullDiffByWoId[fullDiffKey(wo)];
     if (loaded?.hash_matches === false) {
-      onToast(
-        t(
-          'O patch atual diverge do SHA-256 verificado. Recarregue ou reenvie antes de aplicar.',
-          'Current worktree patch differs from verified SHA-256. Refresh or recheck before applying.'
-        )
-      );
+        onToast(
+          t(
+            'O patch atual na cópia isolada diverge do SHA-256 verificado. Recarregue ou reenvie antes de aplicar.',
+            'Current isolated copy patch differs from verified SHA-256. Refresh or recheck before applying.'
+          )
+        );
       return;
     }
     const _opId = ++woOpRef.current;
@@ -1593,7 +1603,7 @@ export function FlowView({
         });
       });
 
-    const edges: Array<{ from: string; to: string; x1: number; y1: number; x2: number; y2: number; active: boolean }> = [];
+    const edges: Array<{ from: string; to: string; x1: number; y1: number; x2: number; y2: number; active: boolean; running: boolean }> = [];
     nodes.forEach((n) => {
       const target = pos.get(n.id);
       if (!target) return;
@@ -1608,6 +1618,7 @@ export function FlowView({
           x2: target.x,
           y2: target.y + nodeH / 2,
           active: n.status === 'running' || n.status === 'ready',
+          running: n.status === 'running',
         });
       });
     });
@@ -1748,15 +1759,17 @@ export function FlowView({
             )}
 
             {activeMission ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <button
-                  type="button"
-                  className="eq-btn primary sm"
-                  disabled={busy === `wave_${activeMission.mission.id}`}
-                  onClick={() => handleDispatchWave(activeMission.mission.id)}
-                >
-                  <Play size={12} aria-hidden="true" /> {t('Executar onda', 'Run wave')}
-                </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {confirmDeleteMissionId !== activeMission.mission.id && (
+                  <button
+                    type="button"
+                    className="eq-btn primary sm"
+                    disabled={busy === `wave_${activeMission.mission.id}`}
+                    onClick={() => handleDispatchWave(activeMission.mission.id)}
+                  >
+                    <Play size={12} aria-hidden="true" /> {t('Executar etapas prontas', 'Run ready steps')}
+                  </button>
+                )}
                 {confirmDeleteMissionId === activeMission.mission.id ? (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                     <button
@@ -1845,8 +1858,8 @@ export function FlowView({
                           fill="none"
                           stroke={e.active ? 'var(--eq-blue)' : 'var(--eq-cable-muted)'}
                           strokeWidth={e.active ? 2 : 1.5}
-                          strokeDasharray="6 5"
-                          className={e.active ? 'st-cable-animated' : ''}
+                          strokeDasharray={e.running ? '6 5' : undefined}
+                          className={e.running ? 'st-cable-animated' : ''}
                         />
                         <circle cx={e.x1} cy={e.y1} r={3.5} fill="var(--eq-ink-1)" />
                         <circle cx={e.x2} cy={e.y2} r={3.5} fill={e.active ? 'var(--eq-blue)' : 'var(--eq-ink-1)'} />
@@ -1989,25 +2002,15 @@ export function FlowView({
                 const translateNodeActivity = (raw: string | null | undefined, fallbackEn: string) => {
                   if (!raw) return isEn ? fallbackEn : '';
                   if (!isEn) return raw;
-                  return raw
+                  const normalized = raw
                     .replace(/Livre · pronto p\/ arquitetura & revisão/gi, 'Idle · ready for architecture & review')
                     .replace(/Livre · pronto p\/ edições pesadas/gi, 'Idle · ready for heavy edits')
                     .replace(/Livre · pronto p\/ pesquisa & visual/gi, 'Idle · ready for research & visual')
                     .replace(/ativo agora · clique para inspecionar\.?/gi, 'Active now')
                     .replace(/\bAtivo agora\b/gi, 'Active now')
                     .replace(/Sem sessões ativas/gi, 'No active sessions')
-                    .replace(/Sem sessão ativa/gi, 'No active session')
-                    .replace(/(\d+)\s+sessões ativas/gi, '$1 active sessions')
-                    .replace(/(\d+)\s+arq\./gi, '$1 files')
-                    .replace(/Última atividade há\s*/gi, 'Last active ')
-                    .replace(/Trabalhando em\s*/gi, 'Working on ')
-                    .replace(/\bhá (\d+[smhd])\b/gi, '$1 ago')
-                    .replace(/Sessões gerais/gi, 'General sessions')
-                    .replace(/Passagem de bastão:\s*/gi, 'Handoff: ')
-                    .replace(/Carregando sessões…/gi, 'Loading sessions…')
-                    .replace(/Pesquisa & visual/gi, 'Research & visual')
-                    .replace(/Edições & testes/gi, 'Edits & tests')
-                    .replace(/Arquitetura & código/gi, 'Architecture & code');
+                    .replace(/Sem sessão ativa/gi, 'No active session');
+                  return localizeProviderText(normalized, locale);
                 };
 
                 // Hub non-zero facts only (Blueprint §4.2)
@@ -2063,7 +2066,7 @@ export function FlowView({
                 const gpuSummaryLine = gpuRun0
                   ? gpuRun0.title
                   : gpu?.active_economy?.running_shadow
-                    ? gpu.active_economy.current_action_pt || t('Revisando mudanças atuais…', 'Reviewing current changes…')
+                    ? localizeGpuAction(gpu.active_economy.current_action_pt, locale)
                     : gpu?.arena_running
                       ? gpu.arena_status_pt || t('Benchmark local em andamento…', 'Local benchmark running…')
                       : gpuLast
@@ -2349,14 +2352,13 @@ export function FlowView({
                         />
                         <circle cx={584} cy={gpuCenterY} r={3.5} fill={gpuBusy ? 'var(--eq-green)' : 'var(--eq-ink-4)'} />
 
-                        {/* Cable: Equinox Hub -> Notes & Memory */}
+                        {/* Cable: Equinox Hub -> Notes & Memory (calm static state: leases are held locks, not active transfers) */}
                         <path
                           d={`M 514 ${hubCenterY} C 550 ${hubCenterY}, 550 ${notesCenterY}, 584 ${notesCenterY}`}
                           fill="none"
                           stroke={(hub?.leases_count ?? 0) > 0 ? 'var(--eq-blue)' : 'var(--eq-cable-muted)'}
                           strokeWidth={(hub?.leases_count ?? 0) > 0 ? 1.8 : 1.4}
-                          strokeDasharray="6 5"
-                          className={(hub?.leases_count ?? 0) > 0 ? 'st-cable-animated' : ''}
+                          strokeDasharray={(hub?.leases_count ?? 0) > 0 ? undefined : '6 5'}
                         />
                         <circle cx={584} cy={notesCenterY} r={3.5} fill="var(--eq-ink-3)" />
                         <circle cx={338} cy={hubCenterY} r={3.5} fill="var(--eq-ink-1)" />
@@ -2802,12 +2804,7 @@ export function FlowView({
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               <span className="eq-pill gray" style={{ fontSize: 10.5 }}>
-                                {isEn
-                                  ? (sh.kind_label_pt || sh.kind || 'Auto review')
-                                      .replace(/Revisão Shadow/gi, 'Auto review')
-                                      .replace(/Pré-revisão/gi, 'Pre-review')
-                                      .replace(/Dossiê/gi, 'Brief')
-                                  : sh.kind_label_pt || sh.kind || 'Shadow'}
+                                {localizeReviewKindLabel(sh.kind_label_pt, sh.kind, locale)}
                               </span>
                               <strong>{sh.project}</strong>
                               {sh.target_file && <span className="mono" style={{ color: 'var(--eq-ink-2)', fontSize: 11 }}>{sh.target_file}</span>}
@@ -2916,7 +2913,7 @@ export function FlowView({
                             {providerName(wo.assigned_engine, locale)}
                             {lane ? ` · ${lane}` : ''}
                             {' · '}
-                            {wo.use_worktree ? t('Cópia segura', 'Safe copy') : t('Nos seus arquivos', 'In your files')}
+                            {wo.use_worktree ? t('Cópia isolada', 'Isolated copy') : t('Nos seus arquivos', 'In your files')}
                             {' · '}
                             {fmtTime(wo.created_at)}
                             {wo.diff_lines_added + wo.diff_lines_removed > 0
@@ -2991,9 +2988,9 @@ export function FlowView({
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div className="st-panel">
-              <div className="st-row" style={{ flexWrap: 'wrap', gap: 10 }}>
-                <div className="st-row-left">
-                  <div>
+              <div className="st-row" style={{ flexWrap: 'wrap', gap: 10, alignItems: 'flex-start' }}>
+                <div className="st-row-left" style={{ flex: '1 1 220px', minWidth: 0 }}>
+                  <div style={{ minWidth: 0 }}>
                     <div className="st-row-title">{t('Rotinas agendadas', 'Scheduled routines')}</div>
                     <div className="st-row-sub">
                       {t(
@@ -3823,7 +3820,7 @@ export function FlowView({
                       <dd>
                         <div>
                           {selectedWo.use_worktree
-                            ? t('Em uma cópia segura', 'On a safe copy')
+                            ? t('Em uma cópia isolada', 'In an isolated copy')
                             : t('Direto nos seus arquivos', 'Directly in your files')}
                         </div>
                         {repoName && (
@@ -3861,11 +3858,11 @@ export function FlowView({
                             ? loadedFull.source === 'stored_inplace'
                               ? t(
                                   'Prévia truncada em 32k caracteres — esta execução rodou direto nos seus arquivos sem cópia isolada.',
-                                  'Stored preview truncated at 32k chars — this run edited your files in place without an isolated worktree.'
+                                  'Stored preview truncated at 32k chars — this run edited your files in place without an isolated copy.'
                                 )
                               : t(
-                                  'Prévia truncada em 32k caracteres — o worktree isolado não está mais disponível para leitura completa.',
-                                  'Stored preview truncated at 32k chars — the isolated worktree is no longer available to load the full patch.'
+                                  'Prévia truncada em 32k caracteres — a cópia isolada não está mais disponível para leitura completa.',
+                                  'Stored preview truncated at 32k chars — the isolated copy is no longer available to load the full patch.'
                                 )
                             : t(
                                 'Prévia truncada em 32k caracteres — pode não mostrar o patch completo.',
@@ -3911,8 +3908,8 @@ export function FlowView({
                             )
                           : loadedFull.hash_matches === false
                             ? t(
-                                'Atenção: o patch atual no worktree diverge do SHA-256 verificado.',
-                                'Warning: current worktree patch differs from the verified SHA-256.'
+                                'Atenção: o patch atual na cópia isolada diverge do SHA-256 verificado.',
+                                'Warning: current isolated copy patch differs from the verified SHA-256.'
                               )
                             : t(
                                 `Patch completo carregado (${Math.ceil(loadedFull.total_bytes / 1024)} KB).`,
@@ -4283,8 +4280,8 @@ export function FlowView({
                           title={
                             hashDiverged
                               ? t(
-                                  'O patch atual no worktree diverge do SHA-256 verificado.',
-                                  'Current worktree patch differs from the verified SHA-256.'
+                                  'O patch atual na cópia isolada diverge do SHA-256 verificado.',
+                                  'Current isolated copy patch differs from the verified SHA-256.'
                                 )
                               : repoName
                                 ? t(`Aplicar em ${repoName}`, `Apply to ${repoName}`)
@@ -4513,7 +4510,9 @@ export function FlowView({
             </button>
             <button type="submit" className="eq-btn primary" disabled={busy === 'plan'}>
               <Sparkles size={13} aria-hidden="true" />{' '}
-              {busy === 'plan' ? t('Planejando…', 'Planning…') : t('Criar missão (⌘↵)', 'Create mission (⌘↵)')}
+              {busy === 'plan'
+                ? t('Planejando…', 'Planning…')
+                : t(`Criar missão (${platformSubmitShortcut()})`, `Create mission (${platformSubmitShortcut()})`)}
             </button>
           </div>
         </form>
@@ -4680,7 +4679,7 @@ export function FlowView({
               {t('Cancelar', 'Cancel')}
             </button>
             <button type="submit" className="eq-btn primary" disabled={busy === 'lease'}>
-              {t('Reservar (⌘↵)', 'Lock (⌘↵)')}
+              {t(`Reservar (${platformSubmitShortcut()})`, `Lock (${platformSubmitShortcut()})`)}
             </button>
           </div>
         </form>
@@ -4760,7 +4759,7 @@ export function FlowView({
               {t('Cancelar', 'Cancel')}
             </button>
             <button type="submit" className="eq-btn primary" disabled={busy === 'msg'}>
-              {t('Enviar (⌘↵)', 'Send (⌘↵)')}
+              {t(`Enviar (${platformSubmitShortcut()})`, `Send (${platformSubmitShortcut()})`)}
             </button>
           </div>
         </form>
@@ -5079,7 +5078,7 @@ export function FlowView({
                       </div>
                       <div style={{ fontWeight: 600 }}>
                         {inspectedProviderObj.weekly_used_pct ?? 0}% ·{' '}
-                        {inspectedProviderObj.reset_day_label_pt || '—'} · L{inspectedProviderObj.adaptive_level ?? 1}
+                        {localizeResetDay(inspectedProviderObj.reset_day_label_pt, locale) || '—'} · L{inspectedProviderObj.adaptive_level ?? 1}
                       </div>
                     </div>
                   </div>
@@ -5117,7 +5116,7 @@ export function FlowView({
                     <div key={s.id} className="st-row" style={{ alignItems: 'flex-start', gap: 10 }}>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span>{s.project}</span>
+                          <span>{localizeProjectName(s.project, locale)}</span>
                           <span
                             className={`eq-pill ${
                               s.state === 'working'
@@ -5133,7 +5132,7 @@ export function FlowView({
                               : s.state === 'needs_attention'
                                 ? s.waiting_for_user
                                   ? t('Aguardando você', 'Waiting on you')
-                                  : t('Precisa de atenção', 'Needs attention')
+                                  : t('Atenção', 'Attention')
                                 : t('Em pausa', 'Idle')}
                           </span>
                           {s.dirty_files_count > 0 && (
@@ -5143,10 +5142,10 @@ export function FlowView({
                           )}
                         </div>
                         <div style={{ fontSize: 12.5, color: 'var(--eq-ink-2)', marginTop: 3, lineHeight: 1.4 }}>
-                          {s.activity_pt}
+                          {localizeProviderText(s.activity_pt, locale)}
                         </div>
                         <div style={{ fontSize: 11, color: 'var(--eq-ink-3)', marginTop: 4, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                          <span>{s.last_active_label}</span>
+                          <span>{localizeRelativeAge(s.last_active_label, locale)}</span>
                           {s.git_branch && <span className="mono">· {s.git_branch}</span>}
                           {s.billable_tokens > 0 && <span>· {fmtTokens(s.billable_tokens)} tok</span>}
                           {s.repo_path && (
@@ -5324,7 +5323,7 @@ export function FlowView({
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
                           <Zap size={13} color="var(--eq-green)" aria-hidden="true" />
-                          {t('Economia Ativa e Shadow Copilot', 'Active Economy & Shadow Copilot')}
+                          {t('Uso da GPU ociosa e revisão automática', 'Idle GPU usage & automatic review')}
                         </div>
                         <button
                           type="button"
@@ -5336,7 +5335,7 @@ export function FlowView({
                               const r = await api.activeEconomyTrigger(false);
                               onToast(
                                 r.code === 'active_economy_shadow_triggered'
-                                  ? t('Economia Ativa disparada com Shadow Copilot.', 'Active Economy triggered with Shadow Copilot.')
+                                  ? t('Uso da GPU ociosa acionado com revisão local automática.', 'Idle GPU check triggered with automatic local review.')
                                   : t('Pedindo trabalho às IAs ativas…', 'Requesting work from active AIs…')
                               );
                               await loadTopology(true);
@@ -5344,7 +5343,7 @@ export function FlowView({
                               onToast(
                                 err instanceof Error
                                   ? err.message
-                                  : t('Erro ao acionar Economia Ativa.', 'Failed to trigger Active Economy.')
+                                  : t('Não foi possível acionar o uso da GPU ociosa.', 'Could not trigger idle GPU check.')
                               );
                             } finally {
                               setBusy(null);
@@ -5376,12 +5375,12 @@ export function FlowView({
                               await loadTopology(true);
                             }}
                           />
-                          {t('Shadow Pre-Review em git diff ($0)', 'Shadow Pre-Review on git diff ($0)')}
+                          {t('Revisão local automática no git diff ($0)', 'Automatic local review on git diff ($0)')}
                         </label>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
                         {tn(ae.total_offers_sent, ['oferta enviada', 'ofertas enviadas'], ['offer sent', 'offers sent'])} ·{' '}
-                        {tn(ae.total_shadow_runs, ['revisão Shadow', 'revisões Shadow'], ['Shadow review', 'Shadow reviews'])} · ~
+                        {tn(ae.total_shadow_runs, ['revisão local', 'revisões locais'], ['local review', 'local reviews'])} · ~
                         {fmtTokens(ae.total_tokens_saved)} {t('tokens poupados', 'tokens saved')}
                       </div>
                       {ae.active_offers.length > 0 && (
@@ -5416,7 +5415,7 @@ export function FlowView({
                                 }}
                               >
                                 <span>
-                                  {sh.kind_label_pt || 'Shadow'} · {sh.project} → {providerName(sh.provider, locale)}
+                                  {localizeReviewKindLabel(sh.kind_label_pt, sh.kind, locale)} · {localizeProjectName(sh.project, locale)} → {providerName(sh.provider, locale)}
                                   {sh.target_file ? ` (${sh.target_file.split(/[\\/]/).pop()})` : ''}
                                 </span>
                                 <span style={{ color: 'var(--eq-green)', flexShrink: 0 }}>
@@ -5543,20 +5542,20 @@ export function FlowView({
                         <div key={r.id} className="st-row">
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div className="st-row-title" style={{ fontSize: 12.5 }}>
-                              {r.title}
+                              {localizeRecentJobTitle(r.title, r.kind, locale)}
                             </div>
                             <div className="st-row-sub">
-                              {r.project} · {providerName(r.requested_by, locale)}
+                              {localizeProjectName(r.project, locale)} · {providerName(r.requested_by, locale)}
                               {r.duration_secs > 0 ? ` · ${Number(r.duration_secs).toFixed(1)}s` : ''}
                               {r.quality_score > 0
                                 ? ` · ${t('nota', 'score')} ${r.quality_score}/100`
                                 : t(' · grátis ($0)', ' · free ($0)')}
-                              {` · ${r.finished_label}`}
+                              {` · ${localizeRelativeAge(r.finished_label, locale)}`}
                               {r.tokens_saved > 0 ? ` · ~${fmtTokens(r.tokens_saved)} tok` : ''}
                             </div>
                           </div>
                           <span className={`eq-pill ${pillCls}`} style={{ fontSize: 11 }}>
-                            {r.status}
+                            {localizeRecentJobStatus(r.status, locale)}
                           </span>
                         </div>
                       );
@@ -5594,6 +5593,12 @@ export function FlowView({
         <form
           className="st-modal-body"
           onSubmit={handleDispatchSession}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !dispatching) {
+              e.preventDefault();
+              e.currentTarget.requestSubmit();
+            }
+          }}
           style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}
         >
           <div className="eq-grid-2-resp" style={{ display: 'grid', gap: 8 }}>
@@ -5733,7 +5738,9 @@ export function FlowView({
             </button>
             <button type="submit" className="eq-btn primary" disabled={dispatching}>
               <Send size={12} aria-hidden="true" />{' '}
-              {dispatching ? t('Despachando…', 'Dispatching…') : t('Despachar agora', 'Dispatch now')}
+              {dispatching
+                ? t('Despachando…', 'Dispatching…')
+                : t(`Despachar agora (${platformSubmitShortcut()})`, `Dispatch now (${platformSubmitShortcut()})`)}
             </button>
           </div>
         </form>
@@ -5763,6 +5770,12 @@ export function FlowView({
         <form
           className="st-modal-body"
           onSubmit={handleSaveRoutine}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !savingRoutine) {
+              e.preventDefault();
+              e.currentTarget.requestSubmit();
+            }
+          }}
           style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 11 }}
         >
           <input
@@ -5938,7 +5951,11 @@ export function FlowView({
             </button>
             <button type="submit" className="eq-btn primary" disabled={savingRoutine}>
               <Check size={12} aria-hidden="true" />{' '}
-              {savingRoutine ? t('Salvando…', 'Saving…') : editingTaskId ? t('Salvar alterações', 'Save changes') : t('Criar rotina', 'Create routine')}
+              {savingRoutine
+                ? t('Salvando…', 'Saving…')
+                : editingTaskId
+                  ? t(`Salvar alterações (${platformSubmitShortcut()})`, `Save changes (${platformSubmitShortcut()})`)
+                  : t(`Criar rotina (${platformSubmitShortcut()})`, `Create routine (${platformSubmitShortcut()})`)}
             </button>
           </div>
         </form>
@@ -5971,8 +5988,8 @@ export function FlowView({
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <p style={{ margin: 0, fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
                 {t(
-                  'O navegador bloqueou a cópia automática. Pressione Ctrl+C (ou ⌘C) para copiar:',
-                  'Your browser blocked automatic clipboard copy. Press Ctrl+C (or ⌘C) to copy:'
+                  `O navegador bloqueou a cópia automática. Pressione ${platformCopyShortcut()} para copiar:`,
+                  `Your browser blocked automatic clipboard copy. Press ${platformCopyShortcut()} to copy:`
                 )}
               </p>
               <textarea
@@ -6006,7 +6023,12 @@ export function FlowView({
                     } catch {
                       copyFallbackRef.current?.focus();
                       copyFallbackRef.current?.select();
-                      onToast(t('Use Ctrl+C para copiar o texto selecionado.', 'Press Ctrl+C to copy the selected text.'));
+                      onToast(
+                        t(
+                          `Use ${platformCopyShortcut()} para copiar o texto selecionado.`,
+                          `Press ${platformCopyShortcut()} to copy the selected text.`
+                        )
+                      );
                     }
                   }}
                 >

@@ -49,6 +49,7 @@ import {
   normalizeProviderId,
   normalizeRepoKey,
   pickBestAvailableProvider,
+  platformCopyShortcut,
   ProjectScope,
   providerName,
   QUOTA_EXHAUSTED_PCT,
@@ -1408,8 +1409,8 @@ export function NowView({
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--eq-ink-2)' }}>
                   {t(
-                    'Redireciona edições ≥25L, RTK Bash e ativa Economia Ativa',
-                    'Redirects ≥25L edits, RTK Bash & turns on Active Economy'
+                    'Redireciona edições ≥25L, filtra saídas longas e ativa uso da GPU ociosa',
+                    'Redirects ≥25L edits, trims long CLI output & enables idle GPU usage'
                   )}
                 </div>
               </div>
@@ -1700,7 +1701,7 @@ export function NowView({
                     const lv = laneView(lane, p, locale);
                     return (
                       <div key={prov} style={{ minWidth: 0 }}>
-                        <span className={`eq-lane ${lv.tone}`}>
+                        <span className={`eq-lane ${lv.tone}`} title={lv.label || undefined}>
                           <span className="eq-lane-dot" aria-hidden="true" />
                           {lv.label && <span>{lv.label}</span>}
                         </span>
@@ -2930,8 +2931,8 @@ export function NowView({
             <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
               <p style={{ margin: 0, fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
                 {t(
-                  'O navegador bloqueou a cópia automática. Pressione Ctrl+C (ou ⌘C) para copiar o prompt abaixo:',
-                  'Your browser blocked automatic clipboard access. Press Ctrl+C (or ⌘C) to copy the prompt below:'
+                  `O navegador bloqueou a cópia automática. Pressione ${platformCopyShortcut()} para copiar o prompt abaixo:`,
+                  `Your browser blocked automatic clipboard access. Press ${platformCopyShortcut()} to copy the prompt below:`
                 )}
               </p>
               <textarea
@@ -2965,7 +2966,12 @@ export function NowView({
                     } catch {
                       copyFallbackRef.current?.focus();
                       copyFallbackRef.current?.select();
-                      onToast(t('Use Ctrl+C para copiar o texto selecionado.', 'Press Ctrl+C to copy the selected text.'));
+                      onToast(
+                        t(
+                          `Use ${platformCopyShortcut()} para copiar o texto selecionado.`,
+                          `Press ${platformCopyShortcut()} to copy the selected text.`
+                        )
+                      );
                     }
                   }}
                 >

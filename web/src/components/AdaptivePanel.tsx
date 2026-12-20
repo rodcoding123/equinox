@@ -323,7 +323,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   if (loading && !dash) {
     return (
       <div className="st-panel" style={{ padding: 28, textAlign: 'center', color: 'var(--eq-ink-3)' }}>
-        {t('Calibrando envelope de recursos e curva de trajetória…', 'Calibrating resource envelope and trajectory curve…')}
+        {t('Calibrando limites do computador e curva de trajetória…', 'Calibrating computer limits and trajectory curve…')}
       </div>
     );
   }
@@ -334,7 +334,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
   const tot = dash.summary_totals;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18, minWidth: 0, maxWidth: '100%' }}>
       {/* Top 4-KPI Hairline Strip */}
       <div className="st-strip">
         <div className="st-strip-cell">
@@ -915,7 +915,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
       <section className="st-section">
         <div className="st-section-head">
           <span className="st-section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <ShieldCheck size={13} /> {t('Envelope de Recursos do PC (Teto Local)', 'Host Resource Envelope (Local Cap)')}
+            <ShieldCheck size={13} /> {t('Limites do computador (Teto local)', 'Computer limits (Local cap)')}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             {(['gentle', 'balanced', 'turbo'] as const).map((p) => (
@@ -927,8 +927,8 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                   applyBudget(
                     { preset: p },
                     t(
-                      `Envelope "${p === 'gentle' ? 'Suave' : p === 'turbo' ? 'Turbo' : 'Equilibrado'}" aplicado.`,
-                      `"${p === 'gentle' ? 'Gentle' : p === 'turbo' ? 'Turbo' : 'Balanced'}" envelope applied.`
+                      `Perfil "${p === 'gentle' ? 'Suave' : p === 'turbo' ? 'Turbo' : 'Equilibrado'}" aplicado.`,
+                      `"${p === 'gentle' ? 'Gentle' : p === 'turbo' ? 'Turbo' : 'Balanced'}" limit preset applied.`
                     )
                   )
                 }
@@ -1133,7 +1133,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
                         max_gpu_util_pct: gpuPct,
                         max_level_cap: maxLvl,
                       },
-                      t('Envelope de recursos salvo!', 'Resource envelope saved!')
+                      t('Limites do computador salvos!', 'Computer limits saved!')
                     )
                   }
                 >
@@ -1602,7 +1602,7 @@ export function AdaptivePanel({ refreshTick, onToast }: Props) {
               })()}
 
               {/* Breakdown Table per (Provider × Model × Level) */}
-              <div style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch', maxWidth: '100%' }}>
+              <div style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch', width: '100%', maxWidth: '100%', minWidth: 0 }}>
                 <table style={{ width: '100%', minWidth: 560, borderCollapse: 'collapse', fontSize: 12 }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid var(--eq-line)', color: 'var(--eq-ink-3)', textAlign: 'left' }}>

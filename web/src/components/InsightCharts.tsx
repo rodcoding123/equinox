@@ -651,7 +651,7 @@ export function Turn0DietBars({ providers }: { providers: ProviderContextDiet[] 
                 <span className={`eq-pill ${pillClass}`}>{pillLabel}</span>
               </div>
               <div className="mono" style={{ fontSize: 12.5, color: 'var(--eq-ink-2)' }}>
-                <b>~{fmtTokens(p.total_turn0_tokens)}</b> {t('tok no Turno 0', 'tok on Turn 0')} ({p.mcp_count} MCPs ·{' '}
+                <b>~{fmtTokens(p.total_turn0_tokens)}</b> {t('tok no contexto inicial', 'tok at startup')} ({p.mcp_count} MCPs ·{' '}
                 {p.rules_words} {t('palavras de regras', 'rule words')})
               </div>
             </div>

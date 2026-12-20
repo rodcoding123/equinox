@@ -908,7 +908,7 @@ export function laneView(
       return { tone: 'need', label: t('Esperando você', 'Waiting on you') };
     }
     if (lane.status_pt.startsWith('Atenção') || hasHeavyOnly) {
-      return { tone: 'need', label: t('Atenção', 'Needs attention') };
+      return { tone: 'need', label: t('Atenção', 'Attention') };
     }
     const aisHere = (p.provider_lanes ?? []).filter(
       (l) => l.provider !== 'local' && l.state !== 'none' && l.state !== 'review'
@@ -1136,12 +1136,15 @@ export interface RunVerdictInfo {
 
 function mapKnownReason(raw: string | null | undefined, locale: Locale): string | null {
   if (!raw || !raw.trim()) return null;
-  if (locale === 'pt') return raw.trim();
   const s = raw.trim();
+  if (locale === 'pt') {
+    if (/worktree/i.test(s)) return 'A cópia isolada não estava disponível.';
+    return s;
+  }
   if (/timeout|tempo limite|timed out/i.test(s)) return 'The run timed out before finishing.';
   if (/verify_cmd|verifica[cç][aã]o falhou|test.*fail/i.test(s)) return 'The verification command failed.';
   if (/toctou|modificado ap[oó]s/i.test(s)) return 'Files changed after the check ran.';
-  if (/worktree/i.test(s)) return 'The safe copy worktree was unavailable.';
+  if (/worktree/i.test(s)) return 'The isolated copy was unavailable.';
   if (/nenhuma altera[cç][aã]o|no changes|empty/i.test(s)) return 'No file changes were produced.';
   if (/sem resposta|conex[aã]o|connection|ollama/i.test(s)) return 'Could not reach the local model.';
   return null;
@@ -1375,6 +1378,9 @@ export function summarizeRunFailure(wo: WorkOrder, locale: Locale): string | nul
   }
   if (low.includes('wddm vram guard') || low.includes('vram guard')) {
     return t('Proteção de VRAM bloqueou o carregamento', 'VRAM guard blocked model load');
+  }
+  if (low.includes('worktree')) {
+    return t('A cópia isolada não estava disponível', 'Isolated copy was unavailable');
   }
   if (low.includes('not found') || low.includes('não encontrado')) {
     return t('Ferramenta ou CLI ausente', 'Missing tool or CLI');
@@ -3616,15 +3622,23 @@ export function reconcilePendingUninstallAfterCatalogRefresh(
 export function translateAdaptiveText(raw: string | null | undefined, isEn: boolean): string {
   if (!raw) return '';
   const cleaned = raw.replace(/\+-(\d+)/g, '-$1');
-  if (!isEn) return cleaned;
+  if (!isEn) {
+    // Cycle 4: Humanize backend PT "Envelope" jargon consistently in PT too!
+    return cleaned
+      .replace(/Envelope de recursos ativo protegeu seu PC:/gi, 'Limites do computador protegeram seu PC:')
+      .replace(/Envelope de recursos/gi, 'Limites do computador')
+      .replace(/Dentro do envelope\s*\(/gi, 'Dentro dos limites (')
+      .replace(/Envelope dentro do teto/gi, 'Dentro dos limites')
+      .replace(/Envelope pausou/gi, 'Limites pausaram');
+  }
   // Run full-sentence backend templates FIRST so small token rules never fragment them!
   return cleaned
     .replace(
       /Envelope de recursos ativo protegeu seu PC:\s*(.+?)\.\s*Escalada de complexidade pausada automaticamente até liberar folga\.?/gi,
-      'Active host resource envelope protected your PC: $1. Complexity scaling paused automatically until headroom recovers.'
+      'Active computer limits protected your PC: $1. Complexity scaling paused automatically until headroom recovers.'
     )
     .replace(/Escalada pausada\s*—\s*/gi, 'Scaling paused — ')
-    .replace(/Dentro do envelope\s*\(/gi, 'Within resource budget (')
+    .replace(/Dentro do envelope\s*\(/gi, 'Within computer limits (')
     .replace(/([\d.,]+)\s*GB RAM livre/gi, '$1 GB free RAM')
     .replace(
       /RAM livre \(([^)]+)\) abaixo do piso \(([^)]+)\)/gi,
@@ -3788,7 +3802,7 @@ export function translateAdaptiveText(raw: string | null | undefined, isEn: bool
     .replace(/\/mês/gi, '/mo')
     .replace(/\/ano/gi, '/yr')
     .replace(/Escalada pausada — GPU ocupada externamente em/gi, 'Scaling paused — GPU externally busy at')
-    .replace(/Envelope pausou/gi, 'Envelope paused')
+    .replace(/Envelope pausou/gi, 'Computer limits paused')
     .replace(/\(teto /gi, '(cap ')
     .replace(/pronto para calibrar com uso real/gi, 'ready to calibrate with live usage')
     .replace(/custo de revisão\/falhas reduziu ROI líquido/gi, 'review/failure cost reduced net ROI')
@@ -3818,7 +3832,7 @@ export function translateAdaptiveText(raw: string | null | undefined, isEn: bool
     .replace(/IA\(s\) ativa\(s\)/gi, 'active AI(s)')
     .replace(/espaço pronto para absorver mais complexidade/gi, 'ready to absorb higher complexity')
     .replace(/folga/gi, 'headroom')
-    .replace(/Envelope dentro do teto/gi, 'Within resource budget')
+    .replace(/Envelope dentro do teto/gi, 'Within computer limits')
     .replace(/Ponto ótimo/gi, 'Sweet spot')
     .replace(/Sondando/gi, 'Probing')
     .replace(/Estável/gi, 'Stable')
@@ -4595,4 +4609,244 @@ export function extractTaskFailureReason(
     lines.find((l) => /(error|failed|exception|denied|not found|timeout|exit|falh|erro)/i.test(l)) ??
     lines[0];
   return priority.length > 130 ? `${priority.slice(0, 129)}…` : priority;
+}
+
+// ---------- Cycle 4: Platform-aware shortcuts & Full EN provider/timestamp localization ----------
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+}
+
+export function platformSubmitShortcut(isMac = isMacPlatform()): string {
+  return isMac ? '⌘↵' : 'Ctrl↵';
+}
+
+export function platformCopyShortcut(isMac = isMacPlatform()): string {
+  return isMac ? '⌘C' : 'Ctrl+C';
+}
+
+/** Localizes compact relative age tags produced by the Rust backend (e.g. `há 32s`, `agora`, `recente`) in EN mode. */
+export function localizeRelativeAge(raw: string | null | undefined, locale: Locale): string {
+  const s = (raw ?? '').trim();
+  if (!s || locale !== 'en') return s;
+  if (/^agora(\s+mesmo)?$/i.test(s)) return 'just now';
+  if (/^recente$/i.test(s)) return 'recent';
+  return s
+    .replace(/Última atividade\s+há\s+(\d+)\s*([smhd])\b/gi, 'Last active $1$2 ago')
+    .replace(/\bhá\s+(\d+)\s*([smhd])\b/gi, '$1$2 ago')
+    .replace(/\bagora mesmo\b/gi, 'just now');
+}
+
+/**
+ * Localizes structured weekday reset labels (`reset_day_label_pt`, e.g. `Qua`, `Sáb`, `Reseta Qui`).
+ * Kept strictly separate from `localizeProviderText` so free-form titles/filenames like `Dom.ts` or `Sex` are NEVER corrupted!
+ */
+export function localizeResetDay(raw: string | null | undefined, locale: Locale): string {
+  const s = (raw ?? '').trim();
+  if (!s || locale !== 'en') return s;
+  return s
+    .replace(/\bReseta(?:\s+em)?\b/gi, 'Resets')
+    .replace(/\bSegunda(?:-feira)?\b/gi, 'Monday')
+    .replace(/\bTerça(?:-feira)?\b/gi, 'Tuesday')
+    .replace(/\bQuarta(?:-feira)?\b/gi, 'Wednesday')
+    .replace(/\bQuinta(?:-feira)?\b/gi, 'Thursday')
+    .replace(/\bSexta(?:-feira)?\b/gi, 'Friday')
+    .replace(/\bSábado\b/gi, 'Saturday')
+    .replace(/\bDomingo\b/gi, 'Sunday')
+    .replace(/(^|[^\p{L}])Seg(?=[^\p{L}]|$)/gu, '$1Mon')
+    .replace(/(^|[^\p{L}])Ter(?=[^\p{L}]|$)/gu, '$1Tue')
+    .replace(/(^|[^\p{L}])Qua(?=[^\p{L}]|$)/gu, '$1Wed')
+    .replace(/(^|[^\p{L}])Qui(?=[^\p{L}]|$)/gu, '$1Thu')
+    .replace(/(^|[^\p{L}])Sex(?=[^\p{L}]|$)/gu, '$1Fri')
+    .replace(/(^|[^\p{L}])Sáb(?=[^\p{L}]|$)/gu, '$1Sat')
+    .replace(/(^|[^\p{L}])Dom(?=[^\p{L}]|$)/gu, '$1Sun');
+}
+
+/** Localizes only known generic project bucket labels (never touches real user project names!). */
+export function localizeProjectName(raw: string | null | undefined, locale: Locale): string {
+  const s = (raw ?? '').trim();
+  if (!s || locale !== 'en') return s;
+  if (/^Sessões gerais$/i.test(s)) return 'General sessions';
+  if (/^Outros projetos$/i.test(s)) return 'Other projects';
+  if (/^Geral$/i.test(s)) return 'General';
+  if (/^GPU Autônoma$/i.test(s)) return 'Local GPU';
+  return s;
+}
+
+/** Localizes compact status tags in the Local GPU drawer's Recent Deliveries list. */
+export function localizeRecentJobStatus(status: string | null | undefined, locale: Locale): string {
+  const s = (status ?? '').trim();
+  const low = s.toLowerCase();
+  if (low === 'pre-review') return locale === 'en' ? 'Pre-review' : 'Pré-revisão';
+  if (low === 'testes') return locale === 'en' ? 'Tests' : 'Testes';
+  if (low === 'dossiê' || low === 'dossie') return locale === 'en' ? 'Brief' : 'Resumo';
+  if (low === 'compressor') return locale === 'en' ? 'Compressed' : 'Comprimido';
+  if (low === 'applied') return locale === 'en' ? 'Applied' : 'Aplicada';
+  if (low === 'succeeded') return locale === 'en' ? 'Done' : 'Concluída';
+  if (low === 'failed') return locale === 'en' ? 'Failed' : 'Falhou';
+  return s;
+}
+
+/**
+ * Humanizes autonomous GPU event titles (e.g. `Shadow Pre-Review`, `Compressor Local`) strictly
+ * for non-`work_order` autonomous events, leaving user/agent work order titles completely untouched!
+ */
+export function localizeRecentJobTitle(
+  raw: string | null | undefined,
+  kind: string | null | undefined,
+  locale: Locale
+): string {
+  const rawStr = raw ?? '';
+  const k = (kind ?? '').trim().toLowerCase();
+  if (!k || k === 'work_order') return rawStr;
+  const s = rawStr.trim();
+  if (!s) return '';
+  if (locale === 'en') {
+    if (k === 'context_compress') {
+      return s.replace(
+        /^Compressor Local poupou\s+(~?[\d.,a-z]+)\s+tokens\s*\((\d+)\s+arq\.\)/i,
+        (_, tok: string, nStr: string) => {
+          const n = Number(nStr);
+          return `Local compressor saved ${tok} tokens (${n} ${n === 1 ? 'file' : 'files'})`;
+        }
+      );
+    }
+    if (/^(?:Shadow Pre-Review|Blueprint(?: de)? Testes|Dossiê(?: Arquivo)?|Shadow Copilot)\b/i.test(s)) {
+      return s
+        .replace(/^Shadow Pre-Review\b/i, 'Local pre-review')
+        .replace(/^Blueprint(?: de)? Testes\b/i, 'Test blueprint')
+        .replace(/^Dossiê(?: Arquivo)?\b/i, 'File brief')
+        .replace(/^Shadow Copilot\b/i, 'Automatic local review')
+        .replace(/\bgrátis \(\$0\) em\b/gi, 'free ($0) in')
+        .replace(/\bgrátis \(\$0\) p\/\s*/gi, 'free ($0) for ')
+        .replace(/\bgrátis \(\$0\)/gi, 'free ($0)')
+        .replace(/\bem\s+(?=[A-Z0-9])/g, 'in ');
+    }
+    return s;
+  }
+  return s
+    .replace(/^Shadow Pre-Review\b/i, 'Pré-revisão local')
+    .replace(/^Shadow Copilot\b/i, 'Revisão local automática');
+}
+
+/**
+ * Localizes backend PT provider activity templates, relative ages, and generic labels in EN mode
+ * without touching arbitrary user filenames/symbols (e.g. `Dom.ts`, `Sex`, `editAndOpen.ts`).
+ */
+export function localizeProviderText(raw: string | null | undefined, locale: Locale): string {
+  const s = (raw ?? '').trim();
+  if (!s || locale !== 'en') return s;
+
+  // R2 P1-2: Detach optional trailing parenthesized age (e.g. ` (há 3m)`, ` (agora)`, ` (recente)`)
+  // emitted by `src/orchestrator.rs:2282` so anchored backend activity templates still match cleanly!
+  let base = s;
+  let ageSuffix = '';
+  const trailingAge = base.match(/^(.*?)\s+\(((?:há\s+\d+\s*[smhd]|agora(?:\s+mesmo)?|recente))\)$/i);
+  if (trailingAge) {
+    base = trailingAge[1].trim();
+    ageSuffix = ` (${localizeRelativeAge(trailingAge[2], 'en')})`;
+  }
+
+  const translated = localizeRelativeAge(base, locale)
+    // R3 P2: Use greedy `(.+)` inside outer parens so nested project names like `Atlas (Beta)` match cleanly!
+    .replace(/^Automação\s+([^(]+?)\s*\((.+)\)$/i, (_, prov: string, proj: string) => `${prov.trim()} automation (${localizeProjectName(proj.trim(), 'en')})`)
+    .replace(/^Sessão\s+([^(]+?)\s*\((.+)\)$/i, (_, prov: string, proj: string) => `${prov.trim()} session (${localizeProjectName(proj.trim(), 'en')})`)
+    .replace(
+      /^Desenvolvimento ativo em\s+(.+?)\s*\((\d+)\s+arquivos? alterados?\)$/i,
+      (_, proj: string, nStr: string) => {
+        const n = Number(nStr);
+        return `Active development in ${localizeProjectName(proj.trim(), 'en')} (${n} changed ${n === 1 ? 'file' : 'files'})`;
+      }
+    )
+    .replace(/^(.+?)\s+trabalhando ativamente em\s+(.+)$/i, (_, prov: string, proj: string) => `${prov.trim()} actively working on ${localizeProjectName(proj.trim(), 'en')}`)
+    .replace(/^Última sessão de\s+(.+?)\s+concluída em\s+(.+)$/i, (_, prov: string, proj: string) => `Last ${prov.trim()} session completed in ${localizeProjectName(proj.trim(), 'en')}`)
+    .replace(/^Projeto\s+(.+?)\s+pronto$/i, 'Project $1 ready')
+    .replace(/^Nenhuma pendência aberta\.?$/i, 'No open items.')
+    .replace(/ativo agora\s*·\s*clique para inspecionar\.?/gi, 'active now · click to inspect.')
+    .replace(/\bAtivo agora\b/gi, 'Active now')
+    .replace(/(\d+)\s+sessões ativas/gi, '$1 active sessions')
+    .replace(/(\d+)\s+sessão ativa/gi, '$1 active session')
+    .replace(/(\d+)\s+arquivos? modificados?/gi, (_, nStr: string) => {
+      const n = Number(nStr);
+      return `${n} modified ${n === 1 ? 'file' : 'files'}`;
+    })
+    .replace(/(\d+)\s+arquivos? alterados?/gi, (_, nStr: string) => {
+      const n = Number(nStr);
+      return `${n} changed ${n === 1 ? 'file' : 'files'}`;
+    })
+    // R3 P1: Strict boundary guards on `arq.` so filenames like `Fix v2 arq.ts` are NEVER corrupted!
+    .replace(/(^|[^\p{L}\d_])(\d+)\s+arq\.(?=$|[\s),;·])/giu, (_, lead: string, nStr: string) => {
+      const n = Number(nStr);
+      return `${lead}${n} ${n === 1 ? 'file' : 'files'}`;
+    })
+    // R2 P1-1: Anchor activity prefixes & require whitespace so camelCase identifiers like `editAndOpen.ts` are NEVER corrupted!
+    .replace(/^Trabalhando em\s+/i, 'Working on ')
+    .replace(/^Editando\s+/i, 'Editing ')
+    .replace(/^Passagem de bastão:\s*/i, 'Handoff: ')
+    .replace(/^Aguardando você$/i, 'Waiting on you')
+    .replace(/^Aguardando resposta$/i, 'Waiting for reply')
+    .replace(/^Em pausa$/i, 'Idle')
+    .replace(/^Sessões gerais$/i, 'General sessions')
+    .replace(/Carregando sessões…/gi, 'Loading sessions…')
+    .replace(/Pesquisa & visual/gi, 'Research & visual')
+    .replace(/Edições & testes/gi, 'Edits & tests')
+    .replace(/Arquitetura & código/gi, 'Architecture & code');
+
+  return `${translated}${ageSuffix}`;
+}
+
+/** Humanizes backend automatic local review labels across BOTH PT and EN (zero `Shadow` jargon!). */
+export function localizeReviewKindLabel(
+  kindLabelPt: string | null | undefined,
+  kind: string | null | undefined,
+  locale: Locale
+): string {
+  const raw = (kindLabelPt || kind || '').trim();
+  const low = raw.toLowerCase();
+  if (!raw || low === 'shadow' || low === 'shadow_review' || low.includes('revisão shadow') || low.includes('shadow copilot')) {
+    return locale === 'en' ? 'Automatic review' : 'Revisão automática';
+  }
+  if (low.includes('pre-review') || low.includes('pré-revisão') || low.includes('pre_review')) {
+    return locale === 'en' ? 'Local pre-review' : 'Pré-revisão local';
+  }
+  if (low.includes('blueprint') || low === 'shadow_test_draft' || low.includes('test')) {
+    return locale === 'en' ? 'Test blueprint' : 'Rascunho de testes';
+  }
+  if (low.includes('dossiê') || low.includes('dossier') || low === 'shadow_digest' || low.includes('brief')) {
+    return locale === 'en' ? 'File brief' : 'Resumo de arquivo';
+  }
+  const cleaned = raw.replace(/\bShadow\s*/gi, '').trim();
+  if (!cleaned) return locale === 'en' ? 'Automatic review' : 'Revisão automática';
+  return locale === 'en' ? localizeProviderText(cleaned, 'en') : cleaned;
+}
+
+/** Humanizes live GPU status text (eliminating `Shadow Copilot` / `Active Economy` in both PT and EN). */
+export function localizeGpuAction(raw: string | null | undefined, locale: Locale): string {
+  const s = (raw ?? '').trim();
+  if (!s) return locale === 'en' ? 'Reviewing current changes…' : 'Revisando mudanças atuais…';
+  if (locale === 'en') {
+    const mDiff = s.match(/^Shadow Copilot revisando diff de (.+?) para (.+?)(?:…|\.\.\.)?$/i);
+    if (mDiff) return `Reviewing ${mDiff[1].trim()} diff for ${mDiff[2].trim()}…`;
+    const mTest = s.match(/^Shadow Copilot criando blueprint de testes \(([^)]+)\) para (.+?)(?:…|\.\.\.)?$/i);
+    if (mTest) return `Drafting ${mTest[1].trim()} test blueprint for ${mTest[2].trim()}…`;
+    const mDigest = s.match(/^Shadow Copilot gerando dossiê de (.+?)(?:…|\.\.\.)?$/i);
+    if (mDigest) return `Building file brief for ${mDigest[1].trim()}…`;
+    return localizeProviderText(
+      s
+        .replace(/Shadow Copilot\s+revisando/gi, 'Automatically reviewing')
+        .replace(/Shadow Copilot/gi, 'Automatic local review')
+        .replace(/Shadow Pre-Review/gi, 'Local pre-review')
+        .replace(/Revisão Shadow/gi, 'Automatic local review')
+        .replace(/Economia Ativa/gi, 'Idle GPU usage')
+        .replace(/Active Economy/gi, 'Idle GPU usage'),
+      'en'
+    );
+  }
+  return s
+    .replace(/Shadow Copilot/gi, 'Revisão local automática')
+    .replace(/Shadow Pre-Review/gi, 'Pré-revisão local')
+    .replace(/Revisão Shadow/gi, 'Revisão local automática')
+    .replace(/Economia Ativa/gi, 'Uso da GPU ociosa')
+    .replace(/Active Economy/gi, 'Uso da GPU ociosa');
 }
