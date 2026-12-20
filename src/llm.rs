@@ -3389,7 +3389,12 @@ impl LocalEngineManager {
                     }
                     None => true,
                 };
-                if ipc_lane_ok && ipc_rev_synced {
+                // R26: Also verify no in-process managed child is live on non-ManagedLlama lanes
+                // (lock order matches slow path: residency_lock -> inner).
+                let local_managed_ok = !needs_mutual_exclusion
+                    || target_lane == ActiveGpuLane::ManagedLlama
+                    || self.inner.read().await.managed.is_none();
+                if ipc_lane_ok && ipc_rev_synced && local_managed_ok {
                     let preload_state = if let Some(ref ok) = ollama_origin_now {
                         if r.externally_owned_ollama_models
                             .iter()
