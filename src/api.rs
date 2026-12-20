@@ -910,7 +910,14 @@ fn classify_failure_bucket(wo: &crate::db::WorkOrder) -> Option<(&'static str, &
     let err = wo.error.as_deref().unwrap_or("").to_ascii_lowercase();
     let sum = wo.summary.as_deref().unwrap_or("").to_ascii_lowercase();
     let vpass = wo.verify_passed;
-    let bucket = if err.contains("sla local")
+    let bucket = if err.contains("failed calling local llm")
+        || err.contains("http timeout")
+        || err.contains("conexão recusada")
+        || err.contains("http 409")
+        || err.contains("http 5")
+    {
+        ("llm_http_error", "Erro HTTP LLM", "LLM HTTP error")
+    } else if err.contains("sla local")
         || err.contains("tempo limite")
         || err.contains("timed out")
         || err.contains("timeout")
@@ -930,11 +937,6 @@ fn classify_failure_bucket(wo: &crate::db::WorkOrder) -> Option<(&'static str, &
         || err.contains("no file edits")
     {
         ("no_edits", "Sem edições", "No edits")
-    } else if err.contains("failed calling local llm")
-        || err.contains("http timeout")
-        || err.contains("conexão recusada")
-    {
-        ("llm_http_error", "Erro HTTP LLM", "LLM HTTP error")
     } else if vpass == Some(false)
         || err.contains("verification failed")
         || sum.contains("verification failed")
@@ -1050,7 +1052,7 @@ async fn get_work_orders_diagnostics(
         &'static str,
         (&'static str, &'static str, usize, Vec<String>),
     > = std::collections::BTreeMap::new();
-    let mut models: std::collections::BTreeMap<String, (usize, usize, usize, i64, i64)> =
+    let mut models: std::collections::BTreeMap<String, (usize, usize, usize, usize, i64, i64)> =
         std::collections::BTreeMap::new();
 
     for wo in &items {
@@ -1062,23 +1064,30 @@ async fn get_work_orders_diagnostics(
                     wo.local_model.clone()
                 }
             });
-        let entry = models.entry(model_label).or_insert((0, 0, 0, 0, 0));
+        let entry = models.entry(model_label).or_insert((0, 0, 0, 0, 0, 0));
         entry.0 += 1;
-        entry.3 += wo.duration_ms.max(0);
-        entry.4 += wo.local_tokens_out.max(0);
 
         match wo.status.as_str() {
             "succeeded" => {
                 succeeded += 1;
                 entry.1 += 1;
+                entry.3 += 1;
+                entry.4 += wo.duration_ms.max(0);
+                entry.5 += wo.local_tokens_out.max(0);
             }
             "applied" => {
                 applied += 1;
                 entry.1 += 1;
+                entry.3 += 1;
+                entry.4 += wo.duration_ms.max(0);
+                entry.5 += wo.local_tokens_out.max(0);
             }
             "failed" => {
                 failed += 1;
                 entry.2 += 1;
+                entry.3 += 1;
+                entry.4 += wo.duration_ms.max(0);
+                entry.5 += wo.local_tokens_out.max(0);
                 if let Some((key, lpt, len)) = classify_failure_bucket(wo) {
                     let b = buckets.entry(key).or_insert((lpt, len, 0, Vec::new()));
                     b.2 += 1;
@@ -1118,14 +1127,14 @@ async fn get_work_orders_diagnostics(
 
     let mut by_model: Vec<serde_json::Value> = models
         .into_iter()
-        .map(|(label, (t, ok_n, fail_n, dur_sum, tok_sum))| {
+        .map(|(label, (t, ok_n, fail_n, done_n, dur_sum, tok_sum))| {
             json!({
                 "model_label": label,
                 "total": t,
                 "succeeded": ok_n,
                 "failed": fail_n,
-                "avg_duration_ms": if t > 0 { dur_sum / (t as i64) } else { 0 },
-                "avg_tokens_out": if t > 0 { tok_sum / (t as i64) } else { 0 },
+                "avg_duration_ms": if done_n > 0 { dur_sum / (done_n as i64) } else { 0 },
+                "avg_tokens_out": if done_n > 0 { tok_sum / (done_n as i64) } else { 0 },
             })
         })
         .collect();
@@ -3703,7 +3712,13 @@ async fn trigger_active_economy_api(
         StatusCode::ACCEPTED,
         Json(json!({
             "ok": true,
-            "message": "Economia Ativa disparada — solicitando trabalho às IAs ativas e iniciando Shadow Copilot."
+            "code": if run_shadow { "active_economy_shadow_triggered" } else { "active_economy_solicited" },
+            "run_shadow": run_shadow,
+            "message": if run_shadow {
+                "Active Economy triggered — requesting work from active AIs and starting Shadow Copilot."
+            } else {
+                "Active Economy triggered — requesting work from active AIs."
+            }
         })),
     )
         .into_response()
@@ -4089,7 +4104,26 @@ async fn get_guard_status_api(Query(q): Query<GuardRepoQuery>) -> impl IntoRespo
     }
     match tokio::task::spawn_blocking(move || review::guard_hook_status(&repo)).await {
         Ok(Ok(st)) => (StatusCode::OK, Json(st)).into_response(),
-        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("not a git repository") || lower.contains("não é um repositório git") {
+                return (
+                    StatusCode::OK,
+                    Json(review::GuardHookStatus {
+                        installed: false,
+                        hook_path: String::new(),
+                        binary_path: None,
+                        binary_exists: false,
+                        reachable: false,
+                        has_other_hooks: false,
+                        repo_path: q.repo_path.trim().to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+            err_json(StatusCode::BAD_REQUEST, msg)
+        }
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
@@ -127,17 +128,34 @@ pub fn authoritative_work_order_outcome(wo: &WorkOrder) -> String {
     }
 }
 
+static DAEMON_OWNS_QUEUE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as the authoritative `equinox serve` queue owner so `fail_if_stale_orphan`
+/// distinguishes a genuinely dead daemon job from a job actively running in a sibling daemon process.
+pub fn mark_daemon_owns_queue() {
+    DAEMON_OWNS_QUEUE.store(true, AtomicOrdering::SeqCst);
+}
+
+pub fn daemon_owns_queue() -> bool {
+    DAEMON_OWNS_QUEUE.load(AtomicOrdering::SeqCst)
+}
+
 /// M22-01: Single eligibility predicate matching `apply_worktree_to_repo` so MCP reports never
 /// advise applying failed or unverified worktrees.
 pub fn is_worktree_apply_eligible(wo: &WorkOrder) -> bool {
     wo.worktree_path.is_some()
         && wo.status == "succeeded"
         && wo.verify_passed == Some(true)
+        && wo
+            .verified_patch_sha256
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
 }
 
-/// Hard local SLA: if a Work Order is still `queued` or `running` in SQLite but is NOT tracked
-/// by the active in-memory queue (or exceeded 210s wall-clock), fail it immediately so no
-/// frontier agent ever wastes minutes polling a dead/stalled worker.
+/// Hard local SLA safety reaper: NEVER kills an actively running Magnitude job below its 420s SLA
+/// (or a standard local job below 240s), and never mistakes a live `equinox serve` job for an orphan
+/// when polled from an `equinox mcp` stdio bridge process.
 pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
     if (wo.status != "queued" && wo.status != "running") || wo.assigned_engine != "local" {
         return false;
@@ -147,12 +165,20 @@ pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
         .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
         .unwrap_or(0);
     let tracked = is_tracked_in_queue(&wo.id);
-    if (!tracked && age_secs >= 90) || age_secs >= 210 {
-        let msg = if !tracked {
+    let model_trimmed = wo.local_model.trim();
+    let is_magnitude_wo = model_trimmed.starts_with("hf:")
+        || model_trimmed.starts_with("local:")
+        || wo.local_model_label.is_some();
+    let max_tracked_secs = if is_magnitude_wo { 480 } else { 240 };
+    let daemon_orphan_secs = if is_magnitude_wo { 180 } else { 120 };
+    let is_orphan = !tracked && daemon_owns_queue() && age_secs >= daemon_orphan_secs;
+    let exceeded_hard_cap = age_secs >= max_tracked_secs;
+    if is_orphan || exceeded_hard_cap {
+        let msg = if is_orphan {
             "Worker local órfão/interrompido (não está mais na fila ativa) — não espere; conclua esta fatia direto no frontier.".to_string()
         } else {
             format!(
-                "SLA local excedido ({age_secs}s > 210s) — interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
+                "SLA local excedido ({age_secs}s > {max_tracked_secs}s) — interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
             )
         };
         mark_work_order_failed(wo, WorkOrderFailureCategory::Infrastructure, msg);
@@ -894,10 +920,29 @@ pub async fn compress_context(
 
     // F-H01: Context Compressor is advertised as free local GPU compression ($0) —
     // MUST enforce strict loopback-only execution so private files/logs NEVER leave the machine!
-    let resp = engine
-        .chat_loopback_only(&cfg.local_engine, &messages, None, 0.1, 900)
-        .await
-        .context("Local GPU Context Compressor call failed")?;
+    // R7: If Magnitude coder lane is already warm, reuse it directly instead of evicting VRAM for Ollama.
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let use_warm_magnitude = engine.should_defer_background_ollama().await
+        && crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint)
+        && !coder_cfg.model.trim().is_empty()
+        && LocalEngineManager::is_loopback_endpoint(&coder_cfg.endpoint);
+    let resp = if use_warm_magnitude {
+        match engine
+            .chat_loopback_only(&coder_cfg, &messages, None, 0.1, 900)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => engine
+                .chat_loopback_only(&cfg.local_engine, &messages, None, 0.1, 900)
+                .await
+                .context("Local GPU Context Compressor call failed")?,
+        }
+    } else {
+        engine
+            .chat_loopback_only(&cfg.local_engine, &messages, None, 0.1, 900)
+            .await
+            .context("Local GPU Context Compressor call failed")?
+    };
 
     let summary = resp.content.trim().to_string();
     let summary_chars = summary.len();
@@ -1572,7 +1617,7 @@ Rules:
                         coder_engine_cfg = fb_cfg;
                         is_magnitude_lane = false;
                         hard_sla_secs = LOCAL_HARD_SLA_SECS;
-                        hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
+                        hard_deadline = Instant::now() + Duration::from_secs(hard_sla_secs);
                         wo.local_model = fb_model.clone();
                         wo.local_model_label = None;
                         let _ = db.update_work_order(&wo);
@@ -2626,9 +2671,12 @@ Rules:
                 Err(e) => {
                     wo.git_diff = None;
                     if wo.error.is_none() {
-                        wo.error = Some(format!("Falha ao capturar git diff da worktree: {e}"));
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!("Falha ao capturar git diff da worktree: {e}"),
+                        );
                         wo.verify_passed = Some(false);
-                        wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
                     }
                 }
             }
@@ -2640,9 +2688,12 @@ Rules:
                 Err(e) => {
                     wo.git_diff = None;
                     if wo.error.is_none() {
-                        wo.error = Some(format!("Falha ao capturar git diff escopado in-place: {e}"));
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!("Falha ao capturar git diff escopado in-place: {e}"),
+                        );
                         wo.verify_passed = Some(false);
-                        wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
                     }
                 }
             }
@@ -2744,6 +2795,58 @@ Rules:
         }
     }
 
+    // R7 (P0-2): Run automatic syntax verification BEFORE H15-02 SHA-256 patch certification so
+    // auto-verified worktrees and in-place runs receive a valid `verified_patch_sha256` certificate!
+    let auto_syntax_ran = wo.status == "succeeded"
+        && wo
+            .verify_cmd
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        && wo.verify_passed.is_none()
+        && !had_optional_verify_failure
+        && !touched_files.is_empty();
+    if auto_syntax_ran {
+        let pre_wt_sha = wo
+            .worktree_path
+            .as_deref()
+            .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
+            .filter(|b| !b.is_empty())
+            .map(|b| sha256_bytes(&b));
+        let pre_inplace_sha = if wo.worktree_path.is_none() {
+            compute_touched_files_digest(&workspace_dir, &touched_files)
+        } else {
+            None
+        };
+        if let Some((syn_ok, syn_msg)) = run_auto_syntax_verify(&workspace_dir, &touched_files) {
+            if syn_ok {
+                wo.verify_passed = Some(true);
+                wo.verify_output = Some(syn_msg);
+                if let Some(ref wt_str) = wo.worktree_path {
+                    let post_wt_sha = capture_full_worktree_diff_bytes(Path::new(wt_str))
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| sha256_bytes(&b));
+                    if pre_wt_sha.is_some() && pre_wt_sha == post_wt_sha {
+                        last_verified_patch_sha = post_wt_sha;
+                    }
+                } else {
+                    let post_inplace_sha =
+                        compute_touched_files_digest(&workspace_dir, &touched_files);
+                    if pre_inplace_sha.is_some() && pre_inplace_sha == post_inplace_sha {
+                        in_place_verify_digest = post_inplace_sha;
+                    }
+                }
+            } else {
+                wo.verify_passed = Some(false);
+                wo.status = "failed".to_string();
+                wo.failure_category = Some(WorkOrderFailureCategory::ModelQuality);
+                wo.verify_output = Some(syn_msg.clone());
+                wo.error = Some(syn_msg);
+            }
+        }
+    }
+
     // H15-02: Confirm final live state STILL matches the exact pre==post SHA-256 captured DURING verification
     // for BOTH worktree AND in-place execution modes (zero post-verify TOCTOU!).
     if wo.status == "succeeded" && wo.verify_passed == Some(true) {
@@ -2782,7 +2885,9 @@ Rules:
                     );
                 }
             }
-        } else if wo.verify_cmd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        } else if wo.verify_cmd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            || auto_syntax_ran
+        {
             let live_digest = compute_touched_files_digest(&workspace_dir, &touched_files);
             match (in_place_verify_digest.as_deref(), live_digest.as_deref()) {
                 (Some(certified), Some(live)) if certified == live => {
@@ -2815,30 +2920,6 @@ Rules:
         wo.summary = Some(sanitize_worker_summary(s));
     }
 
-    if wo.status == "succeeded"
-        && wo
-            .verify_cmd
-            .as_deref()
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true)
-        && wo.verify_passed.is_none()
-        && !had_optional_verify_failure
-        && !touched_files.is_empty()
-    {
-        if let Some((syn_ok, syn_msg)) = run_auto_syntax_verify(&workspace_dir, &touched_files) {
-            if syn_ok {
-                wo.verify_passed = Some(true);
-                wo.verify_output = Some(syn_msg);
-            } else {
-                wo.verify_passed = Some(false);
-                wo.status = "failed".to_string();
-                wo.failure_category = Some(WorkOrderFailureCategory::ModelQuality);
-                wo.verify_output = Some(syn_msg.clone());
-                wo.error = Some(syn_msg);
-            }
-        }
-    }
-
     // Authoritative realized-savings policy: ONLY positively verified (`verify_passed == Some(true)`) succeeded orders earn realized savings!
     wo.frontier_tokens_saved =
         crate::db::realized_work_order_tokens_saved(&wo.status, wo.verify_passed, est_workload_tokens);
@@ -2862,6 +2943,14 @@ Rules:
         !wo.files_hint.is_empty(),
     );
 
+    // R7 (P0-3): Guarantee every finished Work Order carries a terminal status.
+    if wo.status == "running" || wo.status == "queued" {
+        let msg = wo
+            .error
+            .clone()
+            .unwrap_or_else(|| "Work Order encerrou em estado não-terminal.".to_string());
+        mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+    }
     wo.finished_at = Some(Utc::now().to_rfc3339());
     append_run_trace_event(
         &wo.id,
@@ -3398,6 +3487,14 @@ async fn execute_peer_work_order(
         }
     }
 
+    // R7 (P0-3): Guarantee every finished Work Order carries a terminal status.
+    if wo.status == "running" || wo.status == "queued" {
+        let msg = wo
+            .error
+            .clone()
+            .unwrap_or_else(|| "Work Order encerrou em estado não-terminal.".to_string());
+        mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+    }
     wo.finished_at = Some(Utc::now().to_rfc3339());
     append_run_trace_event(
         &wo.id,
@@ -4723,9 +4820,28 @@ Unified Diff:
             json!({"role": "system", "content": "Responda estritamente em JSON válido, sem markdown fora do JSON."}),
             json!({"role": "user", "content": prompt}),
         ];
-        let resp = engine
-            .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1400)
-            .await?;
+        let coder_cfg = cfg.local_engine.for_coder_role();
+        let use_warm_magnitude = engine.should_defer_background_ollama().await
+            && crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint)
+            && !coder_cfg.model.trim().is_empty()
+            && LocalEngineManager::is_loopback_endpoint(&coder_cfg.endpoint);
+        let resp = if use_warm_magnitude {
+            match engine
+                .chat_loopback_only(&coder_cfg, &msgs, None, 0.1, 1400)
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    engine
+                        .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1400)
+                        .await?
+                }
+            }
+        } else {
+            engine
+                .chat_loopback_only(&cfg.local_engine, &msgs, None, 0.1, 1400)
+                .await?
+        };
         resp.content
     } else {
         providers::run_subscription_cli(cfg, &reviewer_clean, &prompt, Some(&wo.repo_path)).await?
@@ -7117,6 +7233,14 @@ pub(crate) fn hydrate_godot_worktree_metadata(repo: &Path, wt: &Path) {
             }
         }
     }
+    // Zero-copy read-through junction for `.godot/imported` so headless Godot tests can load
+    // textures/materials in Safe copy worktrees without duplicating GBs of imported assets.
+    // `unlink_worktree_junctions()` detaches this link before `git worktree remove --force`.
+    let imported_src = repo.join(".godot").join("imported");
+    let imported_dst = dst_dir.join("imported");
+    if imported_src.is_dir() && !imported_dst.exists() {
+        link_dir_junction(&imported_src, &imported_dst);
+    }
 }
 
 fn link_dir_junction(src: &Path, dst: &Path) {
@@ -7135,9 +7259,13 @@ fn link_dir_junction(src: &Path, dst: &Path) {
 }
 
 fn unlink_worktree_junctions(wt: &Path) {
-    for rel in WORKTREE_JUNCTION_DIRS {
+    for rel in WORKTREE_JUNCTION_DIRS
+        .iter()
+        .copied()
+        .chain(std::iter::once(".godot/imported"))
+    {
         let dst = wt.join(rel);
-        if dst.exists() {
+        if dst.symlink_metadata().is_ok() {
             #[cfg(windows)]
             {
                 let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(&dst).output();
@@ -8785,10 +8913,49 @@ mod cycle7_verify_tests {
             tool_errors: 0,
         };
         db.insert_work_order(&stale_wo).unwrap();
+        mark_daemon_owns_queue();
         assert!(fail_if_stale_orphan(&db, &mut stale_wo));
         assert_eq!(stale_wo.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
         let reloaded_stale = db.get_work_order("wo_c19_stale_orphan").unwrap().unwrap();
         assert_eq!(reloaded_stale.failure_category, Some(WorkOrderFailureCategory::Infrastructure));
+
+        // R7 (P0-1): Active Magnitude work order at 250s MUST NOT be killed by status polling,
+        // and apply-eligibility MUST require a valid `verified_patch_sha256` certificate!
+        let mag_ts = (Utc::now() - chrono::Duration::seconds(250)).to_rfc3339();
+        let mut mag_wo = stale_wo.clone();
+        mag_wo.id = "wo_r7_mag_live".into();
+        mag_wo.status = "running".into();
+        mag_wo.local_model = "hf:ISTA-DASLab/Qwen4-35B-A3B.gguf".into();
+        mag_wo.started_at = Some(mag_ts.clone());
+        mag_wo.created_at = mag_ts;
+        mag_wo.finished_at = None;
+        mag_wo.error = None;
+        mag_wo.failure_category = None;
+        db.insert_work_order(&mag_wo).unwrap();
+        if let Ok(mut g) = queue_state().inner.lock() {
+            g.running_ids.push(mag_wo.id.clone());
+        }
+        assert!(
+            !fail_if_stale_orphan(&db, &mut mag_wo),
+            "R7: tracked Magnitude work order at 250s must not be reaped prematurely"
+        );
+        if let Ok(mut g) = queue_state().inner.lock() {
+            g.running_ids.retain(|id| id != &mag_wo.id);
+        }
+        let mag_old_ts = (Utc::now() - chrono::Duration::seconds(500)).to_rfc3339();
+        mag_wo.started_at = Some(mag_old_ts);
+        assert!(
+            fail_if_stale_orphan(&db, &mut mag_wo),
+            "R7: stale Magnitude work order past 480s must be reaped"
+        );
+        let mut apply_check = mag_wo.clone();
+        apply_check.worktree_path = Some(dir.to_string_lossy().to_string());
+        apply_check.status = "succeeded".into();
+        apply_check.verify_passed = Some(true);
+        apply_check.verified_patch_sha256 = None;
+        assert!(!is_worktree_apply_eligible(&apply_check));
+        apply_check.verified_patch_sha256 = Some("deadbeef".into());
+        assert!(is_worktree_apply_eligible(&apply_check));
 
         let mut sql_orphan = stale_wo.clone();
         sql_orphan.id = "wo_c19_sql_orphan".into();
@@ -9507,7 +9674,7 @@ mod auto_syntax_tests {
     }
 
     #[test]
-    fn hydrate_godot_worktree_metadata_copies_class_cache_and_skips_imported() {
+    fn hydrate_godot_worktree_metadata_copies_class_cache_and_links_imported() {
         let base = std::env::temp_dir().join(format!("eq_godot_wt_{}", Uuid::new_v4().simple()));
         let repo = base.join("repo");
         let wt = base.join("wt");
@@ -9522,7 +9689,12 @@ mod auto_syntax_tests {
 
         assert!(wt.join(".godot").join("global_script_class_cache.cfg").is_file());
         assert!(wt.join(".godot").join("uid_cache.bin").is_file());
-        assert!(!wt.join(".godot").join("imported").join("heavy.ctex").exists());
+        assert!(wt.join(".godot").join("imported").join("heavy.ctex").is_file());
+        unlink_worktree_junctions(&wt);
+        assert!(
+            repo.join(".godot").join("imported").join("heavy.ctex").is_file(),
+            "Unlinking worktree .godot/imported junction must preserve main repo assets"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

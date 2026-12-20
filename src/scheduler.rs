@@ -304,22 +304,29 @@ pub async fn run_task(
             }
         }
         "t1_local" => {
-            let prompt = task
-                .prompt
-                .as_deref()
-                .ok_or_else(|| anyhow!("T1 local task `{}` has no prompt", task.name))?;
-            match run_provider_prompt(&db, &cfg, &engine, "local", prompt, task.repo_path.as_deref()).await {
-                Ok((out, loc_tok)) => {
-                    run.status = "succeeded".to_string();
-                    run.provider_used = "local".to_string();
-                    run.output = out;
-                    run.local_tokens = loc_tok;
-                    run.frontier_tokens_saved = loc_tok + 10_000;
-                    run.silent = task.notify_policy == "failed_only";
-                }
-                Err(e) => {
-                    run.status = "failed".to_string();
-                    run.output = format!("Local LLM execution failed: {e}");
+            if engine.should_defer_background_ollama().await && task.schedule != "manual" {
+                run.status = "skipped".to_string();
+                run.provider_used = "local".to_string();
+                run.output = "Adiado para preservar o modelo Magnitude carregado na VRAM.".to_string();
+                run.silent = true;
+            } else {
+                let prompt = task
+                    .prompt
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("T1 local task `{}` has no prompt", task.name))?;
+                match run_provider_prompt(&db, &cfg, &engine, "local", prompt, task.repo_path.as_deref()).await {
+                    Ok((out, loc_tok)) => {
+                        run.status = "succeeded".to_string();
+                        run.provider_used = "local".to_string();
+                        run.output = out;
+                        run.local_tokens = loc_tok;
+                        run.frontier_tokens_saved = loc_tok + 10_000;
+                        run.silent = task.notify_policy == "failed_only";
+                    }
+                    Err(e) => {
+                        run.status = "failed".to_string();
+                        run.output = format!("Local LLM execution failed: {e}");
+                    }
                 }
             }
         }
@@ -331,8 +338,11 @@ pub async fn run_task(
             let wrapped = format!(
                 "Execute this routine task locally first. If you lack required tools/access or detect a critical failure requiring a frontier model, start your reply with `ESCALATE:` and summarize what you found.\n\n{prompt}"
             );
-            let local_attempt =
-                run_provider_prompt(&db, &cfg, &engine, "local", &wrapped, task.repo_path.as_deref()).await;
+            let local_attempt = if engine.should_defer_background_ollama().await && task.schedule != "manual" {
+                Err(anyhow!("Adiado para preservar o modelo Magnitude carregado na VRAM."))
+            } else {
+                run_provider_prompt(&db, &cfg, &engine, "local", &wrapped, task.repo_path.as_deref()).await
+            };
             match local_attempt {
                 Ok((out, loc_tok)) if !out.trim_start().starts_with("ESCALATE:") => {
                     run.status = "succeeded".to_string();

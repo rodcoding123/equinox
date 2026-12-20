@@ -362,6 +362,7 @@ async fn main() -> Result<()> {
                     anyhow::bail!("Equinox já está rodando em {url}. Abra no navegador ou use --port.");
                 }
             };
+            worker::mark_daemon_owns_queue();
 
             let db = Db::open(&EquinoxConfig::db_path())?;
             brain::seed_defaults_if_empty(&db)?;

@@ -1169,7 +1169,7 @@ pub async fn maybe_run_idle_autoresearch(
     if !cfg.routing.autoresearch_idle_enabled || AUTORESEARCH_RUNNING.load(Ordering::SeqCst) {
         return;
     }
-    if !crate::worker::queue_is_empty() {
+    if !crate::worker::queue_is_empty() || engine.should_defer_background_ollama().await {
         return;
     }
     if let Ok(runs) = db.list_autoresearch_runs(1) {

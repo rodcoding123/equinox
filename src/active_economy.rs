@@ -755,10 +755,9 @@ pub async fn run_patrol_once(
     //    Stage 3: `shadow_digest` (surgical ~250-tok symbol dossier for modified >420-line files)
     // Runs AT MOST 1 stage across distinct dirty repos per patrol cycle (zero git mutation, $0 GPU).
     if allow_shadow && (force_manual || env.within_budget) {
-        if !force_manual
-            && engine
-                .is_magnitude_warm(crate::llm::LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS)
-                .await
+        if engine
+            .is_magnitude_warm(crate::llm::LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS)
+            .await
         {
             tracing::debug!(
                 "Shadow Copilot paused: preserving warm Magnitude coder model in VRAM (6h window)"

@@ -2151,6 +2151,7 @@ mod tests {
         // Eligible verified worktree order DOES recommend calling equinox_apply_work_order
         failed_wt_wo.status = "succeeded".into();
         failed_wt_wo.verify_passed = Some(true);
+        failed_wt_wo.verified_patch_sha256 = Some("deadbeef".into());
         failed_wt_wo.error = None;
         let ok_report = format_completed_work_order_report(&failed_wt_wo);
         assert!(ok_report.contains("call `equinox_apply_work_order(work_order_id=\"wo_m22_fail\")`"));

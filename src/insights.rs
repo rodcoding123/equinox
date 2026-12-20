@@ -687,11 +687,7 @@ pub fn compute_benchmark_report(
     let mut proj_map: HashMap<String, (u64, u64, u64, u64, u64, f64, u64, HashMap<String, u64>)> =
         HashMap::new();
     for f in &facets {
-        let proj = if f.project.trim().is_empty() {
-            "Geral".to_string()
-        } else {
-            f.project.clone()
-        };
+        let proj = crate::config::human_project_name(&f.project, None);
         let e = proj_map
             .entry(proj)
             .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
@@ -703,11 +699,11 @@ pub fn compute_benchmark_report(
         *e.7.entry(f.provider.clone()).or_default() += f.real_tasks.max(1);
     }
     for w in &wos {
-        let proj = Path::new(&w.repo_path)
+        let raw_proj = Path::new(&w.repo_path)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("Geral")
-            .to_string();
+            .unwrap_or("Geral");
+        let proj = crate::config::human_project_name(raw_proj, Some(&w.repo_path));
         let e = proj_map
             .entry(proj)
             .or_insert_with(|| (0, 0, 0, 0, 0, 0.0, 0, HashMap::new()));
@@ -2317,7 +2313,10 @@ pub async fn maybe_run_idle_insights(
     engine: &LocalEngineManager,
     tx: &broadcast::Sender<String>,
 ) -> Result<bool> {
-    if !cfg.routing.idle_insights_enabled || !worker::queue_is_empty() {
+    if !cfg.routing.idle_insights_enabled
+        || !worker::queue_is_empty()
+        || engine.should_defer_background_ollama().await
+    {
         return Ok(false);
     }
     if IDLE_ANALYST_RUNNING
