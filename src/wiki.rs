@@ -177,7 +177,7 @@ pub async fn compile_project_wiki(
         "Wiki viva do projeto **{project}** compilada automaticamente pelo Equinox para Claude, Codex e Antigravity consultarem antes de explorar arquivos crus."
     );
     let mut used_local_gpu = false;
-    if use_gpu {
+    if use_gpu && !engine.should_defer_background_ollama().await {
         let prompt = format!(
             "Resuma em 3 bullets curtos em português do Brasil o estado atual e arquitetura do projeto `{project}` com base nos dados abaixo (sem prosa extra):\n\n{}\n\n{}",
             decisions_md.chars().take(1800).collect::<String>(),
@@ -296,7 +296,7 @@ pub async fn run_passive_auto_mem(
         let mut lesson_title: Option<String> = None;
         let mut lesson_body: Option<String> = None;
 
-        if use_gpu {
+        if use_gpu && !engine.should_defer_background_ollama().await {
             let prompt = format!(
                 "Extraia NO MÁXIMO 1 aprendizado técnico durável (decisão de arquitetura, correção ou progresso chave) desta sessão de código em português do Brasil.\nResponda APENAS JSON válido: {{\"title\":\"título curto <= 55 chars\",\"lesson\":\"1 frase clara <= 180 chars\"}}\n\n{raw_context}"
             );

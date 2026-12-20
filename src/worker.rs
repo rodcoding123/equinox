@@ -1519,7 +1519,7 @@ Rules:
         // R2-MAG + Telemetry Fix: Magnitude 36.8 GB MoE cold-loads CUDA weights + first prefill
         // in ~105-155s on step 1, while warm turns finish in <1-15s.
         let step_cap_secs = if is_magnitude_lane {
-            if step == 1 { MAGNITUDE_STEP1_CAP_SECS } else { 95 }
+            if step == 1 || wo.steps_taken == 0 { MAGNITUDE_STEP1_CAP_SECS } else { 95 }
         } else {
             85
         };

@@ -1017,17 +1017,29 @@ impl LocalEngineManager {
         }
     }
 
-    /// Returns true when Magnitude currently holds the active GPU lane and served a turn within `within_secs`.
-    /// Used by background Shadow Copilot to avoid evicting a warm 36 GB Magnitude coder model from VRAM+RAM.
+    /// Returns true when Magnitude currently holds the active GPU lane and served a turn within `within_secs`,
+    /// OR currently has an in-flight turn (including Step 1 cold-load before `last_used` refreshes).
+    /// Used by background Ollama helpers to avoid evicting a warm 36 GB Magnitude coder model from VRAM+RAM.
     pub async fn is_magnitude_warm(&self, within_secs: u64) -> bool {
         let lane = self.residency_lock.read().await.active_lane;
         if lane != ActiveGpuLane::Magnitude {
             return false;
         }
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         let g = self.inner.read().await;
         g.last_used
             .map(|t| t.elapsed() < Duration::from_secs(within_secs))
             .unwrap_or(false)
+    }
+
+    /// Returns true when a local Work Order is queued/running OR Magnitude holds a warm
+    /// coder model in VRAM (20-min window) so optional background Ollama helpers
+    /// (Agora summaries, Ombro, Kaizen distiller, LLM Wiki, Auto-Mem) NEVER trigger WDDM
+    /// VRAM eviction (`magnitude models stop`) on <=16 GB GPUs!
+    pub async fn should_defer_background_ollama(&self) -> bool {
+        !crate::worker::queue_is_empty() || self.is_magnitude_warm(1200).await
     }
 
     /// Returns true ONLY when `endpoint` strictly targets a loopback host (`127.x.x.x`, `::1`, or `localhost`),
@@ -8568,11 +8580,13 @@ mod tests {
             st.last_used = Some(Instant::now());
         }
         assert!(mgr.is_magnitude_warm(1200).await);
+        assert!(mgr.should_defer_background_ollama().await);
 
         {
             let mut st = mgr.inner.write().await;
             st.last_used = Some(Instant::now() - Duration::from_secs(1205));
         }
         assert!(!mgr.is_magnitude_warm(1200).await);
+        assert!(!mgr.should_defer_background_ollama().await);
     }
 }

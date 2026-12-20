@@ -1903,7 +1903,7 @@ export function FlowView({ refreshTick, coordIntent, onClearCoordIntent, onRefre
                     {t('Economia Ativa & Shadow Copilot', 'Active Economy & Shadow Copilot')}
                     {' · '}
                     <span style={{ fontWeight: 400, color: 'var(--eq-ink-3)', fontVariantNumeric: 'tabular-nums' }}>
-                      {activeEcon.total_offers_sent} {t('ofertas', 'offers')} · {activeEcon.total_shadow_runs}{' '}
+                      {tn(activeEcon.total_offers_sent, ['oferta', 'ofertas'], ['offer', 'offers'])} ·{' '}
                       {tn(activeEcon.total_shadow_runs, ['revisão Shadow', 'revisões Shadow'], ['Shadow review', 'Shadow reviews'])} · ~{fmtTokens(activeEcon.total_tokens_saved)}{' '}
                       {t('tokens poupados', 'tokens saved')}
                     </span>

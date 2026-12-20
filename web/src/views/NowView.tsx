@@ -1328,8 +1328,18 @@ export function NowView({
               const hasUrgent = urgentProjectKeys.has(key);
               const isLinked = hoveredNeedProjKey === key;
               const projName = p.project === 'Sessões gerais' ? t('Sessões gerais', 'General sessions') : p.project;
+              const localizeTitle = (raw: string | undefined) => {
+                if (!raw || locale !== 'en') return raw || '';
+                return raw
+                  .replace(/^Automação Codex \(/, 'Codex automation (')
+                  .replace(/^Automação Claude \(/, 'Claude automation (')
+                  .replace(/^Automação Antigravity \(/, 'Antigravity automation (')
+                  .replace(/^Sessão Codex \(/, 'Codex session (')
+                  .replace(/^Sessão Claude \(/, 'Claude session (')
+                  .replace(/^Sessão Antigravity \(/, 'Antigravity session (');
+              };
               const subLine = hasUrgent
-                ? p.sessions[0]?.title || t(p.status_pt, `${tn(p.sessions.length, ['sessão', 'sessões'], ['session', 'sessions'])}`)
+                ? localizeTitle(p.sessions[0]?.title) || t(p.status_pt, `${tn(p.sessions.length, ['sessão', 'sessões'], ['session', 'sessions'])}`)
                 : t(p.headline_pt, p.headline_en || p.headline_pt);
               const targetNext = (() => {
                 const rawSrc = normalizeProviderId(p.sessions[0]?.provider);

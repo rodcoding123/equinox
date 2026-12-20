@@ -1202,14 +1202,31 @@ fn inspect_codex_session(
         .and_then(|g| g.git_root.clone())
         .or(repo_path);
     let project = infer_project_name(effective_repo_path.as_deref(), None);
-    let title = if !first_user.is_empty() {
+    let raw_title = if !first_user.is_empty() {
         first_user.clone()
     } else if !recent_user.is_empty() {
         recent_user.clone()
     } else if !last_summary.is_empty() {
         compact_snippet(&last_summary, 90)
     } else {
+        String::new()
+    };
+    let rt_lower = raw_title.trim().to_ascii_lowercase();
+    let title = if rt_lower.is_empty() {
         format!("Sessão Codex ({project})")
+    } else if rt_lower.starts_with('<')
+        || rt_lower.contains("<heartbeat")
+        || rt_lower.contains("<automation_id")
+    {
+        format!("Automação Codex ({project})")
+    } else if rt_lower.starts_with('{')
+        && (rt_lower.contains("\"risk_level\"")
+            || rt_lower.contains("\"user_authorization\"")
+            || rt_lower.contains("\"outcome\""))
+    {
+        format!("Sessão Codex ({project})")
+    } else {
+        raw_title
     };
 
     let is_read_only = resolve_latest_read_only_mode(path, true);

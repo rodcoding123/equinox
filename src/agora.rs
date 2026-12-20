@@ -201,10 +201,8 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
 
     for mut ag in radar.agents {
         let repo = ag.repo_path.clone();
-        // Keep payload lightweight (<20 KB): trim long titles & reasons
-        if ag.title.chars().count() > 110 {
-            ag.title = format!("{}…", ag.title.chars().take(110).collect::<String>());
-        }
+        // Keep payload lightweight (<20 KB): scrub raw XML/JSON titles & trim long reasons
+        ag.title = sanitize_session_title(&ag.title, &ag.provider, &ag.project);
         if ag.state_reason.chars().count() > 100 {
             ag.state_reason = format!("{}…", ag.state_reason.chars().take(100).collect::<String>());
         }
@@ -843,8 +841,13 @@ pub async fn summarize_agora_with_gpu(
         json!({"role": "user", "content": batch_prompt}),
     ];
 
-    // F-H01: Background Agora session digest MUST remain strictly loopback-only!
-    if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520).await {
+    // F-H01: Background Agora session digest MUST remain strictly loopback-only AND never evict warm Magnitude!
+    let defer_gpu = engine.should_defer_background_ollama().await;
+    if let Ok(resp) = if defer_gpu {
+        Err(anyhow::anyhow!("deferred for warm Magnitude"))
+    } else {
+        engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.15, 520).await
+    } {
         if let Some(parsed) = parse_json(&resp.content) {
             if let Some(map) = parsed.get("projects").and_then(|v| v.as_object()) {
                 let now = Utc::now().to_rfc3339();
@@ -1044,6 +1047,29 @@ fn looks_like_raw_prompt(s: &str) -> bool {
         || s.len() > 95
 }
 
+fn sanitize_session_title(raw: &str, provider: &str, project: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return format!("Sessão {} ({project})", provider_label(provider));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('<')
+        || lower.contains("<heartbeat")
+        || lower.contains("<automation_id")
+        || lower.contains("<system")
+    {
+        return format!("Automação {} ({project})", provider_label(provider));
+    }
+    if lower.starts_with('{')
+        && (lower.contains("\"risk_level\"")
+            || lower.contains("\"user_authorization\"")
+            || lower.contains("\"outcome\""))
+    {
+        return format!("Sessão {} ({project})", provider_label(provider));
+    }
+    clean_short_line(trimmed, 110)
+}
+
 fn strip_inline_xml_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
@@ -1154,6 +1180,14 @@ mod tests {
         assert!(!hb_head.contains("<heartbeat"));
         assert!(hb_head.contains("DIVISA"));
         assert!(!hb_status.contains("<heartbeat"));
+        assert_eq!(
+            sanitize_session_title("<heartbeat> <automation_id>23554326-0</automation_id>", "codex", "DIVISA"),
+            "Automação Codex (DIVISA)"
+        );
+        assert_eq!(
+            sanitize_session_title(r#"{"risk_level":"low","user_authorization":"high","outcome":"allow"}"#, "codex", "App"),
+            "Sessão Codex (App)"
+        );
         assert!(headline.contains("4 arquivos"));
     }
 }

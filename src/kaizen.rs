@@ -487,8 +487,13 @@ Correções coletadas:
             json!({"role": "user", "content": prompt}),
         ];
         // F-H01: Correction Distiller processes real user prompt/correction history on free local GPU —
-        // MUST enforce strict loopback-only execution (falling back to deterministic rules if remote)!
-        if let Ok(resp) = engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 1200).await {
+        // MUST enforce strict loopback-only execution AND never evict warm Magnitude!
+        let defer_gpu = engine.should_defer_background_ollama().await;
+        if let Ok(resp) = if defer_gpu {
+            Err(anyhow::anyhow!("deferred for warm Magnitude"))
+        } else {
+            engine.chat_loopback_only(&cfg.local_engine, &msgs, None, 0.2, 1200).await
+        } {
             if let Some(parsed) = parse_json_obj(&resp.content) {
                 if let Some(arr) = parsed.get("proposals").and_then(|v| v.as_array()) {
                     for item in arr.iter().take(4) {

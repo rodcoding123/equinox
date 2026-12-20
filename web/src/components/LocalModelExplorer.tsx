@@ -962,7 +962,9 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                             {/* Line 1: Clean Model Name + quiet status badges */}
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               <span className="st-row-title" style={{ overflowWrap: 'anywhere' }}>
-                                {cleanCatalogModelName(m.name)}
+                                {isEn
+                                  ? cleanCatalogModelName(m.name).replace(/Híbrido/g, 'Hybrid').replace(/híbrido/g, 'hybrid')
+                                  : cleanCatalogModelName(m.name)}
                               </span>
                               {m.active ? (
                                 <span className="eq-pill green" style={{ fontSize: 10.5 }}>
@@ -996,7 +998,7 @@ export function LocalModelExplorer({ setup, onRefresh, onToast }: Props) {
                                     .replace(/Híbrido/g, 'Hybrid')
                                     .replace(/híbrido/g, 'hybrid')
                                     .replace(/Efetivo/g, 'Effective')
-                                : m.params_label)} · {m.size_gb.toFixed(1)} GB · {localizedFit(m.fit, m.fit_label, m.placement)} · {m.speed_hint}
+                                : m.params_label)} · {m.size_gb.toFixed(1)} GB · {localizedFit(m.fit, m.fit_label, m.placement)} · {isEn ? m.speed_hint.replace(/Híbrido/g, 'Hybrid').replace(/híbrido/g, 'hybrid') : m.speed_hint}
                               {m.arena_perf ? ` · Arena ${m.arena_perf.best_score.toFixed(0)}/100` : ''}
                             </div>
                           </div>
