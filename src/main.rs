@@ -454,27 +454,11 @@ async fn main() -> Result<()> {
                             .saturating_mul(1u64 << consecutive_failures.min(3))
                             .min(300);
                         let cfg_snap = cfg_wd.read().await.clone();
-                        let targets_magnitude = cfg_snap.local_engine.coder_backend.as_deref()
-                            == Some("magnitude")
-                            || cfg_snap
-                                .local_engine
-                                .coder_endpoint
-                                .as_deref()
-                                .map(config::LocalEngineConfig::is_magnitude_endpoint)
-                                .unwrap_or(false)
-                            || config::LocalEngineConfig::is_magnitude_endpoint(
-                                &cfg_snap.local_engine.endpoint,
-                            );
-                        let mag_endpoint = cfg_snap
-                            .local_engine
-                            .coder_endpoint
-                            .as_deref()
-                            .filter(|ep| config::LocalEngineConfig::is_magnitude_endpoint(ep))
-                            .unwrap_or(&cfg_snap.local_engine.endpoint);
+                        let resolved_coder_ep = cfg_snap.local_engine.for_coder_role().endpoint;
                         let expected = !cfg_snap.local_engine.disable_bundled_magnitude
                             && LocalEngineManager::find_magnitude_bin().is_some()
-                            && targets_magnitude
-                            && LocalEngineManager::is_default_magnitude_origin(mag_endpoint);
+                            && config::LocalEngineConfig::is_magnitude_endpoint(&resolved_coder_ep)
+                            && LocalEngineManager::is_default_magnitude_origin(&resolved_coder_ep);
                         let job_running = job_wd.read().await.state == "running";
 
                         if expected && !job_running {
@@ -613,6 +597,39 @@ async fn main() -> Result<()> {
             );
             println!("[{}] Iniciar c/ sistema : {}", if st.autostart_enabled { "OK" } else { "--" }, if st.autostart_enabled { "ativo" } else { "desativado" });
             println!("[{}] IA Local           : {} ({})", if st.local_ready { "OK" } else { "--" }, st.active_local_model, st.active_local_endpoint);
+            if st.dual_lane_active || st.magnitude_installed {
+                let coder_label = st
+                    .coder_model
+                    .as_deref()
+                    .map(|m| {
+                        st.magnitude_model_labels
+                            .get(m)
+                            .cloned()
+                            .or_else(|| config::resolve_magnitude_model_label(m))
+                            .unwrap_or_else(|| m.to_string())
+                    })
+                    .unwrap_or_else(|| st.active_local_model.clone());
+                let coder_ep = st
+                    .coder_endpoint
+                    .as_deref()
+                    .unwrap_or(&st.active_local_endpoint);
+                let coder_tag = if st.coder_backend.as_deref() == Some("magnitude") {
+                    if st.magnitude_online {
+                        "Magnitude online"
+                    } else {
+                        "Magnitude offline"
+                    }
+                } else {
+                    st.coder_backend.as_deref().unwrap_or("primary")
+                };
+                println!(
+                    "[{}] Coder Lane         : {} ({} · {})",
+                    if st.coder_ready { "OK" } else { "--" },
+                    coder_label,
+                    coder_ep,
+                    coder_tag
+                );
+            }
             println!("[{}] llama-server CUDA  : {}", if st.llama_server_installed { "OK" } else { "--" }, if st.llama_server_installed { "instalado" } else { "não instalado" });
         }
         Commands::InstallShortcut => {

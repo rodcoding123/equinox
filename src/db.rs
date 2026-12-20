@@ -10090,6 +10090,33 @@ impl Db {
         Ok(())
     }
 
+    /// Atomically opens an `L1` idle recovery probe ONLY if the row is still at `L0` with no active
+    /// probe, no manual override, and an expired/absent cooldown — never overwriting concurrent manual edits.
+    pub fn try_open_idle_recovery_probe_atomic(
+        &self,
+        provider: &str,
+        local_model: &str,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE adaptive_profiles
+             SET probe_level = 1,
+                 probe_wins = 0,
+                 last_transition_reason = ?3,
+                 updated_at = ?4
+             WHERE provider = ?1
+               AND local_model = ?2
+               AND current_level = 0
+               AND probe_level IS NULL
+               AND manual_override_level IS NULL
+               AND (cooldown_until IS NULL OR cooldown_until <= ?4)",
+            params![provider, local_model, reason, now_rfc3339],
+        )?;
+        Ok(rows > 0)
+    }
+
     pub fn list_adaptive_profiles(&self) -> Result<Vec<AdaptiveProfileRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

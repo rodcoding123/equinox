@@ -349,6 +349,14 @@ pub(crate) fn rank_ollama_coder_fallbacks(models: &[String]) -> Vec<String> {
         if !seen.insert(lower.clone()) {
             continue;
         }
+        // SECURITY: Never fall back to Ollama Cloud-backed remote models when local Magnitude fails!
+        if lower.contains(":cloud")
+            || lower.contains("-cloud")
+            || lower.contains("/cloud")
+            || lower.ends_with("cloud")
+        {
+            continue;
+        }
         let is_embed = ["embed", "nomic-embed", "bge-", "e5-", "mxbai"]
             .iter()
             .any(|k| lower.contains(k));
@@ -1560,6 +1568,8 @@ Rules:
                         used_magnitude_fallback = true;
                         coder_engine_cfg = fb_cfg;
                         is_magnitude_lane = false;
+                        hard_sla_secs = LOCAL_HARD_SLA_SECS;
+                        hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
                         wo.local_model = fb_model.clone();
                         wo.local_model_label = None;
                         let _ = db.update_work_order(&wo);
@@ -9430,6 +9440,8 @@ mod auto_syntax_tests {
     fn rank_ollama_coder_fallbacks_prefers_coding_models_and_skips_tiny_and_embeddings() {
         let models = vec![
             "nomic-embed-text:latest".to_string(),
+            "qwen3-coder:480b-cloud".to_string(),
+            "deepseek-v3:cloud".to_string(),
             "granite4:tiny-h".to_string(),
             "cogito:14b".to_string(),
             "qwen3.5:9b".to_string(),

@@ -296,7 +296,11 @@ pub async fn run_passive_auto_mem(
         let mut lesson_title: Option<String> = None;
         let mut lesson_body: Option<String> = None;
 
-        if use_gpu && !engine.should_defer_background_ollama().await {
+        if use_gpu && engine.should_defer_background_ollama().await {
+            // Do NOT mark this session ingested while deferred for warm Magnitude — retry next pass.
+            continue;
+        }
+        if use_gpu {
             let prompt = format!(
                 "Extraia NO MÁXIMO 1 aprendizado técnico durável (decisão de arquitetura, correção ou progresso chave) desta sessão de código em português do Brasil.\nResponda APENAS JSON válido: {{\"title\":\"título curto <= 55 chars\",\"lesson\":\"1 frase clara <= 180 chars\"}}\n\n{raw_context}"
             );

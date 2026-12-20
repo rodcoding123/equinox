@@ -1071,18 +1071,40 @@ fn sanitize_session_title(raw: &str, provider: &str, project: &str) -> String {
 }
 
 fn strip_inline_xml_tags(s: &str) -> String {
+    const SYSTEM_TAGS: &[&str] = &[
+        "heartbeat",
+        "automation_id",
+        "system",
+        "context",
+        "decision",
+        "prompt",
+        "instruction",
+        "metadata",
+    ];
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
-                out.push(' ');
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '/' {
+                j += 1;
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+            let name_start = j;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            let tag_name: String = chars[name_start..j].iter().collect::<String>().to_ascii_lowercase();
+            if SYSTEM_TAGS.contains(&tag_name.as_str()) {
+                if let Some(rel_end) = chars[j..].iter().position(|&c| c == '>') {
+                    out.push(' ');
+                    i = j + rel_end + 1;
+                    continue;
+                }
+            }
         }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -1188,6 +1210,9 @@ mod tests {
             sanitize_session_title(r#"{"risk_level":"low","user_authorization":"high","outcome":"allow"}"#, "codex", "App"),
             "Sessão Codex (App)"
         );
+        assert_eq!(clean_short_line("Fix x < 10 boundary", 80), "Fix x < 10 boundary");
+        assert_eq!(clean_short_line("Refactor Vec<String> parser", 80), "Refactor Vec<String> parser");
+        assert_eq!(clean_short_line("Run <heartbeat>ok</heartbeat> now", 80), "Run ok now");
         assert!(headline.contains("4 arquivos"));
     }
 }

@@ -2430,6 +2430,23 @@ impl LocalEngineManager {
         )
     }
 
+    pub async fn is_magnitude_endpoint_ready(&self, endpoint: &str) -> bool {
+        let Some(u) = LocalEngineConfig::parse_http_endpoint_url(endpoint).ok() else {
+            return false;
+        };
+        let Some(host) = u.host_str() else {
+            return false;
+        };
+        let origin = match u.port() {
+            Some(p) => format!("{}://{host}:{p}", u.scheme()),
+            None => format!("{}://{host}", u.scheme()),
+        };
+        matches!(
+            self.probe_magnitude_health(&origin).await,
+            MagnitudeHealthProbe::Ready
+        )
+    }
+
     /// R7-WDDM: Symmetrically unloads Magnitude's active resident model (~800ms, keeps service
     /// `Ready`!) when transitioning away from `ActiveGpuLane::Magnitude` on GPUs <= 16 GB VRAM so
     /// Ollama/llama-server never shares VRAM with a lingering ~10 GB Magnitude worker.

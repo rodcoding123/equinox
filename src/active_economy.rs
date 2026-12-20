@@ -496,11 +496,13 @@ pub async fn run_patrol_once(
         dirty_files: usize,
     }
     let mut active_by_provider: HashMap<String, ActiveTarget> = HashMap::new();
+    let mut total_active_sessions: usize = 0;
     for proj in &agora_snap.projects {
         for s in &proj.sessions {
             if s.state != "working" && s.state != "needs_attention" {
                 continue;
             }
+            total_active_sessions += 1;
             let pkey = crate::adaptive::normalize_provider(&s.provider).to_string();
             let cand_repo = s.repo_path.clone().or_else(|| proj.repo_path.clone());
             let cand_dirty = s.dirty_files_count.max(proj.dirty_files_count);
@@ -523,7 +525,7 @@ pub async fn run_patrol_once(
     }
 
     if let Ok(mut g) = state().lock() {
-        g.active_ai_sessions = active_by_provider.len();
+        g.active_ai_sessions = total_active_sessions;
     }
     if active_by_provider.is_empty() {
         return get_status(cfg);
@@ -532,10 +534,12 @@ pub async fn run_patrol_once(
     // M-07: Work solicitations advertise the coding model (`coder_model_name`), while Shadow Copilot
     // reviews run on the fast primary lane and attribute each review to the ACTUAL `resp.model` returned!
     // Never advertise an offline Magnitude model: kick off non-blocking recovery and fall back to
-    // a ready Ollama coding model (or skip this cycle if none is ready).
+    // a ready Ollama coding model (using THAT fallback model's own adaptive profile & allowance).
     let coder_cfg = cfg.local_engine.for_coder_role();
+    let mut effective_cfg = cfg.clone();
+    let mut using_fallback_model = false;
     let model_name = if crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint)
-        && !engine.is_default_magnitude_ready().await
+        && !engine.is_magnitude_endpoint_ready(&coder_cfg.endpoint).await
     {
         if !cfg.local_engine.disable_bundled_magnitude
             && LocalEngineManager::find_magnitude_bin().is_some()
@@ -573,7 +577,13 @@ pub async fn run_patrol_once(
             None
         };
         match fallback_model {
-            Some(m) => m,
+            Some(m) => {
+                using_fallback_model = true;
+                effective_cfg.local_engine.coder_model = Some(m.clone());
+                effective_cfg.local_engine.coder_backend = Some("ollama".to_string());
+                effective_cfg.local_engine.coder_endpoint = None;
+                m
+            }
             None => return get_status(cfg),
         }
     } else {
@@ -599,13 +609,15 @@ pub async fn run_patrol_once(
     let mut disk_offers: Vec<ActiveWorkOffer> = Vec::new();
 
     for target in active_by_provider.values() {
-        let _ = crate::adaptive::maybe_open_idle_recovery_probe(
-            db,
-            cfg,
-            &target.provider,
-            idle_mins,
-        );
-        let allow = crate::adaptive::effective_allowance_for(db, cfg, &target.provider);
+        if !using_fallback_model {
+            let _ = crate::adaptive::maybe_open_idle_recovery_probe(
+                db,
+                &effective_cfg,
+                &target.provider,
+                idle_mins,
+            );
+        }
+        let allow = crate::adaptive::effective_allowance_for(db, &effective_cfg, &target.provider);
         let plbl = provider_label(&target.provider);
         let dirty_hint = if target.dirty_files > 0 {
             format!(" ({} arq. modificados)", target.dirty_files)
@@ -621,7 +633,7 @@ pub async fn run_patrol_once(
             let dirty_paths = target
                 .repo_path
                 .as_deref()
-                .map(collect_dirty_code_paths)
+                .map(collect_dirty_offload_paths)
                 .unwrap_or_default();
             pick_offload_hint_files(
                 target.repo_path.as_deref(),
@@ -1273,7 +1285,37 @@ fn is_shadow_code_file(rel: &str) -> bool {
     )
 }
 
-fn collect_dirty_code_paths(repo_path: &str) -> Vec<String> {
+fn is_offload_hint_file(rel: &str) -> bool {
+    if is_shadow_code_file(rel) {
+        return true;
+    }
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    if norm.starts_with(".codex/")
+        || norm.starts_with(".claude/")
+        || norm.starts_with(".gemini/")
+        || norm.starts_with(".agents/")
+        || norm.starts_with(".equinox/")
+        || norm.contains("/node_modules/")
+        || norm.contains("/dist/")
+        || norm.contains("/target/")
+    {
+        return false;
+    }
+    let fname = Path::new(&norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if matches!(fname, "package-lock.json" | "yarn.lock" | "cargo.lock" | "pnpm-lock.yaml") {
+        return false;
+    }
+    let ext = Path::new(&norm)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(ext, "json" | "toml")
+}
+
+fn collect_dirty_paths_with(repo_path: &str, filter: fn(&str) -> bool) -> Vec<String> {
     let Ok(out) = Command::new("git")
         .args(["-C", repo_path, "status", "--porcelain", "-uall"])
         .output()
@@ -1296,11 +1338,19 @@ fn collect_dirty_code_paths(repo_path: &str) -> Vec<String> {
             .next()
             .unwrap_or(raw_path)
             .trim_matches('"');
-        if is_shadow_code_file(clean) {
+        if filter(clean) {
             paths.push(clean.to_string());
         }
     }
     paths
+}
+
+fn collect_dirty_code_paths(repo_path: &str) -> Vec<String> {
+    collect_dirty_paths_with(repo_path, is_shadow_code_file)
+}
+
+fn collect_dirty_offload_paths(repo_path: &str) -> Vec<String> {
+    collect_dirty_paths_with(repo_path, is_offload_hint_file)
 }
 
 fn pick_untested_sources_from_paths(dirty_paths: &[String]) -> Vec<String> {

@@ -493,9 +493,7 @@ pub fn sample_envelope(cfg: &EquinoxConfig, push_to_ring: bool) -> BudgetEnvelop
         }
     }
     let recent_cpu_sustained_high = if cpu_load_pct > b.max_cpu_pct {
-        if cpu_load_pct >= 96 {
-            true
-        } else if let Ok(ring) = telemetry_ring().lock() {
+        if let Ok(ring) = telemetry_ring().lock() {
             let high_prev = ring
                 .iter()
                 .rev()
@@ -855,7 +853,7 @@ fn is_neutral_unverified_row(t: &AdaptiveTrajectoryRow) -> bool {
         && to_u4(t.net_roi_usd) == 0
 }
 
-/// Opens an automatic `L1` recovery probe for a provider trapped at `L0` when the local GPU
+/// Atomically opens an automatic `L1` recovery probe for a provider trapped at `L0` when the local GPU
 /// has been idle while frontier AIs are actively coding (respecting manual overrides & cooldowns).
 pub fn maybe_open_idle_recovery_probe(
     db: &Db,
@@ -874,32 +872,12 @@ pub fn maybe_open_idle_recovery_probe(
     if model.trim().is_empty() {
         return false;
     }
-    let mut profile = db
-        .get_adaptive_profile(prov, &model)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| default_profile(prov, &model));
-    if profile.current_level != 0
-        || profile.probe_level.is_some()
-        || profile.manual_override_level.is_some()
-    {
-        return false;
-    }
-    let now = Utc::now();
-    if let Some(ref cd) = profile.cooldown_until {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(cd) {
-            if dt.with_timezone(&Utc) > now {
-                return false;
-            }
-        }
-    }
-    profile.probe_level = Some(1);
-    profile.probe_wins = 0;
-    profile.last_transition_reason = format!(
+    let now_str = Utc::now().to_rfc3339();
+    let reason = format!(
         "GPU livre há {idle_mins}m com IA ativa — sonda automática L1 aberta para retomar offload."
     );
-    profile.updated_at = now.to_rfc3339();
-    db.upsert_adaptive_profile(&profile).is_ok()
+    db.try_open_idle_recovery_probe_atomic(prov, &model, &reason, &now_str)
+        .unwrap_or(false)
 }
 
 pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
