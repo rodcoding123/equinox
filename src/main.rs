@@ -439,6 +439,83 @@ async fn main() -> Result<()> {
                 });
             }
 
+            // Lightweight background Magnitude self-healing watchdog: revives default local
+            // `:10100` Magnitude if it exits/crashes while configured as the active engine.
+            {
+                let cfg_wd = cfg_lock.clone();
+                let eng_wd = engine.clone();
+                let job_wd = install_job.clone();
+                let tx_wd = tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    let mut consecutive_failures: u32 = 0;
+                    loop {
+                        let sleep_secs = 60u64
+                            .saturating_mul(1u64 << consecutive_failures.min(3))
+                            .min(300);
+                        let cfg_snap = cfg_wd.read().await.clone();
+                        let targets_magnitude = cfg_snap.local_engine.coder_backend.as_deref()
+                            == Some("magnitude")
+                            || cfg_snap
+                                .local_engine
+                                .coder_endpoint
+                                .as_deref()
+                                .map(config::LocalEngineConfig::is_magnitude_endpoint)
+                                .unwrap_or(false)
+                            || config::LocalEngineConfig::is_magnitude_endpoint(
+                                &cfg_snap.local_engine.endpoint,
+                            );
+                        let mag_endpoint = cfg_snap
+                            .local_engine
+                            .coder_endpoint
+                            .as_deref()
+                            .filter(|ep| config::LocalEngineConfig::is_magnitude_endpoint(ep))
+                            .unwrap_or(&cfg_snap.local_engine.endpoint);
+                        let expected = !cfg_snap.local_engine.disable_bundled_magnitude
+                            && LocalEngineManager::find_magnitude_bin().is_some()
+                            && targets_magnitude
+                            && LocalEngineManager::is_default_magnitude_origin(mag_endpoint);
+                        let job_running = job_wd.read().await.state == "running";
+
+                        if expected && !job_running {
+                            if eng_wd.is_default_magnitude_confirmed_offline().await {
+                                tracing::warn!(
+                                    "Magnitude watchdog: :10100 confirmed offline — attempting auto-recovery..."
+                                );
+                                if eng_wd.try_start_magnitude().await {
+                                    consecutive_failures = 0;
+                                    setup::bump_setup_revision();
+                                    warm_cache::evict_prefix("topology");
+                                    warm_cache::evict_prefix("models:");
+                                    warm_cache::evict_local_engine_caches();
+                                    let _ = tx_wd.send(
+                                        serde_json::json!({
+                                            "type": "setup_updated",
+                                            "data": { "magnitude_online": true, "recovered": true }
+                                        })
+                                        .to_string(),
+                                    );
+                                    tracing::info!(
+                                        "Magnitude watchdog: recovered http://127.0.0.1:10100"
+                                    );
+                                } else {
+                                    consecutive_failures = consecutive_failures.saturating_add(1);
+                                    tracing::warn!(
+                                        "Magnitude watchdog: auto-recovery attempt failed (backoff applied)"
+                                    );
+                                }
+                            } else if eng_wd.is_default_magnitude_ready().await {
+                                consecutive_failures = 0;
+                            }
+                        } else if !expected {
+                            consecutive_failures = 0;
+                        }
+
+                        tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+                    }
+                });
+            }
+
             let state = api::AppState {
                 db,
                 cfg: cfg_lock,

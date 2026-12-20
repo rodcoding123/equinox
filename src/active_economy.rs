@@ -427,13 +427,60 @@ pub async fn run_patrol_once(
 
     // M-07: Work solicitations advertise the coding model (`coder_model_name`), while Shadow Copilot
     // reviews run on the fast primary lane and attribute each review to the ACTUAL `resp.model` returned!
-    let coder_name = cfg.local_engine.coder_model_name();
-    let model_name = if !coder_name.is_empty() {
-        coder_name.to_string()
-    } else if !eng_st.active_model.trim().is_empty() {
-        eng_st.active_model.clone()
+    // Never advertise an offline Magnitude model: kick off non-blocking recovery and fall back to
+    // a ready Ollama coding model (or skip this cycle if none is ready).
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    let model_name = if crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint)
+        && !engine.is_default_magnitude_ready().await
+    {
+        if !cfg.local_engine.disable_bundled_magnitude
+            && LocalEngineManager::find_magnitude_bin().is_some()
+            && LocalEngineManager::is_default_magnitude_origin(&coder_cfg.endpoint)
+        {
+            let eng_rec = engine.clone();
+            tokio::spawn(async move {
+                if eng_rec.is_default_magnitude_confirmed_offline().await {
+                    let _ = eng_rec.try_start_magnitude().await;
+                }
+            });
+        }
+        let primary_ep = EquinoxConfig::normalize_local_endpoint(
+            &cfg.local_engine.endpoint,
+            &cfg.local_engine.mode,
+        );
+        let fallback_model = if LocalEngineManager::is_loopback_endpoint(&primary_ep)
+            && !crate::config::LocalEngineConfig::is_magnitude_endpoint(&primary_ep)
+        {
+            if let Some(ollama_base) =
+                crate::config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&primary_ep)
+            {
+                match crate::setup::detect_ollama_models_probe(&ollama_base).await {
+                    crate::setup::OllamaTagsProbe::Ready(models) => {
+                        crate::worker::rank_ollama_coder_fallbacks(&models)
+                            .into_iter()
+                            .next()
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match fallback_model {
+            Some(m) => m,
+            None => return get_status(cfg),
+        }
     } else {
-        cfg.local_engine.model.clone()
+        let coder_name = cfg.local_engine.coder_model_name();
+        if !coder_name.is_empty() {
+            coder_name.to_string()
+        } else if !eng_st.active_model.trim().is_empty() {
+            eng_st.active_model.clone()
+        } else {
+            cfg.local_engine.model.clone()
+        }
     };
     let display_model = format_offer_model_label(&model_name);
     let vram_free_gb = env

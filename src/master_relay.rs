@@ -1639,7 +1639,14 @@ async fn spawn_provider_session_internal(
     let cli_available = match target.as_str() {
         "claude" => which_binary(&cfg.providers.claude_bin).is_some(),
         "codex" => which_binary(&cfg.providers.codex_bin).is_some(),
-        "gemini" => which_binary("agy").is_some() || which_binary(&cfg.providers.gemini_bin).is_some(),
+        "gemini" => {
+            let configured = cfg.providers.gemini_bin.trim();
+            if configured.is_empty() || configured.eq_ignore_ascii_case("gemini") {
+                which_binary("agy").is_some() || which_binary("gemini").is_some()
+            } else {
+                which_binary(configured).is_some()
+            }
+        }
         _ => false,
     };
 
@@ -3232,6 +3239,7 @@ mod tests {
         let db = Db::open(&dir.join("patrol.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let repo_path = dir.to_string_lossy().to_string();
@@ -3394,6 +3402,7 @@ mod tests {
         let db = Db::open(&base.join("m30_02.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let ten_mins_ago = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
@@ -3502,6 +3511,7 @@ mod tests {
         let db = Db::open(&base.join("m30_03.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let ten_mins_ago = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
@@ -3619,6 +3629,7 @@ mod tests {
         let db = Db::open(&base.join("m30_456.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let expires_soon = (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
@@ -3827,6 +3838,7 @@ mod tests {
         let db = Db::open(&base.join("h31_01.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
 
@@ -3952,6 +3964,7 @@ mod tests {
         let db = Db::open(&base.join("c32.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
 
@@ -4582,6 +4595,7 @@ mod tests {
         let db = Db::open(&base.join("h32_01.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let _ = worker::create_work_order(
@@ -4857,6 +4871,7 @@ mod tests {
 
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
 
@@ -5375,6 +5390,7 @@ mod tests {
         let db_h2 = Db::open(&base.join("h33_02.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         for rp in [&parent_s, &wt_live_s] {
             let _ = worker::create_work_order(
@@ -6021,6 +6037,7 @@ mod tests {
         let db = Db::open(&base.join("c35.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let t_old = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
@@ -6533,6 +6550,7 @@ mod tests {
         let db = Db::open(&base.join("c36.db")).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(16);
         let queued_wt = parent_p.join(".equinox-worktrees").join("queued_live");
@@ -6984,6 +7002,7 @@ mod tests {
         let db = Db::open(&db_path).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(32);
 
@@ -7754,6 +7773,7 @@ mod tests {
         let db = Db::open(&db_path).unwrap();
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(32);
 
@@ -8561,6 +8581,7 @@ mod tests {
 
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(32);
         let t_old = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
@@ -9719,6 +9740,7 @@ mod tests {
 
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(64);
         let t_old = (Utc::now() - chrono::Duration::minutes(12)).to_rfc3339();
@@ -10827,6 +10849,7 @@ mod tests {
 
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
         let (tx, _rx) = broadcast::channel::<String>(64);
         let t_old = (Utc::now() - chrono::Duration::minutes(12)).to_rfc3339();
@@ -11568,6 +11591,7 @@ mod tests {
         let (tx, _) = broadcast::channel(64);
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         cfg.providers.claude_bin = "__nonexistent_claude_bin_for_test__".into();
         cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
@@ -12176,6 +12200,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<String>(16);
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         cfg.providers.claude_bin = "__nonexistent_claude_bin_for_test__".into();
         cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
@@ -13260,6 +13285,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<String>(16);
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         cfg.providers.claude_bin = "__nonexistent_claude_bin_for_test__".into();
         cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
@@ -14160,6 +14186,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<String>(16);
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         cfg.providers.claude_bin = "__nonexistent_claude_bin_for_test__".into();
         cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);
@@ -14617,6 +14644,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<String>(16);
         let mut cfg = EquinoxConfig::default();
         cfg.providers.codex_bin = "__nonexistent_codex_bin_for_test__".into();
+        cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         cfg.providers.claude_bin = "__nonexistent_claude_bin_for_test__".into();
         cfg.providers.gemini_bin = "__nonexistent_gemini_bin_for_test__".into();
         let engine = LocalEngineManager::new(&cfg.local_engine);

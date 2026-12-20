@@ -2404,6 +2404,20 @@ impl LocalEngineManager {
         self.try_start_magnitude_at("http://127.0.0.1:10100").await
     }
 
+    pub async fn is_default_magnitude_ready(&self) -> bool {
+        matches!(
+            self.probe_magnitude_health("http://127.0.0.1:10100").await,
+            MagnitudeHealthProbe::Ready
+        )
+    }
+
+    pub async fn is_default_magnitude_confirmed_offline(&self) -> bool {
+        matches!(
+            self.probe_magnitude_health("http://127.0.0.1:10100").await,
+            MagnitudeHealthProbe::ConfirmedOffline
+        )
+    }
+
     /// R7-WDDM: Symmetrically unloads Magnitude's active resident model (~800ms, keeps service
     /// `Ready`!) when transitioning away from `ActiveGpuLane::Magnitude` on GPUs <= 16 GB VRAM so
     /// Ollama/llama-server never shares VRAM with a lingering ~10 GB Magnitude worker.

@@ -333,13 +333,113 @@ pub async fn queue_status(cfg: &EquinoxConfig, engine: &LocalEngineManager) -> Q
     }
 }
 
+/// Ranks installed Ollama models as VRAM-friendly coding fallbacks when Magnitude MoE
+/// is offline or blocked by the cold-load RAM guard.
+/// Skips embedding models and ultra-tiny models (`tiny`, `<=3b`) so coding quality never
+/// silently collapses onto `granite4:tiny-h`.
+pub(crate) fn rank_ollama_coder_fallbacks(models: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+    for (idx, raw) in models.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            continue;
+        }
+        let is_embed = ["embed", "nomic-embed", "bge-", "e5-", "mxbai"]
+            .iter()
+            .any(|k| lower.contains(k));
+        if is_embed {
+            continue;
+        }
+        let is_tiny = lower.contains("tiny")
+            || ["0.5b", "1b", "1.5b", "2b", "3b"]
+                .iter()
+                .any(|tok| lower.contains(&format!(":{tok}")) || lower.contains(&format!("-{tok}")));
+        if is_tiny {
+            continue;
+        }
+        let is_huge = ["70b", "72b", "32b", "35b"]
+            .iter()
+            .any(|tok| lower.contains(&format!(":{tok}")) || lower.contains(&format!("-{tok}")));
+        let tier = if lower.contains("rnj-1") {
+            0
+        } else if lower.contains("qwen3-coder")
+            || lower.contains("qwen2.5-coder")
+            || lower.contains("qwen3.5:9b")
+            || lower.contains("qwen3:8b")
+            || lower.contains("qwen3:14b")
+        {
+            1
+        } else if lower.contains("devstral")
+            || lower.contains("deepseek-coder")
+            || lower.contains("codellama")
+            || lower.contains("cogito:14b")
+            || lower.contains("starcoder")
+        {
+            2
+        } else if is_huge {
+            4
+        } else {
+            3
+        };
+        ranked.push((tier, idx, trimmed.to_string()));
+    }
+    ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+    ranked.into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// Attempts to pick a fitting loopback Ollama coding model when Magnitude MoE is offline
+/// or blocked by the cold-load RAM guard.
+async fn try_resolve_magnitude_ollama_fallback(
+    cfg: &EquinoxConfig,
+    engine: &LocalEngineManager,
+) -> Option<(crate::config::LocalEngineConfig, String)> {
+    let coder_cfg = cfg.local_engine.for_coder_role();
+    if !crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint) {
+        return None;
+    }
+    let primary_ep =
+        EquinoxConfig::normalize_local_endpoint(&cfg.local_engine.endpoint, &cfg.local_engine.mode);
+    if !LocalEngineManager::is_loopback_endpoint(&primary_ep)
+        || crate::config::LocalEngineConfig::is_magnitude_endpoint(&primary_ep)
+    {
+        return None;
+    }
+    let ollama_base =
+        crate::config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&primary_ep)?;
+    let models = match crate::setup::detect_ollama_models_probe(&ollama_base).await {
+        crate::setup::OllamaTagsProbe::Ready(m) => m,
+        _ => return None,
+    };
+    let fresh_ram = crate::config::fresh_ram_available_mb();
+    let vram_total = crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb);
+    for cand in rank_ollama_coder_fallbacks(&models) {
+        let mut fb_eq = cfg.clone();
+        fb_eq.local_engine.endpoint = primary_ep.clone();
+        fb_eq.local_engine.model = cand.clone();
+        fb_eq.local_engine.primary_backend = Some("ollama".to_string());
+        fb_eq.local_engine.coder_model = None;
+        fb_eq.local_engine.coder_endpoint = None;
+        fb_eq.local_engine.coder_backend = Some("ollama".to_string());
+        let fb_resident = engine.is_model_resident(&fb_eq.local_engine).await;
+        if evaluate_cold_load_ram_admission(&fb_eq, fb_resident, fresh_ram, vram_total).is_ok() {
+            return Some((fb_eq.local_engine, cand));
+        }
+    }
+    None
+}
+
 async fn acquire_local_queue_slot(
     db: &Db,
     cfg: &EquinoxConfig,
     engine: &LocalEngineManager,
     tx: &broadcast::Sender<String>,
     wo_id: &str,
-) -> Result<QueueSlotGuard> {
+) -> Result<(QueueSlotGuard, Option<(crate::config::LocalEngineConfig, String)>)> {
     let qs = queue_state();
     let max_conc = cfg.routing.max_concurrent_local_jobs.clamp(1, 3);
     // Fast-fail Queue Depth Gate (<5ms): never let agents stack 3+ serial jobs behind a 1-slot
@@ -414,6 +514,27 @@ async fn acquire_local_queue_slot(
             // Fail fast when RAM deficit is large (> 2 GB short) so agents never stall for 25s+ and PC never freezes!
             let deficit_mb = min_ram.saturating_sub(fresh_ram);
             if deficit_mb > 2048 || waited_checks >= 6 {
+                if crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint) {
+                    if let Some((fb_cfg, fb_model)) =
+                        try_resolve_magnitude_ollama_fallback(cfg, engine).await
+                    {
+                        let _ = db.add_work_order_step(
+                            wo_id,
+                            0,
+                            "guard",
+                            Some("magnitude_ram_fallback"),
+                            &format!(
+                                "RAM insuficiente para Magnitude ({:.1} GB < {:.1} GB) — usando fallback 100% VRAM em Ollama (`{fb_model}`).",
+                                fresh_ram as f64 / 1024.0,
+                                min_ram as f64 / 1024.0
+                            ),
+                            "Fallback automático preservando qualidade de código sem estourar RAM.",
+                            0,
+                        );
+                        emit(tx, "queue_updated", json!({"running": wo_id}));
+                        return Ok((guard, Some((fb_cfg, fb_model))));
+                    }
+                }
                 let advice = if spill_mb > 0 {
                     format!(
                         "O modelo atual `{}` é híbrido ({} · usa ~{:.1} GB de RAM além da GPU). Troque em Minhas IAs para um modelo 100% VRAM (Qwen 3.5 9B ou GPT-OSS 20B) ou feche processos pesados, ou conclua esta fatia direto.",
@@ -447,7 +568,7 @@ async fn acquire_local_queue_slot(
     }
 
     emit(tx, "queue_updated", json!({"running": wo_id}));
-    Ok(guard)
+    Ok((guard, None))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -947,7 +1068,7 @@ pub async fn execute_work_order(
 
     // Acquire bounded FIFO queue slot + live RAM admission guard so parallel Claude/Codex/Gemini
     // traffic never thrashes the GPU or freezes the user's machine.
-    let _queue_guard = match acquire_local_queue_slot(&db, &cfg, &engine, &tx, &wo.id).await {
+    let (_queue_guard, queue_fallback) = match acquire_local_queue_slot(&db, &cfg, &engine, &tx, &wo.id).await {
         Ok(g) => g,
         Err(e) => {
             wo.status = "failed".to_string();
@@ -969,21 +1090,43 @@ pub async fn execute_work_order(
     const LOCAL_HARD_SLA_SECS: u64 = 180;
     const MAGNITUDE_HARD_SLA_SECS: u64 = 330;
     const MAGNITUDE_STEP1_CAP_SECS: u64 = 210;
-    let coder_engine_cfg = cfg.local_engine.for_coder_role();
-    let is_magnitude_lane =
+    let mut coder_engine_cfg = cfg.local_engine.for_coder_role();
+    let mut is_magnitude_lane =
         crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
-    let hard_sla_secs = if is_magnitude_lane {
+    let mut used_magnitude_fallback = false;
+    let mut hard_sla_secs = if is_magnitude_lane {
         MAGNITUDE_HARD_SLA_SECS
     } else {
         LOCAL_HARD_SLA_SECS
     };
-    let step1_cap_secs = if is_magnitude_lane {
+    let mut step1_cap_secs = if is_magnitude_lane {
         MAGNITUDE_STEP1_CAP_SECS
     } else {
         85
     };
     let wo_started_at = Instant::now();
-    let hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
+    let mut hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
+
+    if let Some((fb_cfg, fb_model)) = queue_fallback {
+        coder_engine_cfg = fb_cfg;
+        is_magnitude_lane = false;
+        used_magnitude_fallback = true;
+        hard_sla_secs = LOCAL_HARD_SLA_SECS;
+        step1_cap_secs = 85;
+        hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
+        wo.local_model = fb_model;
+        wo.local_model_label = None;
+        let _ = db.update_work_order(&wo);
+        append_run_trace_event(
+            &wo.id,
+            json!({
+                "event": "magnitude_fallback",
+                "ts": Utc::now().to_rfc3339(),
+                "reason": "ram_guard",
+                "fallback_model": wo.local_model,
+            }),
+        );
+    }
 
     prune_old_run_logs(100);
     append_run_trace_event(
@@ -1402,9 +1545,51 @@ Rules:
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
+                let err_s = e.to_string();
+                if !used_magnitude_fallback
+                    && is_magnitude_lane
+                    && step == 1
+                    && touched_files.is_empty()
+                    && (err_s.contains("está offline")
+                        || err_s.contains("Proteção anti-crash: RAM livre")
+                        || err_s.contains("WDDM VRAM guard"))
+                {
+                    if let Some((fb_cfg, fb_model)) =
+                        try_resolve_magnitude_ollama_fallback(&cfg, &engine).await
+                    {
+                        used_magnitude_fallback = true;
+                        coder_engine_cfg = fb_cfg;
+                        is_magnitude_lane = false;
+                        wo.local_model = fb_model.clone();
+                        wo.local_model_label = None;
+                        let _ = db.update_work_order(&wo);
+                        let _ = db.add_work_order_step(
+                            &wo.id,
+                            step,
+                            "guard",
+                            Some("magnitude_runtime_fallback"),
+                            &format!(
+                                "Magnitude indisponível no passo 1 — usando fallback Ollama (`{fb_model}`)"
+                            ),
+                            &err_s,
+                            t0.elapsed().as_millis() as i64,
+                        );
+                        append_run_trace_event(
+                            &wo.id,
+                            json!({
+                                "event": "magnitude_fallback",
+                                "ts": Utc::now().to_rfc3339(),
+                                "reason": "runtime_step1_error",
+                                "error": err_s,
+                                "fallback_model": fb_model,
+                            }),
+                        );
+                        continue;
+                    }
+                }
                 // M14-02 + M17-05: Record backend/transport failures with explicit Infrastructure category
                 // so AIMD never demotes local model complexity due to Ollama/daemon HTTP/network failures!
-                wo.error = Some(e.to_string());
+                wo.error = Some(err_s.clone());
                 wo.status = "failed".to_string();
                 wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
                 let _ = db.add_work_order_step(
@@ -1413,7 +1598,7 @@ Rules:
                     "local_llm",
                     None,
                     "Invoke local model",
-                    &format!("ERROR: {e}"),
+                    &format!("ERROR: {err_s}"),
                     t0.elapsed().as_millis() as i64,
                 );
                 append_run_trace_event(
@@ -1423,7 +1608,7 @@ Rules:
                         "ts": Utc::now().to_rfc3339(),
                         "step": step,
                         "duration_ms": t0.elapsed().as_millis() as i64,
-                        "error": e.to_string(),
+                        "error": err_s,
                     }),
                 );
                 break;
@@ -9239,5 +9424,41 @@ mod auto_syntax_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rank_ollama_coder_fallbacks_prefers_coding_models_and_skips_tiny_and_embeddings() {
+        let models = vec![
+            "nomic-embed-text:latest".to_string(),
+            "granite4:tiny-h".to_string(),
+            "cogito:14b".to_string(),
+            "qwen3.5:9b".to_string(),
+            "llama3.2:3b".to_string(),
+            "rnj-1:latest".to_string(),
+            "qwen2.5:32b".to_string(),
+            "RNJ-1:LATEST".to_string(),
+        ];
+        let ranked = rank_ollama_coder_fallbacks(&models);
+        assert_eq!(
+            ranked,
+            vec![
+                "rnj-1:latest".to_string(),
+                "qwen3.5:9b".to_string(),
+                "cogito:14b".to_string(),
+                "qwen2.5:32b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rank_ollama_coder_fallbacks_returns_empty_when_only_tiny_or_embeddings_installed() {
+        let models = vec![
+            "nomic-embed-text:latest".to_string(),
+            "bge-m3:latest".to_string(),
+            "granite4:tiny-h".to_string(),
+            "qwen2.5:1.5b".to_string(),
+            "llama3.2:3b".to_string(),
+        ];
+        assert!(rank_ollama_coder_fallbacks(&models).is_empty());
     }
 }
