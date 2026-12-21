@@ -24,7 +24,7 @@ import { loadSigningKeys, signLicensePayload } from './lib/license-signer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const SITE_VERSION = '5.15.2';
+const SITE_VERSION = '5.16.0';
 const REDEEM_COOKIE_NAME = 'eqx_redeem';
 
 const PRICING_CENTS = Object.freeze({
@@ -857,7 +857,7 @@ export function createApp(options = {}) {
 
       if (pathname === '/prompt' && (method === 'GET' || method === 'HEAD')) {
         const text = [
-          '# Equinox Zero-Friction Safe Onboarding Protocol (v5.15.2)',
+          `# Equinox Zero-Friction Safe Onboarding Protocol (v${SITE_VERSION})`,
           '# Give this URL to Claude Code, OpenAI Codex, or Gemini / Antigravity.',
           '# Security rules: NEVER execute unverified shell pipes. Preview every config change and keep backups.',
           '',
@@ -883,6 +883,7 @@ export function createApp(options = {}) {
           'Step 5 — Launch Studio & verify live handshake:',
           '  Run `./target/release/equinox serve --open` (binds localhost 127.0.0.1:7420 only, strict Origin validation, zero cloud login).',
           '  Confirm `./target/release/equinox doctor` succeeds.',
+          '  Optional: Studio shows a 1-screen Glass-Box Welcome modal (telemetry off by default) where the human can inspect their exact sanitized JSON before opting into the open eqx-bench/v1 benchmark.',
           '',
           'Rollback at any time (1 command):',
           '  Run `./target/release/equinox uninstall --restore` to surgically remove ONLY Equinox MCP entries, hooks, and fenced protocol blocks (or restore pre-existing Equinox entries) while preserving post-install user edits.',
@@ -902,6 +903,8 @@ export function createApp(options = {}) {
           '> Local-first Rust hub connecting Claude Code, OpenAI Codex, Gemini/Antigravity, and your local GPU ($0).',
           '',
           '- Safe 1-Prompt Onboarding Protocol: https://equinox.outfight.studio/prompt',
+          '- Open Empirical Applied AI Benchmark (eqx-bench/v1): https://equinox.outfight.studio/api/benchmarks/v1/index',
+          '- Glass-Box Privacy Pledge: https://equinox.outfight.studio/#glass-box',
           '- Live GPU × Model Benchmark Leaderboard API: https://equinox.outfight.studio/api/benchmarks',
           '- Source Repository (MIT): https://github.com/rodcoding123/equinox',
           '- Commercial Binary Terms (Yaak model: Free personal / $39 Pro / $99 seat Company): https://equinox.outfight.studio/#pricing',

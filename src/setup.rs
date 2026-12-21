@@ -3558,7 +3558,7 @@ pub async fn auto_install_magnitude_bundle(
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("Equinox-Hub/5.15")
+        .user_agent(concat!("Equinox-Hub/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
         .build()?;
 
