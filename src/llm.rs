@@ -4200,6 +4200,7 @@ impl LocalEngineManager {
             }
         }
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut candidates: Vec<String> = vec!["ollama".to_string()];
         #[cfg(windows)]
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {

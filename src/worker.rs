@@ -11688,7 +11688,7 @@ fn linux_parse_proc_stat_forknoexec(stat_bytes: &[u8]) -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn linux_proc_pid_has_forknoexec(pid: libc::pid_t) -> Option<bool> {
+fn linux_proc_pid_has_forknoexec(pid: libc::pid_t) -> Option<bool> {
     if pid <= 0 {
         return None;
     }
@@ -11711,34 +11711,36 @@ unsafe fn linux_proc_pid_has_forknoexec(pid: libc::pid_t) -> Option<bool> {
         pos += 1;
     }
     path_buf[pos..pos + suffix.len()].copy_from_slice(suffix);
-    let fd = libc::open(
-        path_buf.as_ptr().cast::<libc::c_char>(),
-        libc::O_RDONLY | libc::O_CLOEXEC,
-    );
-    if fd < 0 {
-        return None;
-    }
-    let mut stat_buf = [0u8; 512];
-    let mut total = 0usize;
-    while total < stat_buf.len() {
-        let n = libc::read(
-            fd,
-            stat_buf[total..].as_mut_ptr().cast::<libc::c_void>(),
-            stat_buf.len() - total,
+    unsafe {
+        let fd = libc::open(
+            path_buf.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
         );
-        if n > 0 {
-            total += n as usize;
-        } else if n == 0 {
-            break;
-        } else if *libc::__errno_location() == libc::EINTR {
-            continue;
-        } else {
-            libc::close(fd);
+        if fd < 0 {
             return None;
         }
+        let mut stat_buf = [0u8; 512];
+        let mut total = 0usize;
+        while total < stat_buf.len() {
+            let n = libc::read(
+                fd,
+                stat_buf[total..].as_mut_ptr().cast::<libc::c_void>(),
+                stat_buf.len() - total,
+            );
+            if n > 0 {
+                total += n as usize;
+            } else if n == 0 {
+                break;
+            } else if *libc::__errno_location() == libc::EINTR {
+                continue;
+            } else {
+                libc::close(fd);
+                return None;
+            }
+        }
+        libc::close(fd);
+        linux_parse_proc_stat_forknoexec(&stat_buf[..total])
     }
-    libc::close(fd);
-    linux_parse_proc_stat_forknoexec(&stat_buf[..total])
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -16694,6 +16696,16 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
         };
         if meta.uid() != my_euid {
             continue;
+        }
+        // Skip non-dumpable privileged system daemons (e.g., Ubuntu `(sd-pam)`, `ssh-agent`,
+        // `gpg-agent`, setgid helpers with `PR_SET_DUMPABLE=0`) whose `/proc/<pid>/fd` is owned
+        // by root (`uid != my_euid`), avoiding false `EACCES` hits on every Linux cleanup!
+        match std::fs::metadata(pid_dir.join("fd")) {
+            Ok(fd_meta) if fd_meta.uid() != my_euid => continue,
+            Err(e) if is_gone_err(&e) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(_) => return true,
+            Ok(_) => {}
         }
         if inspect_cwd_and_fd(&pid_dir) {
             return true;
@@ -22998,10 +23010,15 @@ mod auto_syntax_tests {
             wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes2).to_string());
             wo.verified_patch_sha256 = Some(diff_sha2);
             db.insert_work_order(&wo).unwrap();
-            let applied2 = apply_worktree_to_repo(&db, &wo_clean_id).unwrap();
+            let rep2 = apply_worktree_to_repo_detailed(&db, &wo_clean_id).unwrap();
+            let applied2 = rep2.work_order;
             assert_eq!(applied2.status, "applied");
             assert_eq!(std::fs::read_to_string(git_base.join("lib2.txt")).unwrap().trim(), "patched2");
-            assert!(applied2.worktree_path.is_none(), "untouched certified worktree must clean up normally!");
+            assert!(
+                applied2.worktree_path.is_none(),
+                "untouched certified worktree must clean up normally, got cleanup={:?}",
+                rep2.cleanup
+            );
             assert!(!wt2.exists());
 
             // Codex R40 P1 #1: Marking a tracked file `--assume-unchanged` and editing it after
