@@ -16570,15 +16570,26 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
         e.kind() == std::io::ErrorKind::NotFound
             || matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESRCH))
     };
-    let inspect_cwd_and_fd = |base_dir: &Path| -> bool {
+    let is_denied_err = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(e.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
+    };
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum CwdFdInspection {
+        Matched,
+        Clean,
+        Denied,
+    }
+    let inspect_cwd_and_fd = |base_dir: &Path| -> CwdFdInspection {
         match std::fs::read_link(base_dir.join("cwd")) {
             Ok(target) => {
                 if target == canon_dir || target.starts_with(&canon_dir) {
-                    return true;
+                    return CwdFdInspection::Matched;
                 }
             }
             Err(e) if is_gone_err(&e) => {}
-            Err(_) => return true,
+            Err(e) if is_denied_err(&e) => return CwdFdInspection::Denied,
+            Err(_) => return CwdFdInspection::Matched,
         }
         match std::fs::read_dir(base_dir.join("fd")) {
             Ok(fd_iter) => {
@@ -16586,23 +16597,26 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
                     let fd_ent = match fd_res {
                         Ok(ent) => ent,
                         Err(e) if is_gone_err(&e) => continue,
-                        Err(_) => return true,
+                        Err(e) if is_denied_err(&e) => return CwdFdInspection::Denied,
+                        Err(_) => return CwdFdInspection::Matched,
                     };
                     match std::fs::read_link(fd_ent.path()) {
                         Ok(target) => {
                             if target == canon_dir || target.starts_with(&canon_dir) {
-                                return true;
+                                return CwdFdInspection::Matched;
                             }
                         }
                         Err(e) if is_gone_err(&e) => {}
-                        Err(_) => return true,
+                        Err(e) if is_denied_err(&e) => return CwdFdInspection::Denied,
+                        Err(_) => return CwdFdInspection::Matched,
                     }
                 }
             }
             Err(e) if is_gone_err(&e) => {}
-            Err(_) => return true,
+            Err(e) if is_denied_err(&e) => return CwdFdInspection::Denied,
+            Err(_) => return CwdFdInspection::Matched,
         }
-        false
+        CwdFdInspection::Clean
     };
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum MapsInspection {
@@ -16707,14 +16721,17 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
             Err(_) => return true,
             Ok(_) => {}
         }
-        if inspect_cwd_and_fd(&pid_dir) {
-            return true;
+        match inspect_cwd_and_fd(&pid_dir) {
+            CwdFdInspection::Matched => return true,
+            CwdFdInspection::Denied => continue,
+            CwdFdInspection::Clean => {}
         }
         let leader_maps_inspected = match inspect_maps_file(&pid_dir.join("maps")) {
             Ok(MapsInspection::Matched) => return true,
             Ok(MapsInspection::CleanNonEmpty) => true,
             Ok(MapsInspection::EmptyUnavailable) => false,
             Err(e) if is_gone_err(&e) => false,
+            Err(e) if is_denied_err(&e) => continue,
             Err(_) => return true,
         };
         // Codex R46 P1 #4: Inspect every thread under `/proc/<pid>/task/<tid>/{cwd,fd,maps}` AND
@@ -16723,18 +16740,28 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
         let mut saw_any_tid = false;
         let mut any_tid_maps_inspected = false;
         let mut any_tid_maps_uninspected = false;
+        let mut pid_denied = false;
         match std::fs::read_dir(pid_dir.join("task")) {
             Ok(task_iter) => {
                 for tid_res in task_iter {
                     let tid_ent = match tid_res {
                         Ok(t) => t,
                         Err(e) if is_gone_err(&e) => continue,
+                        Err(e) if is_denied_err(&e) => {
+                            pid_denied = true;
+                            break;
+                        }
                         Err(_) => return true,
                     };
                     saw_any_tid = true;
                     let tid_path = tid_ent.path();
-                    if inspect_cwd_and_fd(&tid_path) {
-                        return true;
+                    match inspect_cwd_and_fd(&tid_path) {
+                        CwdFdInspection::Matched => return true,
+                        CwdFdInspection::Denied => {
+                            pid_denied = true;
+                            break;
+                        }
+                        CwdFdInspection::Clean => {}
                     }
                     match inspect_maps_file(&tid_path.join("maps")) {
                         Ok(MapsInspection::Matched) => return true,
@@ -16751,6 +16778,10 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
                                 any_tid_maps_uninspected = true;
                             }
                         }
+                        Err(e) if is_denied_err(&e) => {
+                            pid_denied = true;
+                            break;
+                        }
                         Err(_) => return true,
                     }
                 }
@@ -16760,7 +16791,13 @@ fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
                     return true;
                 }
             }
+            Err(e) if is_denied_err(&e) => {
+                pid_denied = true;
+            }
             Err(_) => return true,
+        }
+        if pid_denied {
+            continue;
         }
         if !leader_maps_inspected
             && (!saw_any_tid || !any_tid_maps_inspected || any_tid_maps_uninspected)
