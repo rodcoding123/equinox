@@ -342,9 +342,9 @@
 
   const ONBOARD_MODES = {
     prompt: {
-      cmd: 'Install https://equinox.outfight.studio',
+      cmd: 'Install https://equinox.outfight.studio (--mcp-only)',
       btn: 'Copy Prompt',
-      note: 'Just say this in Claude Code, Codex, or Antigravity — the URL serves the verified SHA-256 install protocol directly to AI agents & CLIs, previews every edit, keeps immutable .equinox.orig.bak backups, and opens Studio.',
+      note: 'Minimal-footprint start: registers ONLY the local Equinox MCP server (zero PreToolUse hooks, zero CLAUDE.md edits, Sigstore-attested binary or MIT source compile). Enable hooks later in Studio if you want.',
     },
     source: {
       cmd: 'git clone https://github.com/rodcoding123/equinox.git && cd equinox && npm --prefix web ci && npm --prefix web run build && cargo build --release --locked && ./target/release/equinox onboard',

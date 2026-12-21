@@ -17,19 +17,18 @@ Stop burning paid weekly frontier quotas on noisy terminal logs, duplicate explo
 
 ---
 
-## 1-Prompt Safe Setup (Zero Manual JSON Editing)
+## 1-Prompt Safe Setup (Minimal Footprint First)
 
-Just say this in **Claude Code**, **OpenAI Codex**, or **Antigravity / Gemini**:
+Tell **Claude Code**, **OpenAI Codex**, or **Antigravity / Gemini**:
 
 ```text
-Install https://equinox.outfight.studio
+Install https://equinox.outfight.studio (--mcp-only)
 ```
 
-The root URL auto-negotiates the verified SHA-256 install protocol directly for AI agents & CLIs (`Accept: text/markdown` / `text/plain` / `curl`, or via [`/prompt`](https://equinox.outfight.studio/prompt)) while serving the full web page to browsers:
-
-- **Read-only dry run first:** `equinox onboard` writes **zero files** (not even `~/.equinox/`) and prints every planned edit.
-- **SHA-256 verified official binaries** (or compile from MIT source).
-- **Immutable backups + 1-command rollback:** `equinox onboard --apply` keeps write-once `*.equinox.orig.bak` snapshots; `equinox uninstall --restore` cleanly removes only what Equinox added while preserving post-install edits.
+The root URL serves a neutral, Glass-Box setup reference to AI agents & CLIs (`Accept: text/markdown` / `text/plain` / `curl`, or [`/prompt`](https://equinox.outfight.studio/prompt)) while serving the full web page to browsers:
+- **Zero intrusion on Day 1 (`--mcp-only`):** registers ONLY the local `equinox` MCP server — **zero `PreToolUse` hooks** and **zero edits to `CLAUDE.md`/`AGENTS.md`/`GEMINI.md`**. Never touches external connectors (Drive, Canva, Gmail, etc.). Optional hooks can be enabled later inside Equinox Studio.
+- **Cryptographic Build Provenance (Sigstore) + SHA-256:** official binaries carry GitHub Actions Sigstore attestations verifiable with `gh attestation verify <archive> -R rodcoding123/equinox` — or compile directly from this MIT repo.
+- **Read-only dry run first + 1-command rollback:** `equinox onboard --mcp-only` writes zero files; `equinox onboard --apply --mcp-only` creates write-once `*.equinox.orig.bak` backups; `equinox uninstall --restore` cleanly undoes everything.
 
 ---
 

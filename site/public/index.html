@@ -116,7 +116,7 @@
         </div>
 
         <!-- Static prompt text copied by hero & closing CTAs (keeps #hero-cmd owned by onboard tabs) -->
-        <span id="prompt-static" class="hidden">Install https://equinox.outfight.studio</span>
+        <span id="prompt-static" class="hidden">Install https://equinox.outfight.studio (--mcp-only)</span>
 
         <!-- EQUINOX TRANSIT EQ-7420 -->
         <section class="tx" id="transit" aria-label="Equinox Transit: scripted routing replay">
@@ -217,12 +217,12 @@
           <div id="onboard-panel" role="tabpanel" aria-labelledby="tab-prompt">
             <div class="install-bar">
               <span class="install-prompt" aria-hidden="true">&gt;</span>
-              <code id="hero-cmd" class="cc-ink">Install https://equinox.outfight.studio</code>
+              <code id="hero-cmd" class="cc-ink">Install https://equinox.outfight.studio (--mcp-only)</code>
               <button class="copy-btn" type="button" data-copy-target="hero-cmd" data-tone="night">Copy Prompt</button>
             </div>
             <div class="onboard-notes">
-              <p class="onboard-note" id="onboard-note" data-tone="day" data-tone-m="night">Just say this in Claude Code, Codex, or Antigravity — the URL serves the verified SHA-256 install protocol directly to AI agents &amp; CLIs, previews every edit, keeps immutable .equinox.orig.bak backups, and opens Studio.</p>
-              <p class="onboard-safety" data-tone="night">Dry run first · SHA-256 checked · undo removes everything <code>onboard --apply</code> wrote · <a href="/prompt">Read the exact install protocol (/prompt)</a> · Free for personal use; official builds for paid work are <a href="#pricing">US$&nbsp;39/yr</a>.</p>
+              <p class="onboard-note" id="onboard-note" data-tone="day" data-tone-m="night">Minimal-footprint start: registers ONLY the local Equinox MCP server (zero PreToolUse hooks, zero CLAUDE.md edits, Sigstore-attested binary or MIT source compile). Enable hooks later in Studio if you want.</p>
+              <p class="onboard-safety" data-tone="night">Sigstore attestation + SHA-256 · dry run first · <code>--mcp-only</code> touches zero hooks/rules · <a href="/prompt">Read the setup reference (/prompt)</a> · Free for personal use; official builds for paid work are <a href="#pricing">US$&nbsp;39/yr</a>.</p>
             </div>
           </div>
         </div>
@@ -875,13 +875,14 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
                   <span>0. Install verified official binary (auto-followed by AI agents via /prompt)</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-agent">Copy</button>
                 </div>
-                <pre><code id="cmd-agent"># Release assets (verify SHA256SUMS.txt before extracting):
+                <pre><code id="cmd-agent"># Release assets (Sigstore provenance + SHA256SUMS.txt):
+# gh attestation verify &lt;archive&gt; -R rodcoding123/equinox
 # https://github.com/rodcoding123/equinox/releases/latest/download/
 #   equinox-windows-x86_64.zip | equinox-macos-arm64.tar.gz | equinox-macos-x86_64.tar.gz
 #   equinox-linux-x86_64.tar.gz | equinox-linux-arm64.tar.gz | SHA256SUMS.txt
-equinox onboard           # read-only dry-run preview
-equinox onboard --apply   # wire MCP, hooks &amp; local GPU with *.equinox.orig.bak backups
-equinox serve --open      # start localhost daemon &amp; open Equinox Studio</code></pre>
+equinox onboard --mcp-only          # read-only dry-run (zero hooks, zero CLAUDE.md edits)
+equinox onboard --apply --mcp-only  # register local MCP only with *.equinox.orig.bak backups
+equinox serve --open                # start localhost daemon &amp; open Equinox Studio</code></pre>
               </div>
 
               <div class="code-block">
@@ -1050,7 +1051,7 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.16.8" defer></script>
+    <script src="/app.js?v=5.16.9" defer></script>
     <script src="/transit.js?v=5.16.5" defer></script>
   </body>
 </html>

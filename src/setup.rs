@@ -5963,7 +5963,7 @@ fn fallback_supported_magnitude_model(hw: &config::HardwareProfile) -> &'static 
 /// 100% READ-ONLY Dry-Run Preview (`equinox onboard [--local-engine auto|ollama|magnitude]`):
 /// Runs BEFORE initializing ~/.equinox/config.toml or SQLite, listing exact target files and surgical edits.
 /// Security: NEVER auto-executes remote shell installers (`irm | iex` / `curl | sh`).
-pub fn run_onboard_dry_run_cli(local_engine: Option<&str>) -> Result<String> {
+pub fn run_onboard_dry_run_cli(local_engine: Option<&str>, mcp_only: bool) -> Result<String> {
     let hw = config::detect_hardware();
     let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
     let claude_ok = which_binary("claude").is_some()
@@ -5996,8 +5996,19 @@ pub fn run_onboard_dry_run_cli(local_engine: Option<&str>) -> Result<String> {
             if mag_ok { "yes" } else { "no" }
         ),
         format!("Engine   : --local-engine {engine_pref}"),
+        format!(
+            "Scope    : {}",
+            if mcp_only {
+                "--mcp-only (MCP server registration only — ZERO hooks, ZERO edits to CLAUDE.md/AGENTS.md/GEMINI.md)"
+            } else {
+                "full (MCP + optional PreToolUse hooks + fenced protocol rules; pass --mcp-only to skip hooks & rule files)"
+            }
+        ),
         "Mode     : DRY-RUN PREVIEW (ZERO files created or modified — not even ~/.equinox/)".to_string(),
-        "Planned surgical edits on `equinox onboard --apply`:".to_string(),
+        format!(
+            "Planned surgical edits on `equinox onboard --apply{}`:",
+            if mcp_only { " --mcp-only" } else { "" }
+        ),
     ];
     if engine_pref == "magnitude" {
         lines.push("  • Local Engine   : configure coder lane -> Magnitude (`http://127.0.0.1:10100/inference/v1`, WDDM VRAM mutual exclusion enabled)".to_string());
@@ -6039,14 +6050,19 @@ pub fn run_onboard_dry_run_cli(local_engine: Option<&str>) -> Result<String> {
             home.join(".gemini").join("settings.json").display()
         ));
     }
-    lines.push("  • Hooks          : install PreToolUse (Claude/Codex/Antigravity) + Antigravity PreInvocation + SessionStart + Claude UserPromptSubmit + RTK Bash filter (backups -> *.equinox.orig.bak)".to_string());
-    lines.push("  • Protocols      : upsert fenced `<!-- EQUINOX:BEGIN -->...<!-- EQUINOX:END -->` block in CLAUDE.md, AGENTS.md, GEMINI.md (preserves existing user rules)".to_string());
-    lines.push("Next     : Run `equinox onboard --apply` to apply safely with immutable `.equinox.orig.bak` backups.".to_string());
+    if mcp_only {
+        lines.push("  • Hooks & Rules  : skipped (--mcp-only — ZERO PreToolUse hooks and ZERO edits to CLAUDE.md/AGENTS.md/GEMINI.md; optional toggle inside Equinox Studio later)".to_string());
+        lines.push("Next     : Run `equinox onboard --apply --mcp-only` to connect MCP cleanly with immutable `.equinox.orig.bak` backups.".to_string());
+    } else {
+        lines.push("  • Hooks          : install PreToolUse (Claude/Codex/Antigravity) + Antigravity PreInvocation + SessionStart + Claude UserPromptSubmit + RTK Bash filter (backups -> *.equinox.orig.bak)".to_string());
+        lines.push("  • Protocols      : upsert fenced `<!-- EQUINOX:BEGIN -->...<!-- EQUINOX:END -->` block in CLAUDE.md, AGENTS.md, GEMINI.md (preserves existing user rules)".to_string());
+        lines.push("Next     : Run `equinox onboard --apply` (or add `--mcp-only` to skip hooks & rule files) with immutable `.equinox.orig.bak` backups.".to_string());
+    }
     lines.push("Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox while preserving post-install edits.".to_string());
     Ok(lines.join("\n"))
 }
 
-/// Zero-Friction Safe Onboarding (`equinox onboard --apply [--local-engine auto|ollama|magnitude]`):
+/// Zero-Friction Safe Onboarding (`equinox onboard --apply [--mcp-only] [--local-engine auto|ollama|magnitude]`):
 /// Connects detected AI clients with write-once `.equinox.orig.bak` backups and optional local engine wiring.
 pub async fn run_onboard_cli(
     db: &Db,
@@ -6054,9 +6070,10 @@ pub async fn run_onboard_cli(
     tx: &broadcast::Sender<String>,
     apply: bool,
     local_engine: Option<&str>,
+    mcp_only: bool,
 ) -> Result<String> {
     if !apply {
-        return run_onboard_dry_run_cli(local_engine);
+        return run_onboard_dry_run_cli(local_engine, mcp_only);
     }
     let hw = config::detect_hardware();
     let home = dirs::home_dir().ok_or_else(|| anyhow!("Home directory not found"))?;
@@ -6299,46 +6316,51 @@ pub async fn run_onboard_cli(
         }
     }
 
-    // Sync PreToolUse / PreInvocation / SessionStart / UserPromptSubmit hooks + RTK filter with backups
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| "equinox".to_string());
-    let _ = cfg.mutate_locked(|c| {
-        c.routing.enforce_hooks = true;
-        Ok(())
-    });
-    let mut synced_hooks = Vec::new();
-    let gemini_hooks_path = home.join(".gemini").join("config").join("hooks.json");
-    if gemini_ok {
-        let _ = backup_pristine_once(&gemini_hooks_path);
-        if let Ok(true) = sync_gemini_hooks_at(&gemini_hooks_path, true, &exe) {
-            synced_hooks.push("Antigravity");
+    if mcp_only {
+        lines.push("  ℹ hooks    : skipped (--mcp-only — ZERO PreToolUse/PreInvocation hooks installed; enable anytime in Studio)".to_string());
+        lines.push("  ℹ protocols: skipped (--mcp-only — CLAUDE.md, AGENTS.md, GEMINI.md untouched; enable anytime in Studio)".to_string());
+    } else {
+        // Sync PreToolUse / PreInvocation / SessionStart / UserPromptSubmit hooks + RTK filter with backups
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| "equinox".to_string());
+        let _ = cfg.mutate_locked(|c| {
+            c.routing.enforce_hooks = true;
+            Ok(())
+        });
+        let mut synced_hooks = Vec::new();
+        let gemini_hooks_path = home.join(".gemini").join("config").join("hooks.json");
+        if gemini_ok {
+            let _ = backup_pristine_once(&gemini_hooks_path);
+            if let Ok(true) = sync_gemini_hooks_at(&gemini_hooks_path, true, &exe) {
+                synced_hooks.push("Antigravity");
+            }
         }
-    }
-    let claude_settings_path = home.join(".claude").join("settings.json");
-    if claude_ok {
-        let _ = backup_pristine_once(&claude_settings_path);
-        if let Ok(true) = sync_claude_hooks_at(&claude_settings_path, true, &exe) {
-            synced_hooks.push("Claude");
+        let claude_settings_path = home.join(".claude").join("settings.json");
+        if claude_ok {
+            let _ = backup_pristine_once(&claude_settings_path);
+            if let Ok(true) = sync_claude_hooks_at(&claude_settings_path, true, &exe) {
+                synced_hooks.push("Claude");
+            }
         }
-    }
-    let codex_hooks_path = home.join(".codex").join("hooks.json");
-    if codex_ok {
-        let _ = backup_pristine_once(&codex_hooks_path);
-        if let Ok(true) = sync_codex_hooks_at(&codex_hooks_path, true, &exe) {
-            synced_hooks.push("Codex");
+        let codex_hooks_path = home.join(".codex").join("hooks.json");
+        if codex_ok {
+            let _ = backup_pristine_once(&codex_hooks_path);
+            if let Ok(true) = sync_codex_hooks_at(&codex_hooks_path, true, &exe) {
+                synced_hooks.push("Codex");
+            }
         }
-    }
-    if !synced_hooks.is_empty() {
-        lines.push(format!(
-            "  ✓ hooks: enabled across {} (PreToolUse + Antigravity PreInvocation + RTK filter)",
-            synced_hooks.join(", ")
-        ));
-    }
+        if !synced_hooks.is_empty() {
+            lines.push(format!(
+                "  ✓ hooks: enabled across {} (PreToolUse + Antigravity PreInvocation + RTK filter)",
+                synced_hooks.join(", ")
+            ));
+        }
 
-    match set_provider_protocols(true, &cfg.routing.offload_mode, db, tx) {
-        Ok(pmsg) => lines.push(format!("  ✓ protocols: {pmsg}")),
-        Err(err) => lines.push(format!("  ! protocols: skipped ({err})")),
+        match set_provider_protocols(true, &cfg.routing.offload_mode, db, tx) {
+            Ok(pmsg) => lines.push(format!("  ✓ protocols: {pmsg}")),
+            Err(err) => lines.push(format!("  ! protocols: skipped ({err})")),
+        }
     }
 
     lines.push(format!(

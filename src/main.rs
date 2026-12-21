@@ -255,6 +255,9 @@ enum Commands {
         /// Apply MCP connections (default without --apply is a safe dry-run preview)
         #[arg(long)]
         apply: bool,
+        /// Minimal-footprint mode: register MCP server only (skip PreToolUse hooks and CLAUDE.md/AGENTS.md/GEMINI.md edits)
+        #[arg(long)]
+        mcp_only: bool,
         /// Optional local engine preset (`auto` | `ollama` | `magnitude`) — never auto-runs remote shell installers
         #[arg(long, value_enum)]
         local_engine: Option<OnboardLocalEngine>,
@@ -313,10 +316,12 @@ async fn main() -> Result<()> {
     }
     if let Some(Commands::Onboard {
         apply: false,
+        mcp_only,
         local_engine,
     }) = cli.command
     {
-        let report = setup::run_onboard_dry_run_cli(local_engine.map(OnboardLocalEngine::as_str))?;
+        let report =
+            setup::run_onboard_dry_run_cli(local_engine.map(OnboardLocalEngine::as_str), mcp_only)?;
         println!("{report}");
         return Ok(());
     }
@@ -1074,6 +1079,7 @@ async fn main() -> Result<()> {
         }
         Commands::Onboard {
             apply,
+            mcp_only,
             local_engine,
         } => {
             let db = Db::open(&EquinoxConfig::db_path())?;
@@ -1084,6 +1090,7 @@ async fn main() -> Result<()> {
                 &tx,
                 apply,
                 local_engine.map(OnboardLocalEngine::as_str),
+                mcp_only,
             )
             .await?;
             println!("{report}");
@@ -1249,10 +1256,25 @@ mod cli_tests {
         match ok_mag.command {
             Some(Commands::Onboard {
                 apply: false,
+                mcp_only: false,
                 local_engine: Some(OnboardLocalEngine::Magnitude),
             }) => {}
             _ => panic!("unexpected parse for onboard magnitude"),
         }
+        let ok_mcp_only =
+            Cli::try_parse_from(["equinox", "onboard", "--apply", "--mcp-only"]).unwrap();
+        match ok_mcp_only.command {
+            Some(Commands::Onboard {
+                apply: true,
+                mcp_only: true,
+                local_engine: None,
+            }) => {}
+            _ => panic!("unexpected parse for onboard --apply --mcp-only"),
+        }
+        let dry_mcp_only = setup::run_onboard_dry_run_cli(None, true).unwrap();
+        assert!(dry_mcp_only.contains("--mcp-only"));
+        assert!(dry_mcp_only.contains("ZERO hooks"));
+        assert!(!dry_mcp_only.contains("install PreToolUse"));
         assert!(
             Cli::try_parse_from(["equinox", "onboard", "--local-engine", "bogus_engine"]).is_err(),
             "M-12: Invalid `--local-engine` preset MUST fail CLI validation before applying changes!"

@@ -588,10 +588,10 @@ test('GET / content negotiation serves 1-shot install protocol to agents/CLIs an
     assert.equal(browserResp.headers.get('vary'), 'Accept, User-Agent');
     assert.ok((browserResp.headers.get('link') || '').includes('/prompt'));
     const html = await browserResp.text();
-    assert.ok(html.includes('Install https://equinox.outfight.studio'));
+    assert.ok(html.includes('Install https://equinox.outfight.studio (--mcp-only)'));
     assert.ok(html.includes('rel="alternate" type="text/plain"'));
 
-    // 2. Agent requesting Accept: text/markdown receives 1-shot install protocol directly on GET /
+    // 2. Agent requesting Accept: text/markdown receives neutral Glass-Box docs directly on GET /
     const mdResp = await fetch(`${baseUrl}/`, {
       headers: { Accept: 'text/markdown, text/html;q=0.8' },
     });
@@ -601,12 +601,16 @@ test('GET / content negotiation serves 1-shot install protocol to agents/CLIs an
     assert.equal(mdResp.headers.get('vary'), 'Accept, User-Agent');
     const mdText = await mdResp.text();
     assert.ok(mdText.includes('SHA256SUMS.txt'));
+    assert.ok(mdText.includes('gh attestation verify'));
+    assert.ok(mdText.includes('--mcp-only'));
     assert.ok(mdText.includes('equinox-windows-x86_64.zip'));
     assert.ok(mdText.includes('equinox-macos-arm64.tar.gz'));
     assert.ok(mdText.includes('equinox-linux-x86_64.tar.gz'));
-    assert.ok(mdText.includes('Start-Process'));
     assert.ok(mdText.includes('http://127.0.0.1:7420/api/overview'));
     assert.ok(mdText.includes('equinox doctor'));
+    // Anti-prompt-injection & anti-hidden-persistence invariants:
+    assert.ok(!mdText.includes('-WindowStyle Hidden'));
+    assert.ok(!mdText.includes('Triggered when a human asks'));
     assert.ok(!/curl\s+[^|\n]*\|\s*(?:ba)?sh/i.test(mdText));
     assert.ok(!/irm\s+[^|\n]*\|\s*iex/i.test(mdText));
 
@@ -616,18 +620,18 @@ test('GET / content negotiation serves 1-shot install protocol to agents/CLIs an
     });
     assert.ok((htmlPrefResp.headers.get('content-type') || '').startsWith('text/html'));
 
-    // 4. curl CLI with wildcard Accept gets markdown protocol directly
+    // 4. curl CLI with wildcard Accept gets neutral markdown setup reference directly
     const curlResp = await fetch(`${baseUrl}/`, {
       headers: { Accept: '*/*', 'User-Agent': 'curl/8.7.1' },
     });
     assert.equal(curlResp.status, 200);
     assert.ok((curlResp.headers.get('content-type') || '').startsWith('text/markdown'));
-    assert.ok((await curlResp.text()).includes('Equinox Zero-Friction Safe Install Protocol'));
+    assert.ok((await curlResp.text()).includes('Open-Source Local AI Hub (MIT)'));
 
     // 5. /install alias mirrors /prompt
     const installResp = await fetch(`${baseUrl}/install`);
     assert.equal(installResp.status, 200);
     assert.ok((installResp.headers.get('content-type') || '').startsWith('text/plain'));
-    assert.ok((await installResp.text()).includes('equinox onboard --apply'));
+    assert.ok((await installResp.text()).includes('equinox onboard --apply --mcp-only'));
   });
 });
