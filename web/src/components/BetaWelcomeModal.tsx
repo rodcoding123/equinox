@@ -255,7 +255,7 @@ export function BetaWelcomeModal({ open, onComplete, onDismissOffline, onToast }
                     background: 'var(--eq-card)',
                     border: '1px solid var(--eq-line)',
                     fontSize: 11,
-                    maxHeight: 210,
+                    maxHeight: 155,
                     overflow: 'auto',
                     whiteSpace: 'pre-wrap',
                     wordBreak: 'break-word',
@@ -268,43 +268,53 @@ export function BetaWelcomeModal({ open, onComplete, onDismissOffline, onToast }
             </div>
           )}
         </div>
+      </div>
 
-        {/* 3 respectful actions */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 2 }}>
+      {/* Pinned respectful actions footer — always visible even while inspecting live JSON */}
+      <div
+        style={{
+          padding: '14px 20px 16px',
+          borderTop: '1px solid var(--eq-line)',
+          background: 'var(--eq-card)',
+          flexShrink: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+        }}
+      >
+        <button
+          type="button"
+          className="eq-btn primary"
+          disabled={Boolean(busy)}
+          onClick={() => void chooseLevel('beta_diagnostics')}
+          style={{ width: '100%', justifyContent: 'center', padding: '11px 14px', fontSize: 13.5 }}
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          {busy === 'beta_diagnostics'
+            ? t('Ativando…', 'Enabling…')
+            : t('Ajudar com Beta Diagnóstico & Benchmark (recomendado)', 'Help with Beta Diagnostics & Benchmark (recommended)')}
+        </button>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
-            className="eq-btn primary"
+            className="eq-btn soft sm"
             disabled={Boolean(busy)}
-            onClick={() => void chooseLevel('beta_diagnostics')}
-            style={{ width: '100%', justifyContent: 'center', padding: '11px 14px', fontSize: 13.5 }}
+            onClick={() => void chooseLevel('benchmark')}
           >
-            <Sparkles size={14} aria-hidden="true" />
-            {busy === 'beta_diagnostics'
-              ? t('Ativando…', 'Enabling…')
-              : t('Ajudar com Beta Diagnóstico & Benchmark (recomendado)', 'Help with Beta Diagnostics & Benchmark (recommended)')}
+            {busy === 'benchmark'
+              ? t('Salvando…', 'Saving…')
+              : t('Apenas Benchmark Empírico (só métricas)', 'Empirical Benchmark only (metrics only)')}
           </button>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="eq-btn soft sm"
-              disabled={Boolean(busy)}
-              onClick={() => void chooseLevel('benchmark')}
-            >
-              {busy === 'benchmark'
-                ? t('Salvando…', 'Saving…')
-                : t('Apenas Benchmark Empírico (só métricas)', 'Empirical Benchmark only (metrics only)')}
-            </button>
-
-            <button
-              type="button"
-              className="eq-btn ghost sm"
-              disabled={Boolean(busy)}
-              onClick={() => void chooseLevel('off')}
-            >
-              {t('Continuar 100% offline (desligado)', 'Continue 100% offline (off)')}
-            </button>
-          </div>
+          <button
+            type="button"
+            className="eq-btn ghost sm"
+            disabled={Boolean(busy)}
+            onClick={() => void chooseLevel('off')}
+          >
+            {t('Continuar 100% offline (desligado)', 'Continue 100% offline (off)')}
+          </button>
         </div>
 
         <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)', textAlign: 'center', lineHeight: 1.4 }}>

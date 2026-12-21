@@ -471,8 +471,6 @@ html[data-mode="night"] .ms-thumb { background: var(--obsidian); box-shadow: ins
     color: transparent;
     background-position: 0 0;
   }
-  .btn-line { background-position: 0 0; }
-  .btn-line:hover { background-position: 100% 0; }
 }
 
 @media (forced-colors: active) {
