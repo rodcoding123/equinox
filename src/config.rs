@@ -26,6 +26,97 @@ pub struct EquinoxConfig {
     pub weekly_quota: WeeklyQuotaConfig,
     #[serde(default)]
     pub active_economy: ActiveEconomyConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+/// Glass-Box Opt-In Telemetry & Empirical Benchmark (`eqx-bench/v1` + `beta-diagnostics/v1`).
+/// Strictly disabled (`level = "off"`) by default until the user explicitly opts in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// "off" (default) | "benchmark" | "beta_diagnostics"
+    #[serde(default = "default_telemetry_level")]
+    pub level: String,
+    /// Random anonymous install identifier (never derived from hardware/user/hostname; rotatable anytime)
+    #[serde(default)]
+    pub install_id: String,
+    /// "beta" | "stable" | "source"
+    #[serde(default = "default_telemetry_channel")]
+    pub channel: String,
+    /// Public ingestion base URL (HTTPS required for non-loopback; loopback allowed for local E2E tests)
+    #[serde(default = "default_telemetry_endpoint")]
+    pub endpoint: String,
+    /// Tracks whether the one-time transparent Beta consent invite card has already been dismissed/acted on
+    #[serde(default)]
+    pub prompted_beta_consent: bool,
+    #[serde(default)]
+    pub last_sent_at: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+fn default_telemetry_level() -> String {
+    "off".to_string()
+}
+fn default_telemetry_channel() -> String {
+    "beta".to_string()
+}
+fn default_telemetry_endpoint() -> String {
+    "https://equinox.outfight.studio".to_string()
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            level: default_telemetry_level(),
+            install_id: String::new(),
+            channel: default_telemetry_channel(),
+            endpoint: default_telemetry_endpoint(),
+            prompted_beta_consent: false,
+            last_sent_at: None,
+            last_error: None,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    pub fn normalized_level(&self) -> &'static str {
+        match self.level.trim().to_ascii_lowercase().as_str() {
+            "benchmark" => "benchmark",
+            "beta_diagnostics" | "beta" | "full" => "beta_diagnostics",
+            _ => "off",
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.normalized_level() != "off"
+    }
+
+    pub fn includes_diagnostics(&self) -> bool {
+        self.normalized_level() == "beta_diagnostics"
+    }
+
+    pub fn ensure_install_id(&mut self) -> String {
+        let trimmed = self.install_id.trim();
+        if trimmed.len() >= 12
+            && trimmed.len() <= 40
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return trimmed.to_string();
+        }
+        self.rotate_install_id()
+    }
+
+    pub fn rotate_install_id(&mut self) -> String {
+        let id = format!(
+            "inst_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        );
+        self.install_id = id.clone();
+        id
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1355,6 +1446,7 @@ impl Default for EquinoxConfig {
             resource_budget: ResourceBudgetConfig::default(),
             weekly_quota: WeeklyQuotaConfig::default(),
             active_economy: ActiveEconomyConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }

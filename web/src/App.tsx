@@ -176,6 +176,22 @@ export default function App() {
   }, [locale]);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [betaConsentVisible, setBetaConsentVisible] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .telemetryConfig()
+      .then((cfg) => {
+        if (active && !cfg.prompted_beta_consent && cfg.level === 'off') {
+          setBetaConsentVisible(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
@@ -1154,6 +1170,84 @@ export default function App() {
 
       {/* Main Content */}
       <main className="st-main">
+        {betaConsentVisible && (
+          <div
+            className="st-panel"
+            role="region"
+            aria-label={t('Convite de diagnósticos do Beta', 'Beta diagnostics invite')}
+            style={{
+              marginBottom: 14,
+              padding: '12px 16px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              borderColor: 'var(--eq-line)',
+            }}
+          >
+            <div style={{ minWidth: 220, flex: '1 1 320px' }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--eq-ink)' }}>
+                {t(
+                  'Ajude a calibrar GPUs reais e construir um benchmark empírico de IA',
+                  'Help calibrate real GPUs & build an empirical AI benchmark'
+                )}
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--eq-ink-2)', marginTop: 2 }}>
+                {t(
+                  'Desligado por padrão. Compartilhe apenas métricas anônimas de hardware, carga e verificação (zero código, prompts ou nomes de projetos).',
+                  'Off by default. Share anonymous hardware, system load & verification metrics only (zero code, prompts, or project names).'
+                )}
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="eq-btn primary sm"
+                onClick={async () => {
+                  try {
+                    await api.telemetryUpdateConfig({
+                      level: 'beta_diagnostics',
+                      prompted_beta_consent: true,
+                    });
+                    setBetaConsentVisible(false);
+                    showToast(
+                      t(
+                        'Diagnóstico do Beta ativado. Você pode ver o JSON ou desligar a qualquer hora em Ajustes.',
+                        'Beta diagnostics enabled. Inspect the exact JSON or turn off anytime in Settings.'
+                      )
+                    );
+                  } catch {
+                    showToast(t('Falha ao salvar preferência.', 'Failed to save preference.'));
+                  }
+                }}
+              >
+                {t('Ativar Beta Diagnóstico', 'Enable Beta Diagnostics')}
+              </button>
+              <button
+                type="button"
+                className="eq-btn soft sm"
+                onClick={() => {
+                  setBetaConsentVisible(false);
+                  setSettingsTab('privacy');
+                }}
+              >
+                {t('Ver JSON primeiro', 'Inspect JSON first')}
+              </button>
+              <button
+                type="button"
+                className="eq-btn ghost sm"
+                onClick={async () => {
+                  setBetaConsentVisible(false);
+                  await api.telemetryUpdateConfig({ prompted_beta_consent: true }).catch(() => {});
+                }}
+              >
+                {t('Manter desligado', 'Keep off')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {projectScope && (
           <div className="st-scope-banner" role="region" aria-label={t('Filtro de projeto ativo', 'Active project scope')}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>

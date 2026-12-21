@@ -16,7 +16,17 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { AdaptiveDashboard, api, LiveTopologySnapshot, MemoryItem, RemoteStatus, SetupStatus, SsotRule } from '../api';
+import {
+  AdaptiveDashboard,
+  api,
+  LiveTopologySnapshot,
+  MemoryItem,
+  RemoteStatus,
+  SetupStatus,
+  SsotRule,
+  TelemetryConfigView,
+  TelemetryPreviewResponse,
+} from '../api';
 import type { ShowToastFn } from '../App';
 import { getCached, invalidateCachedPrefix } from '../cache';
 import { useLocale } from '../i18n';
@@ -49,7 +59,7 @@ const fallbackDualLaneWatermarkRef: MutableRefObject<DualLaneWatermark> = {
   current: createDualLaneWatermark(),
 };
 
-export type SettingsTab = 'connections' | 'local' | 'memory' | 'rules' | 'remote';
+export type SettingsTab = 'connections' | 'local' | 'memory' | 'rules' | 'remote' | 'privacy';
 
 interface Props {
   initialTab: SettingsTab;
@@ -158,6 +168,36 @@ export function StudioSettingsModal({
 
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
+
+  // Glass-Box Privacy, Empirical Benchmark & Beta Diagnostics state
+  const [telemCfg, setTelemCfg] = useState<TelemetryConfigView | null>(null);
+  const [telemPreview, setTelemPreview] = useState<TelemetryPreviewResponse | null>(null);
+  const [telemLastSent, setTelemLastSent] = useState<{
+    exists: boolean;
+    payload_bytes?: number;
+    payload: Record<string, unknown> | null;
+  } | null>(null);
+  const [telemViewMode, setTelemViewMode] = useState<'none' | 'preview' | 'last'>('none');
+  const [telemLoading, setTelemLoading] = useState(false);
+  const [telemSending, setTelemSending] = useState(false);
+
+  const loadTelemetryTab = useCallback(async () => {
+    setTelemLoading(true);
+    try {
+      const cfg = await api.telemetryConfig();
+      setTelemCfg(cfg);
+    } catch {
+      /* ignore transient */
+    } finally {
+      setTelemLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'privacy') {
+      void loadTelemetryTab();
+    }
+  }, [tab, loadTelemetryTab]);
   const [remoteMutating, setRemoteMutating] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const remoteSeqRef = useRef(0);
@@ -741,6 +781,7 @@ equinox filter -- git status`
               ['memory', t('Memória', 'Memory'), Brain],
               ['rules', t('Regras', 'Rules'), BookOpen],
               ['remote', t('Celular', 'Phone'), Smartphone],
+              ['privacy', t('Privacidade & Beta', 'Privacy & Beta'), ShieldCheck],
             ] as const
           ).map(([id, label, Icon]) => (
             <button
@@ -1899,6 +1940,366 @@ equinox filter -- git status`
                     'Acesso pelo celular está desligado. Ative a chave acima para gerar o QR Code e o PIN.',
                     'Phone access is off. Turn on the switch above to show the QR code and PIN.'
                   )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 6: GLASS-BOX PRIVACY, EMPIRICAL BENCHMARK & BETA DIAGNOSTICS */}
+          {tab === 'privacy' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div className="st-panel">
+                <div className="st-panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+                    <div>
+                      <div className="st-row-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <ShieldCheck size={15} color="var(--eq-green)" />
+                        {t('Telemetria Caixa-de-Vidro & Benchmark Empírico', 'Glass-Box Telemetry & Empirical Benchmark')}
+                      </div>
+                      <div className="st-row-sub" style={{ marginTop: 4 }}>
+                        {t(
+                          'Desligado por padrão. Ajude a calibrar GPUs locais e construir um benchmark aberto e real de IA (eqx-bench/v1) — inspecione o JSON exato antes de qualquer envio.',
+                          'Off by default. Help calibrate local GPUs and build an open, applied AI benchmark (eqx-bench/v1) — inspect the exact JSON before anything leaves your machine.'
+                        )}
+                      </div>
+                    </div>
+                    <span className={`eq-pill ${telemCfg?.level === 'off' || !telemCfg ? 'gray' : 'green'}`}>
+                      {telemCfg?.level === 'beta_diagnostics'
+                        ? t('Beta Completo', 'Full Beta')
+                        : telemCfg?.level === 'benchmark'
+                          ? t('Benchmark', 'Benchmark')
+                          : t('Desligado', 'Off')}
+                    </span>
+                  </div>
+
+                  {/* 3-level transparent selector */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 8 }}>
+                    {(
+                      [
+                        {
+                          id: 'off' as const,
+                          title: t('Desligado', 'Off'),
+                          desc: t('Zero bytes enviados pela rede.', 'Zero telemetry bytes ever leave your machine.'),
+                        },
+                        {
+                          id: 'benchmark' as const,
+                          title: t('Benchmark Empírico', 'Empirical Benchmark'),
+                          desc: t(
+                            'Só métricas numéricas e enums (hardware, modelo, verificação, rework, ROI).',
+                            'Numbers & enums only (hardware, model, verify tier, rework, net ROI).'
+                          ),
+                        },
+                        {
+                          id: 'beta_diagnostics' as const,
+                          title: t('Beta Diagnóstico', 'Full Beta Diagnostics'),
+                          desc: t(
+                            'Benchmark + carga p50/p95, guards de RAM/VRAM, erros categorizados e linha de panic.',
+                            'Benchmark + p50/p95 load, RAM/VRAM guards, error codes & internal panic line.'
+                          ),
+                        },
+                      ]
+                    ).map((opt) => {
+                      const active = (telemCfg?.level ?? 'off') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={telemLoading}
+                          onClick={async () => {
+                            setTelemLoading(true);
+                            try {
+                              const next = await api.telemetryUpdateConfig({
+                                level: opt.id,
+                                prompted_beta_consent: true,
+                              });
+                              setTelemCfg(next);
+                              onToast(
+                                opt.id === 'off'
+                                  ? t('Telemetria desligada.', 'Telemetry turned off.')
+                                  : t('Preferência de telemetria salva.', 'Telemetry preference saved.')
+                              );
+                              if (telemViewMode === 'preview') {
+                                const prev = await api.telemetryPreview(opt.id === 'beta_diagnostics');
+                                setTelemPreview(prev);
+                              }
+                            } catch (err) {
+                              onToast(err instanceof Error ? err.message : t('Falha ao salvar.', 'Failed to save.'));
+                            } finally {
+                              setTelemLoading(false);
+                            }
+                          }}
+                          style={{
+                            textAlign: 'left',
+                            padding: '10px 12px',
+                            borderRadius: 10,
+                            cursor: 'pointer',
+                            background: active ? 'var(--eq-blue-soft)' : 'var(--eq-subtle)',
+                            border: `1.5px solid ${active ? 'var(--eq-blue)' : 'var(--eq-line)'}`,
+                            color: 'var(--eq-ink)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4,
+                          }}
+                        >
+                          <div style={{ fontSize: 12.5, fontWeight: 600, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            <span>{opt.title}</span>
+                            {active && <Check size={13} color="var(--eq-blue)" />}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--eq-ink-2)', lineHeight: 1.35 }}>{opt.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Hard privacy guarantee banner */}
+                  <div
+                    style={{
+                      padding: '9px 12px',
+                      borderRadius: 8,
+                      background: 'var(--eq-canvas)',
+                      border: '1px solid var(--eq-line)',
+                      fontSize: 11.5,
+                      color: 'var(--eq-ink-2)',
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    <strong style={{ color: 'var(--eq-ink)' }}>
+                      {t('Nunca sai da sua máquina:', 'Never leaves your machine:')}
+                    </strong>{' '}
+                    {t(
+                      'código-fonte, diffs, prompts, nomes de projetos/repositórios, caminhos de arquivo, variáveis de ambiente, chaves/tokens ou stdout livre. Firewall anti-PII ativo no cliente e no servidor.',
+                      'source code, diffs, prompts, project/repo names, file paths, env vars, API keys/tokens, or raw command output. Enforced by both client and server PII firewalls.'
+                    )}
+                  </div>
+
+                  {/* Live status & actions */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      fontSize: 12,
+                      color: 'var(--eq-ink-2)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <div>
+                        {t('ID anônimo:', 'Anonymous ID:')}{' '}
+                        <span className="mono" style={{ color: 'var(--eq-ink)' }}>
+                          {telemCfg?.install_id || '—'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                        {t(
+                          `${telemCfg?.pending_observations ?? 0} pendentes · ${telemCfg?.total_sent_lifetime ?? 0} contribuídas`,
+                          `${telemCfg?.pending_observations ?? 0} pending · ${telemCfg?.total_sent_lifetime ?? 0} contributed`
+                        )}
+                        {telemCfg?.last_sent_at
+                          ? ` · ${t('último envio', 'last sent')} ${new Date(telemCfg.last_sent_at).toLocaleString()}`
+                          : ''}
+                      </div>
+                      {telemCfg?.last_error && (
+                        <div style={{ fontSize: 11.5, color: 'var(--eq-red)' }}>{telemCfg.last_error}</div>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="eq-btn soft sm"
+                        disabled={telemLoading}
+                        onClick={async () => {
+                          if (telemViewMode === 'preview') {
+                            setTelemViewMode('none');
+                            return;
+                          }
+                          setTelemLoading(true);
+                          try {
+                            const prev = await api.telemetryPreview(
+                              (telemCfg?.level ?? 'beta_diagnostics') !== 'benchmark'
+                            );
+                            setTelemPreview(prev);
+                            setTelemViewMode('preview');
+                          } catch (err) {
+                            onToast(err instanceof Error ? err.message : t('Erro ao gerar preview.', 'Preview failed.'));
+                          } finally {
+                            setTelemLoading(false);
+                          }
+                        }}
+                      >
+                        {telemViewMode === 'preview'
+                          ? t('Ocultar JSON', 'Hide JSON')
+                          : t('Inspecionar JSON exato', 'Inspect exact JSON')}
+                      </button>
+
+                      {telemCfg?.has_last_sent_payload && (
+                        <button
+                          type="button"
+                          className="eq-btn ghost sm"
+                          disabled={telemLoading}
+                          onClick={async () => {
+                            if (telemViewMode === 'last') {
+                              setTelemViewMode('none');
+                              return;
+                            }
+                            setTelemLoading(true);
+                            try {
+                              const last = await api.telemetryLastSent();
+                              setTelemLastSent(last);
+                              setTelemViewMode('last');
+                            } finally {
+                              setTelemLoading(false);
+                            }
+                          }}
+                        >
+                          {t('Último enviado', 'Last sent')}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="eq-btn primary sm"
+                        disabled={telemSending}
+                        onClick={async () => {
+                          setTelemSending(true);
+                          try {
+                            const res = await api.telemetrySendNow({
+                              include_diagnostics: true,
+                              manual_bundle: true,
+                            });
+                            onToast(
+                              t(
+                                `Diagnóstico enviado (${res.observations_accepted} obs · ${(res.payload_bytes / 1024).toFixed(1)} KB). Obrigado!`,
+                                `Diagnostics sent (${res.observations_accepted} obs · ${(res.payload_bytes / 1024).toFixed(1)} KB). Thank you!`
+                              )
+                            );
+                            await loadTelemetryTab();
+                          } catch (err) {
+                            onToast(
+                              err instanceof Error
+                                ? err.message
+                                : t('Falha ao enviar diagnóstico.', 'Failed to send diagnostics.')
+                            );
+                          } finally {
+                            setTelemSending(false);
+                          }
+                        }}
+                      >
+                        {telemSending
+                          ? t('Enviando…', 'Sending…')
+                          : t('Enviar pacote de diagnóstico', 'Send diagnostic bundle')}
+                      </button>
+
+                      <button
+                        type="button"
+                        className="eq-btn ghost sm"
+                        disabled={telemLoading}
+                        onClick={async () => {
+                          setTelemLoading(true);
+                          try {
+                            const next = await api.telemetryUpdateConfig({ rotate_install_id: true });
+                            setTelemCfg(next);
+                            onToast(t('Novo ID anônimo gerado.', 'New anonymous ID generated.'));
+                          } finally {
+                            setTelemLoading(false);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={12} /> {t('Resetar ID', 'Rotate ID')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Glass-Box JSON inspector */}
+              {telemViewMode === 'preview' && telemPreview && (
+                <div className="st-panel">
+                  <div className="st-row" style={{ gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="st-row-title" style={{ fontSize: 12.5 }}>
+                        {t('Preview exato do próximo envio', 'Exact preview of next payload')}
+                      </span>
+                      <span className="eq-pill green" style={{ fontSize: 10 }}>
+                        {t('Auditoria PII: OK', 'PII Audit: PASS')}
+                      </span>
+                      <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                        {(telemPreview.payload_bytes / 1024).toFixed(1)} KB · {telemPreview.pending_observations}{' '}
+                        {t('observações', 'observations')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="eq-btn ghost sm"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(JSON.stringify(telemPreview.payload, null, 2));
+                          onToast(t('JSON copiado.', 'JSON copied.'));
+                        } catch {
+                          onToast(t('Não foi possível copiar.', 'Could not copy.'));
+                        }
+                      }}
+                    >
+                      <Copy size={12} /> {t('Copiar JSON', 'Copy JSON')}
+                    </button>
+                  </div>
+                  <div className="st-panel-pad" style={{ paddingTop: 0 }}>
+                    <pre
+                      className="mono"
+                      style={{
+                        margin: 0,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'var(--eq-canvas)',
+                        border: '1px solid var(--eq-line)',
+                        fontSize: 11,
+                        maxHeight: 300,
+                        overflow: 'auto',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                        color: 'var(--eq-ink-2)',
+                      }}
+                    >
+                      {JSON.stringify(telemPreview.payload, null, 2)}
+                    </pre>
+                  </div>
+                </div>
+              )}
+
+              {telemViewMode === 'last' && telemLastSent && (
+                <div className="st-panel">
+                  <div className="st-row">
+                    <span className="st-row-title" style={{ fontSize: 12.5 }}>
+                      {t('Último payload enviado', 'Last transmitted payload')}
+                    </span>
+                    <span style={{ fontSize: 11.5, color: 'var(--eq-ink-3)' }}>
+                      {telemLastSent.payload_bytes
+                        ? `${(telemLastSent.payload_bytes / 1024).toFixed(1)} KB`
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="st-panel-pad" style={{ paddingTop: 0 }}>
+                    <pre
+                      className="mono"
+                      style={{
+                        margin: 0,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'var(--eq-canvas)',
+                        border: '1px solid var(--eq-line)',
+                        fontSize: 11,
+                        maxHeight: 280,
+                        overflow: 'auto',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                        color: 'var(--eq-ink-2)',
+                      }}
+                    >
+                      {JSON.stringify(telemLastSent.payload, null, 2)}
+                    </pre>
+                  </div>
                 </div>
               )}
             </div>

@@ -9,9 +9,13 @@ import {
   findRevocation,
   getCheckoutOrder,
   getLicenseByStripeSession,
+  hasActiveLicenseFingerprint,
+  ingestTelemetryBatch,
   insertBenchmark,
   listBenchmarks,
   openSiteDb,
+  queryBetaDiagnosticsAdmin,
+  queryEmpiricalBenchmarkIndex,
   revokeLicenseByPaymentIntentOrSession,
   saveCheckoutOrder,
   saveLicenseIdempotent,
@@ -205,6 +209,331 @@ export function validateBenchmarkInput(body) {
       created_at: new Date().toISOString(),
     },
   };
+}
+
+function deepFindPiiViolation(val, fieldPath = '$') {
+  if (typeof val === 'string') {
+    if (PII_OR_PATH_PATTERN.test(val)) return fieldPath;
+    return null;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i += 1) {
+      const hit = deepFindPiiViolation(val[i], `${fieldPath}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (val && typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      const hit = deepFindPiiViolation(v, `${fieldPath}.${k}`);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+const ALLOWED_OS_FAMILIES = new Set(['windows', 'macos', 'linux', 'other']);
+const ALLOWED_CHANNELS = new Set(['beta', 'stable', 'source']);
+const ALLOWED_ENGINE_KINDS = new Set(['local', 'frontier']);
+const ALLOWED_BACKENDS = new Set([
+  'magnitude', 'ollama', 'llama-server', 'lm-studio', 'other_local',
+  'claude_cli', 'codex_cli', 'gemini_cli', 'other',
+]);
+const ALLOWED_CATEGORIES = new Set([
+  'unit_test', 'bugfix', 'refactor', 'feature', 'docs', 'i18n', 'config', 'ui', 'shader', 'mock', 'other',
+]);
+const ALLOWED_LANGUAGES = new Set([
+  'rust', 'typescript', 'javascript', 'python', 'gdscript', 'cpp', 'go', 'jvm',
+  'csharp', 'swift', 'dart', 'sql', 'web_ui', 'config', 'docs', 'shell', 'mixed', 'unknown',
+]);
+const ALLOWED_VERIFY_TIERS = new Set([
+  'unit_test_suite', 'compiler_typecheck', 'linter', 'custom_verify', 'syntax_only', 'unverified',
+]);
+const ALLOWED_LOAD_LEVELS = new Set(['calm', 'busy', 'saturated']);
+const ALLOWED_PROVIDERS = new Set(['claude', 'codex', 'gemini', 'local', 'user', 'other']);
+
+export function validateTelemetryIngest(body, { db = null, requireDiagnostics = false } = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'Expected JSON object payload' };
+  }
+  const piiHit = deepFindPiiViolation(body);
+  if (piiHit) {
+    return { error: `Payload rejected by PII/path firewall at ${piiHit}` };
+  }
+  if (body.schema_version !== 'eqx-bench/v1') {
+    return { error: 'schema_version must be "eqx-bench/v1"' };
+  }
+  const installId = String(body.install_id || '').trim();
+  if (!/^[A-Za-z0-9_-]{8,48}$/.test(installId)) {
+    return { error: 'install_id must be 8..48 alphanumeric/dash/underscore characters' };
+  }
+  const clientChannel = String(body.client_channel || 'beta').trim().toLowerCase();
+  if (!ALLOWED_CHANNELS.has(clientChannel)) {
+    return { error: 'Invalid client_channel' };
+  }
+  const equinoxVersion = String(body.equinox_version || '').trim();
+  if (!/^[0-9A-Za-z._-]{1,24}$/.test(equinoxVersion)) {
+    return { error: 'Invalid equinox_version' };
+  }
+
+  // Verify trust_tier server-side (never blindly trust `verified_licensed`!)
+  const claimedTier = String(body.license_proof?.trust_tier || '').trim();
+  const keyFp = body.license_proof?.key_fingerprint ? String(body.license_proof.key_fingerprint).trim() : null;
+  let trustTier = clientChannel === 'beta' ? 'beta_opt_in' : 'community_opt_in';
+  if (claimedTier === 'verified_licensed' && db && keyFp && hasActiveLicenseFingerprint(db, keyFp)) {
+    trustTier = 'verified_licensed';
+  }
+
+  // Validate hardware block
+  const hw = body.hardware;
+  if (!hw || typeof hw !== 'object') return { error: 'Missing hardware object' };
+  const osFamily = String(hw.os_family || '').trim().toLowerCase();
+  if (!ALLOWED_OS_FAMILIES.has(osFamily)) return { error: 'Invalid hardware.os_family' };
+  const osVersionBucket = String(hw.os_version_bucket || osFamily).trim().slice(0, 32);
+  const arch = String(hw.arch || 'unknown').trim().slice(0, 24);
+  const cpuCores = Math.trunc(Number(hw.cpu_cores));
+  if (!Number.isInteger(cpuCores) || cpuCores < 1 || cpuCores > 512) return { error: 'Invalid hardware.cpu_cores' };
+  const cpuVendor = String(hw.cpu_vendor || 'other').trim().toLowerCase().slice(0, 24);
+  const ramTotalGb = Math.trunc(Number(hw.ram_total_gb));
+  if (!Number.isInteger(ramTotalGb) || ramTotalGb < 1 || ramTotalGb > 4096) return { error: 'Invalid hardware.ram_total_gb' };
+  const gpuVendor = String(hw.gpu_vendor || 'none').trim().toLowerCase().slice(0, 24);
+  const gpuModelNorm = String(hw.gpu_model_norm || 'CPU Only').trim().slice(0, 64);
+  const vramTotalGb = Number(hw.vram_total_gb ?? 0);
+  if (!Number.isFinite(vramTotalGb) || vramTotalGb < 0 || vramTotalGb > 1024) {
+    return { error: 'Invalid hardware.vram_total_gb' };
+  }
+  const installedBackends = Array.isArray(hw.installed_backends)
+    ? hw.installed_backends.map((s) => String(s).trim().toLowerCase()).filter((s) => /^[a-z0-9_-]{2,24}$/.test(s)).slice(0, 8)
+    : [];
+  const detectedClis = Array.isArray(hw.detected_clis)
+    ? hw.detected_clis.map((s) => String(s).trim().toLowerCase()).filter((s) => /^[a-z0-9_-]{2,24}$/.test(s)).slice(0, 8)
+    : [];
+
+  // Validate work_order_observations
+  const rawObs = Array.isArray(body.work_order_observations) ? body.work_order_observations : [];
+  if (rawObs.length > 100) return { error: 'At most 100 work_order_observations per batch' };
+  const observations = [];
+  for (let i = 0; i < rawObs.length; i += 1) {
+    const o = rawObs[i];
+    if (!o || typeof o !== 'object') return { error: `Invalid observation at index ${i}` };
+    const obsId = String(o.obs_id || '').trim();
+    if (!/^obs_[a-f0-9]{12,32}$/.test(obsId)) return { error: `Invalid obs_id at index ${i}` };
+    const recordedAtHour = String(o.recorded_at_hour || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:00:00Z$/.test(recordedAtHour)) {
+      return { error: `recorded_at_hour must be truncated to UTC hour at index ${i}` };
+    }
+    const engineKind = String(o.engine_kind || '').trim().toLowerCase();
+    const backend = String(o.backend || '').trim().toLowerCase();
+    const modelCanonical = String(o.model_canonical || '').trim().toLowerCase();
+    const quantization = String(o.quantization || 'default').trim().toLowerCase();
+    const reqBy = String(o.requested_by_provider || 'other').trim().toLowerCase();
+    const taskCategory = String(o.task_category || 'other').trim().toLowerCase();
+    const langFamily = String(o.language_family || 'unknown').trim().toLowerCase();
+    const verifyTier = String(o.verification_tier || 'unverified').trim().toLowerCase();
+    const loadLevel = String(o.system_load_level || 'calm').trim().toLowerCase();
+    if (!ALLOWED_ENGINE_KINDS.has(engineKind)) return { error: `Invalid engine_kind at ${i}` };
+    if (!ALLOWED_BACKENDS.has(backend)) return { error: `Invalid backend at ${i}` };
+    if (!/^[a-z0-9._:-]{2,64}$/.test(modelCanonical)) return { error: `Invalid model_canonical at ${i}` };
+    if (!/^[a-z0-9._-]{1,24}$/.test(quantization)) return { error: `Invalid quantization at ${i}` };
+    if (!ALLOWED_PROVIDERS.has(reqBy)) return { error: `Invalid requested_by_provider at ${i}` };
+    if (!ALLOWED_CATEGORIES.has(taskCategory)) return { error: `Invalid task_category at ${i}` };
+    if (!ALLOWED_LANGUAGES.has(langFamily)) return { error: `Invalid language_family at ${i}` };
+    if (!ALLOWED_VERIFY_TIERS.has(verifyTier)) return { error: `Invalid verification_tier at ${i}` };
+    if (!ALLOWED_LOAD_LEVELS.has(loadLevel)) return { error: `Invalid system_load_level at ${i}` };
+
+    const complexity = Math.trunc(Number(o.complexity_level ?? 1));
+    const diffAdd = Math.trunc(Number(o.diff_lines_added ?? 0));
+    const diffRem = Math.trunc(Number(o.diff_lines_removed ?? 0));
+    const stepsTaken = Math.trunc(Number(o.steps_taken ?? 0));
+    const toolErrors = Math.trunc(Number(o.tool_errors ?? 0));
+    const durationMs = Math.trunc(Number(o.duration_ms ?? 0));
+    const tokensIn = Math.trunc(Number(o.tokens_in ?? 0));
+    const tokensOut = Math.trunc(Number(o.tokens_out ?? 0));
+    const tokPerSec = Number(o.tok_per_sec ?? 0);
+    const savedTok = Math.trunc(Number(o.frontier_tokens_saved ?? 0));
+    const netRoi = Number(o.net_roi_usd ?? 0);
+    const qualityScore = Math.trunc(Number(o.quality_score ?? 0));
+    const ramUsedPct = Math.trunc(Number(o.ram_used_pct ?? 0));
+    const cpuLoadPct = Math.trunc(Number(o.cpu_load_pct ?? 0));
+    const gpuUtilPct = o.gpu_util_pct === null || o.gpu_util_pct === undefined ? null : Math.trunc(Number(o.gpu_util_pct));
+
+    // Physical sanity checks against fabricated/corrupted submissions
+    if (complexity < 0 || complexity > 4) return { error: `complexity_level out of range at ${i}` };
+    if (diffAdd < 0 || diffAdd > 50_000 || diffRem < 0 || diffRem > 50_000) return { error: `diff lines out of range at ${i}` };
+    if (durationMs < 0 || durationMs > 3_600_000) return { error: `duration_ms out of range at ${i}` };
+    if (!Number.isFinite(tokPerSec) || tokPerSec < 0 || tokPerSec > 2000) return { error: `tok_per_sec out of range at ${i}` };
+    if (durationMs === 0 && (diffAdd + diffRem) > 200) return { error: `Impossible zero-duration large diff at ${i}` };
+    if (!Number.isFinite(netRoi) || netRoi < -50 || netRoi > 500) return { error: `net_roi_usd out of range at ${i}` };
+    if (qualityScore < 0 || qualityScore > 100) return { error: `quality_score out of range at ${i}` };
+
+    observations.push({
+      obs_id: obsId,
+      recorded_at_hour: recordedAtHour,
+      engine_kind: engineKind,
+      backend,
+      model_canonical: modelCanonical,
+      quantization,
+      requested_by_provider: reqBy,
+      task_category: taskCategory,
+      language_family: langFamily,
+      complexity_level: complexity,
+      files_bucket: String(o.files_bucket || '1').trim().slice(0, 12),
+      spec_chars_bucket: String(o.spec_chars_bucket || '0-500').trim().slice(0, 16),
+      diff_lines_added: diffAdd,
+      diff_lines_removed: diffRem,
+      verification_tier: verifyTier,
+      verify_passed: o.verify_passed === null || o.verify_passed === undefined ? null : Boolean(o.verify_passed),
+      applied: Boolean(o.applied),
+      first_pass_ok: Boolean(o.first_pass_ok),
+      rework_detected: Boolean(o.rework_detected),
+      rework_reason_code: o.rework_reason_code ? String(o.rework_reason_code).trim().slice(0, 32) : null,
+      failure_category: o.failure_category ? String(o.failure_category).trim().slice(0, 32) : null,
+      steps_taken: Math.max(0, Math.min(200, stepsTaken)),
+      tool_errors: Math.max(0, Math.min(200, toolErrors)),
+      duration_ms: durationMs,
+      tokens_in: Math.max(0, Math.min(2_000_000, tokensIn)),
+      tokens_out: Math.max(0, Math.min(500_000, tokensOut)),
+      tok_per_sec: Number(tokPerSec.toFixed(1)),
+      frontier_tokens_saved: Math.max(0, Math.min(2_000_000, savedTok)),
+      net_roi_usd: Number(netRoi.toFixed(4)),
+      quality_score: qualityScore,
+      system_load_level: loadLevel,
+      gpu_util_pct: gpuUtilPct === null ? null : Math.max(0, Math.min(100, gpuUtilPct)),
+      ram_used_pct: Math.max(0, Math.min(100, ramUsedPct)),
+      cpu_load_pct: Math.max(0, Math.min(100, cpuLoadPct)),
+      isolated_worktree: Boolean(o.isolated_worktree),
+    });
+  }
+
+  // Validate frontier_provider_rollups
+  const rawRollups = Array.isArray(body.frontier_provider_rollups) ? body.frontier_provider_rollups : [];
+  if (rawRollups.length > 12) return { error: 'At most 12 frontier_provider_rollups per batch' };
+  const rollups = [];
+  for (let i = 0; i < rawRollups.length; i += 1) {
+    const r = rawRollups[i];
+    if (!r || typeof r !== 'object') return { error: `Invalid rollup at index ${i}` };
+    const provider = String(r.provider || '').trim().toLowerCase();
+    if (!['claude', 'codex', 'gemini'].includes(provider)) return { error: `Invalid rollup provider at ${i}` };
+    const windowDay = String(r.window_day || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(windowDay)) return { error: `Invalid rollup window_day at ${i}` };
+    const modelCanonical = String(r.model_canonical || `${provider}-unknown`).trim().toLowerCase().slice(0, 64);
+    if (!/^[a-z0-9._:-]{2,64}$/.test(modelCanonical)) return { error: `Invalid rollup model_canonical at ${i}` };
+    rollups.push({
+      window_day: windowDay,
+      provider,
+      model_canonical: modelCanonical,
+      sessions_count: Math.max(0, Math.min(10_000, Math.trunc(Number(r.sessions_count || 0)))),
+      tasks_count: Math.max(0, Math.min(100_000, Math.trunc(Number(r.tasks_count || 0)))),
+      avg_tokens_per_task: Math.max(0, Math.min(5_000_000, Math.trunc(Number(r.avg_tokens_per_task || 0)))),
+      cache_hit_pct: Number(Math.max(0, Math.min(100, Number(r.cache_hit_pct || 0))).toFixed(1)),
+      tool_error_rate_pct: Number(Math.max(0, Math.min(100, Number(r.tool_error_rate_pct || 0))).toFixed(1)),
+      friction_rate_pct: Number(Math.max(0, Math.min(100, Number(r.friction_rate_pct || 0))).toFixed(1)),
+      quality_score: Number(Math.max(0, Math.min(100, Number(r.quality_score || 0))).toFixed(1)),
+    });
+  }
+
+  // Optional diagnostics payload (`beta-diagnostics/v1`)
+  let diagnostics = null;
+  if (body.diagnostics !== undefined && body.diagnostics !== null) {
+    const d = body.diagnostics;
+    if (typeof d !== 'object' || d.schema_version !== 'beta-diagnostics/v1') {
+      return { error: 'diagnostics.schema_version must be "beta-diagnostics/v1"' };
+    }
+    const sp = d.system_pressure;
+    if (!sp || typeof sp !== 'object') return { error: 'Missing diagnostics.system_pressure' };
+    const hist = {};
+    if (d.error_code_histogram && typeof d.error_code_histogram === 'object') {
+      for (const [k, v] of Object.entries(d.error_code_histogram).slice(0, 30)) {
+        if (/^[a-z0-9_]{2,48}$/.test(k)) {
+          hist[k] = Math.max(0, Math.min(100_000, Math.trunc(Number(v || 0))));
+        }
+      }
+    }
+    const crashes = [];
+    if (Array.isArray(d.crash_fingerprints)) {
+      for (const fp of d.crash_fingerprints.slice(0, 10)) {
+        const fl = String(fp?.file_line || '').trim();
+        const ver = String(fp?.equinox_version || equinoxVersion).trim();
+        const hr = String(fp?.recorded_at_hour || '').trim();
+        if (/^[A-Za-z0-9_./-]{1,64}:\d{1,7}$/.test(fl) && /^\d{4}-\d{2}-\d{2}T\d{2}:00:00Z$/.test(hr)) {
+          crashes.push({ equinox_version: ver.slice(0, 24), file_line: fl, recorded_at_hour: hr });
+        }
+      }
+    }
+    diagnostics = {
+      schema_version: 'beta-diagnostics/v1',
+      trigger_kind: d.trigger_kind === 'manual_bundle' ? 'manual_bundle' : 'periodic',
+      system_pressure: {
+        ram_free_gb_p50: Number(Math.max(0, Math.min(4096, Number(sp.ram_free_gb_p50 || 0))).toFixed(1)),
+        ram_free_gb_min: Number(Math.max(0, Math.min(4096, Number(sp.ram_free_gb_min || 0))).toFixed(1)),
+        ram_used_pct_p50: Math.max(0, Math.min(100, Math.trunc(Number(sp.ram_used_pct_p50 || 0)))),
+        ram_used_pct_p95: Math.max(0, Math.min(100, Math.trunc(Number(sp.ram_used_pct_p95 || 0)))),
+        cpu_load_pct_p50: Math.max(0, Math.min(100, Math.trunc(Number(sp.cpu_load_pct_p50 || 0)))),
+        cpu_load_pct_p95: Math.max(0, Math.min(100, Math.trunc(Number(sp.cpu_load_pct_p95 || 0)))),
+        vram_used_pct_p50: sp.vram_used_pct_p50 === null || sp.vram_used_pct_p50 === undefined ? null : Math.max(0, Math.min(100, Math.trunc(Number(sp.vram_used_pct_p50)))),
+        vram_used_pct_p95: sp.vram_used_pct_p95 === null || sp.vram_used_pct_p95 === undefined ? null : Math.max(0, Math.min(100, Math.trunc(Number(sp.vram_used_pct_p95)))),
+        equinox_rss_mb: Number(Math.max(0, Math.min(65536, Number(sp.equinox_rss_mb || 0))).toFixed(1)),
+        uptime_secs: Math.max(0, Math.min(100_000_000, Math.trunc(Number(sp.uptime_secs || 0)))),
+      },
+      work_orders_total_24h: Math.max(0, Math.trunc(Number(d.work_orders_total_24h || 0))),
+      work_orders_succeeded_24h: Math.max(0, Math.trunc(Number(d.work_orders_succeeded_24h || 0))),
+      work_orders_applied_24h: Math.max(0, Math.trunc(Number(d.work_orders_applied_24h || 0))),
+      work_orders_failed_24h: Math.max(0, Math.trunc(Number(d.work_orders_failed_24h || 0))),
+      work_order_sla_timeouts_24h: Math.max(0, Math.trunc(Number(d.work_order_sla_timeouts_24h || 0))),
+      ram_guard_blocks_24h: Math.max(0, Math.trunc(Number(d.ram_guard_blocks_24h || 0))),
+      wddm_vram_guard_blocks_24h: Math.max(0, Math.trunc(Number(d.wddm_vram_guard_blocks_24h || 0))),
+      magnitude_evictions_24h: Math.max(0, Math.trunc(Number(d.magnitude_evictions_24h || 0))),
+      orphaned_work_orders_24h: Math.max(0, Math.trunc(Number(d.orphaned_work_orders_24h || 0))),
+      scheduler_runs_ok_24h: Math.max(0, Math.trunc(Number(d.scheduler_runs_ok_24h || 0))),
+      scheduler_runs_failed_24h: Math.max(0, Math.trunc(Number(d.scheduler_runs_failed_24h || 0))),
+      scheduler_runs_skipped_24h: Math.max(0, Math.trunc(Number(d.scheduler_runs_skipped_24h || 0))),
+      engine_lifecycle_events_24h: Math.max(0, Math.trunc(Number(d.engine_lifecycle_events_24h || 0))),
+      error_code_histogram: hist,
+      crash_fingerprints: crashes,
+    };
+  } else if (requireDiagnostics) {
+    return { error: 'diagnostics block is required for this endpoint' };
+  }
+
+  return {
+    value: {
+      schema_version: 'eqx-bench/v1',
+      install_id: installId,
+      client_channel: clientChannel,
+      trust_tier: trustTier,
+      equinox_version: equinoxVersion,
+      hardware: {
+        os_family: osFamily,
+        os_version_bucket: osVersionBucket,
+        arch,
+        cpu_cores: cpuCores,
+        cpu_vendor: cpuVendor,
+        ram_total_gb: ramTotalGb,
+        gpu_vendor: gpuVendor,
+        gpu_model_norm: gpuModelNorm,
+        vram_total_gb: Number(vramTotalGb.toFixed(1)),
+        installed_backends: installedBackends,
+        detected_clis: detectedClis,
+      },
+      work_order_observations: observations,
+      frontier_provider_rollups: rollups,
+      diagnostics,
+    },
+  };
+}
+
+function timingSafeTokenMatches(provided, expected) {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(String(provided));
+  const b = Buffer.from(String(expected));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function csvEscapeCell(val) {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
 }
 
 function createRateLimiter() {
@@ -659,6 +988,123 @@ export function createApp(options = {}) {
         }
         const saved = insertBenchmark(db, validated.value);
         return sendJson(res, 201, { ok: true, benchmark: saved });
+      }
+
+      if (
+        (pathname === '/api/telemetry/v1/ingest' || pathname === '/api/telemetry/v1/diagnostics') &&
+        method === 'POST'
+      ) {
+        const ip = getClientIp(req);
+        const rlIp = checkLimit(`telem_ip:${ip}`, 30, 15 * 60 * 1000);
+        if (!rlIp.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Rate limit exceeded for telemetry ingestion.' },
+            { 'Retry-After': String(rlIp.retryAfterSec) }
+          );
+        }
+        const raw = await readBodyRaw(req, 131_072);
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return sendJson(res, 400, { error: 'Invalid JSON body' });
+        }
+        const validated = validateTelemetryIngest(parsed, {
+          db,
+          requireDiagnostics: pathname === '/api/telemetry/v1/diagnostics',
+        });
+        if (validated.error) {
+          return sendJson(res, 400, { error: validated.error });
+        }
+        const rlInstall = checkLimit(`telem_inst:${validated.value.install_id}`, 20, 15 * 60 * 1000);
+        if (!rlInstall.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: 'Per-install telemetry rate limit exceeded.' },
+            { 'Retry-After': String(rlInstall.retryAfterSec) }
+          );
+        }
+        const result = ingestTelemetryBatch(db, validated.value);
+        return sendJson(res, 201, {
+          ok: true,
+          schema_version: 'eqx-bench/v1',
+          trust_tier: validated.value.trust_tier,
+          ...result,
+        });
+      }
+
+      if (pathname === '/api/benchmarks/v1/index' && method === 'GET') {
+        const data = queryEmpiricalBenchmarkIndex(db, {
+          engine_kind: url.searchParams.get('engine_kind') || undefined,
+          backend: url.searchParams.get('backend') || undefined,
+          model: url.searchParams.get('model') || undefined,
+          task_category: url.searchParams.get('task_category') || undefined,
+          language_family: url.searchParams.get('language_family') || undefined,
+          complexity_level: url.searchParams.get('complexity_level') || undefined,
+          verification_tier: url.searchParams.get('verification_tier') || undefined,
+          vram_bucket: url.searchParams.get('vram_bucket') || undefined,
+          os_family: url.searchParams.get('os_family') || undefined,
+          trust_tier: url.searchParams.get('trust_tier') || undefined,
+          group_by: url.searchParams.get('group_by') || undefined,
+          search: url.searchParams.get('q') || undefined,
+          include_low_n: url.searchParams.get('include_low_n') || undefined,
+        });
+        return sendJson(res, 200, { ok: true, ...data });
+      }
+
+      if (pathname === '/api/benchmarks/v1/export' && method === 'GET') {
+        const fmt = (url.searchParams.get('format') || 'json').toLowerCase();
+        const data = queryEmpiricalBenchmarkIndex(db, {
+          group_by: url.searchParams.get('group_by') || 'stratified',
+          include_low_n: url.searchParams.get('include_low_n') || '1',
+          engine_kind: url.searchParams.get('engine_kind') || undefined,
+          task_category: url.searchParams.get('task_category') || undefined,
+          language_family: url.searchParams.get('language_family') || undefined,
+          verification_tier: url.searchParams.get('verification_tier') || undefined,
+        });
+        if (fmt === 'csv') {
+          const cols = [
+            'engine_kind', 'backend', 'model_canonical', 'quantization', 'vram_bucket',
+            'task_category', 'language_family', 'complexity_level', 'verification_tier',
+            'n_observations', 'n_distinct_installs', 'quorum_met',
+            'first_pass_verified_rate', 'first_pass_ci95_low', 'first_pass_ci95_high',
+            'applied_rate', 'rework_rate', 'strong_verification_pct',
+            'avg_net_roi_usd', 'avg_quality_score', 'median_duration_ms', 'median_tok_per_sec',
+          ];
+          const lines = [cols.join(',')];
+          for (const row of data.rows) {
+            lines.push(cols.map((c) => csvEscapeCell(row[c])).join(','));
+          }
+          setSecurityHeaders(res, { isHtml: false });
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="equinox-empirical-benchmark-v1.csv"');
+          res.end(lines.join('\n') + '\n');
+          return;
+        }
+        return sendJson(
+          res,
+          200,
+          { ok: true, ...data },
+          { 'Content-Disposition': 'attachment; filename="equinox-empirical-benchmark-v1.json"' }
+        );
+      }
+
+      if (pathname === '/api/admin/beta-diagnostics' && method === 'GET') {
+        const expectedToken = (env.EQUINOX_ADMIN_TOKEN || '').trim();
+        if (!expectedToken) {
+          return sendJson(res, 503, { error: 'Admin diagnostics endpoint is not configured' });
+        }
+        const auth = String(req.headers.authorization || '');
+        const provided = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        if (!timingSafeTokenMatches(provided, expectedToken)) {
+          return sendJson(res, 401, { error: 'Unauthorized' });
+        }
+        const report = queryBetaDiagnosticsAdmin(db);
+        return sendJson(res, 200, { ok: true, ...report });
       }
 
       if (pathname === '/api/checkout' && method === 'POST') {

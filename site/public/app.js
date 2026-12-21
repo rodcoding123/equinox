@@ -158,6 +158,128 @@
     }
   }
 
+  async function loadEmpiricalIndex() {
+    const tbody = document.getElementById('emp-tbody');
+    if (!tbody) return;
+    const cat = document.getElementById('emp-cat')?.value || 'all';
+    const lang = document.getElementById('emp-lang')?.value || 'all';
+    const verify = document.getElementById('emp-verify')?.value || 'all';
+    const includeLowN = document.getElementById('emp-low-n')?.checked ? '1' : '0';
+
+    const params = new URLSearchParams();
+    if (cat !== 'all') params.set('task_category', cat);
+    if (lang !== 'all') params.set('language_family', lang);
+    if (verify !== 'all') params.set('verification_tier', verify);
+    params.set('include_low_n', includeLowN);
+
+    try {
+      const resp = await fetch(`/api/benchmarks/v1/index?${params.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Failed to load');
+
+      const s = data.summary || {};
+      const m = data.methodology || {};
+      const sumLine = document.getElementById('emp-summary-line');
+      if (sumLine) {
+        sumLine.textContent =
+          `${s.total_observations ?? 0} applied observations · ${s.unique_installs ?? 0} machines · ${s.unique_models ?? 0} models · Wilson 95% CI · Quorum: N≥${m.quorum_min_observations ?? 30} across ≥${m.quorum_min_installs ?? 5} installs (daily cap ${m.daily_install_cap ?? 50}/install)`;
+      }
+
+      tbody.replaceChildren();
+      if (!data.rows || data.rows.length === 0) {
+        tbody.appendChild(
+          el('tr', {}, [
+            el('td', {
+              colspan: '6',
+              className: 'empty-cell',
+              textContent:
+                includeLowN === '1'
+                  ? 'No opt-in eqx-bench/v1 observations ingested for this filter yet. Enable Glass-Box Telemetry in Equinox Settings -> Privacy & Beta to contribute.'
+                  : 'No cells have reached official quorum (N≥30 across ≥5 installs) yet. Enable "Include early Beta samples" to inspect live early data.',
+            }),
+          ])
+        );
+      } else {
+        for (const r of data.rows) {
+          const rate = Number(r.first_pass_verified_rate) || 0;
+          const fillClass = rate >= 75 ? 'pass-fill' : rate >= 45 ? 'pass-fill mid' : 'pass-fill low';
+          const fill = el('div', { className: fillClass });
+          fill.style.width = `${Math.max(4, Math.min(100, rate))}%`;
+
+          const quorumBadge = el('span', {
+            className: r.quorum_met ? 'badge badge-official' : 'badge badge-community',
+            textContent: r.quorum_met ? 'Verified Quorum' : 'Early Beta Sample',
+          });
+          const roiNum = Number(r.avg_net_roi_usd || 0);
+          const roiLabel = `${roiNum >= 0 ? '+' : ''}$${roiNum.toFixed(3)}/run`;
+
+          const tr = el('tr', {}, [
+            el('td', {}, [
+              el('code', { className: 'cell-main', textContent: `${r.model_canonical} (${r.quantization})` }),
+              el('span', { className: 'cell-sub', textContent: `${r.engine_kind} · ${r.backend} · ${r.strong_verification_pct}% strong verify` }),
+            ]),
+            el('td', {}, [
+              el('div', { className: 'cell-main', textContent: r.vram_bucket }),
+              el('span', { className: 'cell-sub', textContent: `Q ${r.avg_quality_score}/100` }),
+            ]),
+            el('td', {}, [
+              el('div', { className: 'pass-bar-wrap' }, [
+                el('div', { className: 'pass-bar' }, [fill]),
+                el('strong', { textContent: `${rate.toFixed(1)}%` }),
+              ]),
+              el('span', {
+                className: 'cell-sub',
+                textContent: `95% CI [${r.first_pass_ci95_low}%, ${r.first_pass_ci95_high}%]`,
+              }),
+            ]),
+            el('td', {}, [
+              el('strong', { textContent: `${r.applied_rate}% applied` }),
+              el('span', { className: 'cell-sub', textContent: `${r.rework_rate}% rework` }),
+            ]),
+            el('td', {}, [
+              el('strong', { textContent: roiLabel }),
+              el('span', {
+                className: 'cell-sub',
+                textContent: `${r.median_tok_per_sec} tok/s · ${(Number(r.median_duration_ms) / 1000).toFixed(1)}s p50`,
+              }),
+            ]),
+            el('td', {}, [
+              quorumBadge,
+              el('span', {
+                className: 'cell-sub',
+                textContent: `N=${r.n_observations} · ${r.n_distinct_installs} machine${r.n_distinct_installs === 1 ? '' : 's'}`,
+              }),
+            ]),
+          ]);
+          tbody.appendChild(tr);
+        }
+      }
+
+      const fStrip = document.getElementById('emp-frontier-strip');
+      if (fStrip) {
+        if (data.frontier_providers && data.frontier_providers.length > 0) {
+          const items = data.frontier_providers
+            .map((p) => `${p.provider} (${p.model_canonical}): Q ${p.avg_quality_score}/100 · ${p.avg_cache_hit_pct}% cache · ${p.total_tasks} tasks`)
+            .join('  |  ');
+          fStrip.textContent = `Frontier telemetry rollups: ${items}`;
+          fStrip.style.display = 'block';
+        } else {
+          fStrip.style.display = 'none';
+        }
+      }
+    } catch (err) {
+      tbody.replaceChildren(
+        el('tr', {}, [
+          el('td', {
+            colspan: '6',
+            className: 'empty-cell',
+            textContent: `Could not load empirical index: ${err.message}`,
+          }),
+        ])
+      );
+    }
+  }
+
   function updateSimulator() {
     const p = PRESETS[state.preset] || PRESETS.smart;
     const pct = state.offloadPct;
@@ -344,6 +466,11 @@
         loadBenchmarks();
       });
     }
+
+    ['emp-cat', 'emp-lang', 'emp-verify', 'emp-low-n'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('change', () => loadEmpiricalIndex());
+    });
+    loadEmpiricalIndex();
 
     // Benchmark submission drawer
     const drawer = document.getElementById('submit-drawer');

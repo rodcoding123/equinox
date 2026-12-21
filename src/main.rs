@@ -35,6 +35,7 @@ mod router;
 mod scheduler;
 mod setup;
 mod telemetry;
+mod telemetry_upload;
 mod warm_cache;
 mod wiki;
 mod worker;
@@ -333,6 +334,7 @@ async fn main() -> Result<()> {
         open: false,
     }) {
         Commands::Serve { host, port, open } => {
+            telemetry_upload::install_panic_recorder();
             tracing_subscriber::fmt()
                 .with_env_filter(
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

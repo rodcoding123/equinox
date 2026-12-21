@@ -844,6 +844,15 @@ pub fn spawn_scheduler_loop(
                 });
             }
 
+            // Glass-Box Opt-In Telemetry & Empirical Benchmark (checks hourly at :17; no-op when level == "off")
+            if now_local.minute() == 17 && cfg.telemetry.is_enabled() {
+                let db_t = db.clone();
+                let cfg_lock_t = cfg_lock.clone();
+                tokio::spawn(async move {
+                    crate::telemetry_upload::maybe_run_periodic_telemetry(db_t, cfg_lock_t).await;
+                });
+            }
+
             if let Ok(tasks) = db.list_tasks() {
                 for task in tasks.into_iter().filter(|t| t.enabled && t.schedule != "manual") {
                     if cron_matches_now(&task.schedule, &now_local) {

@@ -2401,6 +2401,43 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface TelemetryConfigView {
+  level: 'off' | 'benchmark' | 'beta_diagnostics';
+  install_id: string;
+  channel: string;
+  endpoint: string;
+  prompted_beta_consent: boolean;
+  last_sent_at: string | null;
+  last_error: string | null;
+  pending_observations: number;
+  total_sent_lifetime: number;
+  has_last_sent_payload: boolean;
+}
+
+export interface TelemetryPreviewResponse {
+  schema_version: string;
+  level: string;
+  install_id: string;
+  endpoint: string;
+  payload_bytes: number;
+  pending_observations: number;
+  frontier_rollups_count: number;
+  includes_diagnostics: boolean;
+  pii_audit_passed: boolean;
+  total_sent_lifetime: number;
+  payload: Record<string, unknown>;
+}
+
+export interface TelemetrySendResult {
+  ok: boolean;
+  observations_accepted: number;
+  rollups_accepted: number;
+  diagnostics_accepted: boolean;
+  payload_bytes: number;
+  sent_at: string;
+  endpoint_used: string;
+}
+
 export const api = {
   overview: () => req<OverviewPayload>('/api/overview'),
   brainList: (params?: {
@@ -2970,6 +3007,32 @@ export const api = {
   remoteConfig: (body: { enabled?: boolean; ombro_notifications?: boolean }) =>
     req<RemoteStatus>('/api/remote/config', { method: 'POST', body: JSON.stringify(body) }),
   remoteRotate: () => req<RemoteStatus>('/api/remote/rotate', { method: 'POST', body: '{}' }),
+  telemetryConfig: () => req<TelemetryConfigView>('/api/telemetry/config'),
+  telemetryUpdateConfig: (body: {
+    level?: 'off' | 'benchmark' | 'beta_diagnostics';
+    prompted_beta_consent?: boolean;
+    rotate_install_id?: boolean;
+    channel?: string;
+  }) =>
+    req<TelemetryConfigView>('/api/telemetry/config', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  telemetryPreview: (includeDiagnostics?: boolean) =>
+    req<TelemetryPreviewResponse>(
+      `/api/telemetry/preview${
+        includeDiagnostics === undefined ? '' : `?include_diagnostics=${includeDiagnostics ? 1 : 0}`
+      }`
+    ),
+  telemetryLastSent: () =>
+    req<{ exists: boolean; payload_bytes?: number; payload: Record<string, unknown> | null }>(
+      '/api/telemetry/last-sent'
+    ),
+  telemetrySendNow: (body?: { include_diagnostics?: boolean; manual_bundle?: boolean }) =>
+    req<TelemetrySendResult>('/api/telemetry/send-now', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
   remotePair: (pin: string) =>
     req<{ ok: boolean; token: string }>('/api/remote/pair', {
       method: 'POST',

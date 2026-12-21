@@ -21,6 +21,7 @@ use crate::router;
 use crate::scheduler::{self, CreateTaskReq};
 use crate::setup::{self, InstallJobState};
 use crate::telemetry::{self, CaptureHandoffReq};
+use crate::telemetry_upload;
 use crate::warm_cache;
 use crate::wiki;
 use crate::worker::{self, DispatchWorkOrderReq};
@@ -232,6 +233,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tasks/{id}/tier", patch(update_task_tier))
         .route("/api/tasks/{id}/run", post(trigger_task_run))
         .route("/api/tasks/{id}/runs", get(list_task_runs_for_task))
+        // Glass-Box Opt-In Telemetry & Empirical AI Benchmark (`eqx-bench/v1` + `beta-diagnostics/v1`)
+        .route("/api/telemetry/config", get(get_telemetry_config).post(update_telemetry_config))
+        .route("/api/telemetry/preview", get(get_telemetry_preview))
+        .route("/api/telemetry/last-sent", get(get_telemetry_last_sent))
+        .route("/api/telemetry/send-now", post(send_telemetry_now))
         // Providers, Local Engine & 1-Click Setup
         .route("/api/setup/status", get(get_setup_status))
         .route("/api/setup/connect", post(connect_provider_oneclick))
@@ -1441,6 +1447,148 @@ async fn trigger_task_run(
     .await
     {
         Ok(run) => (StatusCode::OK, Json(run)).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn get_telemetry_config(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = {
+        let needs_id = state.cfg.read().await.telemetry.install_id.trim().is_empty();
+        if needs_id {
+            let mut g = state.cfg.write().await;
+            if g.telemetry.install_id.trim().is_empty() {
+                g.telemetry.ensure_install_id();
+                let _ = g.save();
+            }
+            g.clone()
+        } else {
+            state.cfg.read().await.clone()
+        }
+    };
+    let db = state.db.clone();
+    let view = tokio::task::spawn_blocking(move || telemetry_upload::build_config_view(&db, &cfg))
+        .await
+        .unwrap_or_else(|_| telemetry_upload::build_config_view(&state.db, &EquinoxConfig::default()));
+    (StatusCode::OK, Json(view)).into_response()
+}
+
+async fn update_telemetry_config(
+    State(state): State<AppState>,
+    Json(req): Json<telemetry_upload::UpdateTelemetryConfigReq>,
+) -> impl IntoResponse {
+    let updated_cfg = {
+        let mut g = state.cfg.write().await;
+        if let Some(level) = req.level.as_deref() {
+            let norm = match level.trim().to_ascii_lowercase().as_str() {
+                "off" => "off",
+                "benchmark" => "benchmark",
+                "beta_diagnostics" | "beta" => "beta_diagnostics",
+                other => {
+                    return err_json(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid telemetry level `{other}` (expected off, benchmark, or beta_diagnostics)"),
+                    );
+                }
+            };
+            g.telemetry.level = norm.to_string();
+            g.telemetry.prompted_beta_consent = true;
+            if norm != "off" && g.telemetry.install_id.trim().is_empty() {
+                g.telemetry.ensure_install_id();
+            }
+        }
+        if let Some(prompted) = req.prompted_beta_consent {
+            g.telemetry.prompted_beta_consent = prompted;
+        }
+        if req.rotate_install_id.unwrap_or(false) {
+            g.telemetry.rotate_install_id();
+        }
+        if let Some(ch) = req.channel.as_deref() {
+            let norm_ch = match ch.trim().to_ascii_lowercase().as_str() {
+                "beta" => "beta",
+                "stable" => "stable",
+                "source" => "source",
+                _ => "beta",
+            };
+            g.telemetry.channel = norm_ch.to_string();
+        }
+        if let Err(e) = g.save() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed saving config: {e}"));
+        }
+        g.clone()
+    };
+    let db = state.db.clone();
+    let view = tokio::task::spawn_blocking(move || telemetry_upload::build_config_view(&db, &updated_cfg))
+        .await
+        .unwrap_or_else(|_| telemetry_upload::build_config_view(&state.db, &EquinoxConfig::default()));
+    (StatusCode::OK, Json(view)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct TelemetryPreviewQuery {
+    include_diagnostics: Option<u8>,
+}
+
+async fn get_telemetry_preview(
+    State(state): State<AppState>,
+    Query(q): Query<TelemetryPreviewQuery>,
+) -> impl IntoResponse {
+    let cfg = {
+        let needs_id = state.cfg.read().await.telemetry.install_id.trim().is_empty();
+        if needs_id {
+            let mut g = state.cfg.write().await;
+            if g.telemetry.install_id.trim().is_empty() {
+                g.telemetry.ensure_install_id();
+                let _ = g.save();
+            }
+            g.clone()
+        } else {
+            state.cfg.read().await.clone()
+        }
+    };
+    let include_diag = match q.include_diagnostics {
+        Some(1) => true,
+        Some(0) => false,
+        _ => cfg.telemetry.includes_diagnostics(),
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        telemetry_upload::build_telemetry_preview(&db, &cfg, include_diag, "preview")
+    })
+    .await
+    {
+        Ok(Ok((preview, _))) => (StatusCode::OK, Json(preview)).into_response(),
+        Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_telemetry_last_sent() -> impl IntoResponse {
+    let p = telemetry_upload::last_sent_payload_path();
+    if !p.is_file() {
+        return (StatusCode::OK, Json(json!({"exists": false, "payload": null}))).into_response();
+    }
+    match std::fs::read_to_string(&p) {
+        Ok(raw) => {
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(json!(null));
+            (StatusCode::OK, Json(json!({"exists": true, "payload_bytes": raw.len(), "payload": parsed}))).into_response()
+        }
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn send_telemetry_now(
+    State(state): State<AppState>,
+    body: Option<Json<telemetry_upload::SendTelemetryNowReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let force_manual = req.manual_bundle || req.include_diagnostics;
+    let include_diag_override = if req.manual_bundle || req.include_diagnostics {
+        Some(true)
+    } else {
+        None
+    };
+    match telemetry_upload::flush_telemetry(&state.db, &state.cfg, force_manual, include_diag_override).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

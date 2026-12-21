@@ -943,6 +943,24 @@ pub struct MeridianStats {
     pub local_offload_ratio: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RuntimeDiagnosticsSummary {
+    pub work_orders_total_24h: u64,
+    pub work_orders_succeeded_24h: u64,
+    pub work_orders_applied_24h: u64,
+    pub work_orders_failed_24h: u64,
+    pub work_order_sla_timeouts_24h: u64,
+    pub ram_guard_blocks_24h: u64,
+    pub wddm_vram_guard_blocks_24h: u64,
+    pub magnitude_evictions_24h: u64,
+    pub orphaned_work_orders_24h: u64,
+    pub scheduler_runs_ok_24h: u64,
+    pub scheduler_runs_failed_24h: u64,
+    pub scheduler_runs_skipped_24h: u64,
+    pub engine_lifecycle_events_24h: u64,
+    pub error_code_histogram: std::collections::BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSavingsRow {
     pub provider: String,
@@ -1681,6 +1699,12 @@ impl Db {
                 ram_used_pct INTEGER NOT NULL DEFAULT 0,
                 cpu_load_pct INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS telemetry_sent_cursor (
+                work_order_id TEXT PRIMARY KEY,
+                obs_id TEXT NOT NULL,
+                sent_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_memories_scope_kind ON memories(scope, kind);
@@ -5528,6 +5552,30 @@ impl Db {
             params![provider, session_id, mtime_secs, payload_json],
         )?;
         Ok(())
+    }
+
+    /// Reads cached `SessionFacet` JSON rows updated since `since_mtime_secs` directly from SQLite
+    /// without scanning raw session logs on disk (O(1)ms & hermetic for telemetry rollups).
+    pub fn list_recent_cached_session_facets(
+        &self,
+        since_mtime_secs: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM session_facets_cache
+             WHERE mtime_secs >= ?1
+             ORDER BY mtime_secs DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_mtime_secs, limit.clamp(1, 2000) as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     // ---------- INSIGHT REPORTS ----------
@@ -11455,6 +11503,161 @@ impl Db {
             .query_map(params![provider, local_model, limit as i64], map_adaptive_trajectory_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Lists completed Work Orders not yet uploaded to `eqx-bench/v1`, paired with their
+    /// canonical `adaptive_trajectory` row when available.
+    pub fn list_unsent_benchmark_work_orders(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(WorkOrder, Option<AdaptiveTrajectoryRow>)>> {
+        let wos: Vec<WorkOrder> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, title, spec, repo_path, files_hint, verify_cmd, use_worktree, worktree_path, branch_name,
+                        requested_by, assigned_engine, escalate_to, status, max_steps, steps_taken,
+                        local_tokens_in, local_tokens_out, frontier_tokens_saved, verify_passed, verify_output,
+                        git_diff, summary, error, local_model, task_category, duration_ms,
+                        diff_lines_added, diff_lines_removed, tool_errors, quality_score, audit_report,
+                        created_at, started_at, finished_at, verified_patch_sha256, failure_category
+                 FROM work_orders
+                 WHERE status IN ('succeeded', 'applied', 'failed', 'escalated')
+                   AND id NOT IN (SELECT work_order_id FROM telemetry_sent_cursor)
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], map_work_order_row)?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r?);
+            }
+            list
+        };
+        let mut out = Vec::with_capacity(wos.len());
+        for wo in wos {
+            let traj = self.get_adaptive_trajectory_by_wo(&wo.id).unwrap_or(None);
+            out.push((wo, traj));
+        }
+        Ok(out)
+    }
+
+    pub fn mark_telemetry_sent(&self, pairs: &[(String, String)], sent_at: &str) -> Result<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut inserted = 0usize;
+        for (wo_id, obs_id) in pairs {
+            inserted += conn.execute(
+                "INSERT OR IGNORE INTO telemetry_sent_cursor (work_order_id, obs_id, sent_at) VALUES (?1, ?2, ?3)",
+                params![wo_id, obs_id, sent_at],
+            )?;
+        }
+        Ok(inserted)
+    }
+
+    pub fn count_telemetry_sent(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM telemetry_sent_cursor",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Aggregates strictly numeric & allowlisted-enum runtime health counters over the last 24h
+    /// for `beta-diagnostics/v1`. Zero free-form text, file paths, or user strings ever leave SQLite.
+    pub fn summarize_runtime_diagnostics_24h(&self) -> Result<RuntimeDiagnosticsSummary> {
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut summary = RuntimeDiagnosticsSummary::default();
+
+        let mut wo_stmt = conn.prepare(
+            "SELECT status, COALESCE(failure_category, ''), COALESCE(error, '')
+             FROM work_orders
+             WHERE created_at >= ?1",
+        )?;
+        let wo_rows = wo_stmt.query_map(params![cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in wo_rows.flatten() {
+            let (status, fcat, err) = row;
+            summary.work_orders_total_24h += 1;
+            match status.as_str() {
+                "succeeded" => summary.work_orders_succeeded_24h += 1,
+                "applied" => summary.work_orders_applied_24h += 1,
+                "failed" => summary.work_orders_failed_24h += 1,
+                _ => {}
+            }
+            if status == "failed" || !fcat.is_empty() {
+                let low = err.to_ascii_lowercase();
+                let code = if low.contains("ram guard") || low.contains("cold load") {
+                    summary.ram_guard_blocks_24h += 1;
+                    "ram_guard_block"
+                } else if low.contains("vram guard") || low.contains("wddm") {
+                    summary.wddm_vram_guard_blocks_24h += 1;
+                    "wddm_vram_guard_block"
+                } else if low.contains("timed out") || low.contains("timeout") || low.contains("sla") {
+                    summary.work_order_sla_timeouts_24h += 1;
+                    "sla_timeout"
+                } else if low.contains("reiniciado") || low.contains("restarted") {
+                    summary.orphaned_work_orders_24h += 1;
+                    "daemon_restarted"
+                } else if low.contains("unloaded") || low.contains("evict") {
+                    summary.magnitude_evictions_24h += 1;
+                    "model_unloaded_mid_run"
+                } else if low.contains("no file edits") || low.contains("nenhuma edição") {
+                    "no_edits"
+                } else if low.contains("worktree") {
+                    "worktree_error"
+                } else if low.contains("failed calling local llm") || low.contains("http") {
+                    "local_http_error"
+                } else if fcat == "verification" || low.contains("verification failed") {
+                    "verify_failed"
+                } else if fcat == "infrastructure" {
+                    "infra_error"
+                } else if !fcat.is_empty() {
+                    "quality_or_scope_error"
+                } else {
+                    "other_failure"
+                };
+                *summary
+                    .error_code_histogram
+                    .entry(code.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let mut tr_stmt = conn.prepare(
+            "SELECT status, COUNT(*) FROM task_runs WHERE started_at >= ?1 GROUP BY status",
+        )?;
+        let tr_rows = tr_stmt.query_map(params![cutoff], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+        })?;
+        for row in tr_rows.flatten() {
+            match row.0.as_str() {
+                "succeeded" | "escalated" => summary.scheduler_runs_ok_24h += row.1,
+                "failed" | "error" => summary.scheduler_runs_failed_24h += row.1,
+                "skipped" => summary.scheduler_runs_skipped_24h += row.1,
+                _ => {}
+            }
+        }
+
+        let unload_cnt: u64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'engine' AND created_at >= ?1",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        summary.engine_lifecycle_events_24h = unload_cnt;
+
+        Ok(summary)
     }
 }
 

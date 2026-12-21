@@ -364,3 +364,212 @@ test('Stripe webhooks enforce HMAC, livemode isolation, async payments, and refu
     void mockFetch;
   });
 });
+
+function sampleTelemetryBatch(installId, obsList, { withDiagnostics = true } = {}) {
+  return {
+    schema_version: 'eqx-bench/v1',
+    install_id: installId,
+    client_channel: 'beta',
+    equinox_version: '5.15.2',
+    license_proof: { trust_tier: 'beta_opt_in' },
+    hardware: {
+      os_family: 'windows',
+      os_version_bucket: 'windows-11',
+      arch: 'x86_64',
+      cpu_cores: 16,
+      cpu_vendor: 'amd',
+      ram_total_gb: 64,
+      gpu_vendor: 'nvidia',
+      gpu_model_norm: 'NVIDIA RTX 4080 SUPER',
+      vram_total_gb: 16.0,
+      installed_backends: ['magnitude', 'ollama'],
+      detected_clis: ['claude', 'codex', 'antigravity'],
+    },
+    work_order_observations: obsList,
+    frontier_provider_rollups: [
+      {
+        window_day: '2026-12-21',
+        provider: 'claude',
+        model_canonical: 'claude-opus-4',
+        sessions_count: 3,
+        tasks_count: 18,
+        avg_tokens_per_task: 18400,
+        cache_hit_pct: 79.2,
+        tool_error_rate_pct: 2.1,
+        friction_rate_pct: 3.4,
+        quality_score: 96.5,
+      },
+    ],
+    diagnostics: withDiagnostics
+      ? {
+          schema_version: 'beta-diagnostics/v1',
+          trigger_kind: 'manual_bundle',
+          system_pressure: {
+            ram_free_gb_p50: 24.5,
+            ram_free_gb_min: 18.2,
+            ram_used_pct_p50: 61,
+            ram_used_pct_p95: 74,
+            cpu_load_pct_p50: 22,
+            cpu_load_pct_p95: 58,
+            vram_used_pct_p50: 71,
+            vram_used_pct_p95: 84,
+            equinox_rss_mb: 88.4,
+            uptime_secs: 7200,
+          },
+          work_orders_total_24h: 12,
+          work_orders_succeeded_24h: 10,
+          work_orders_applied_24h: 9,
+          work_orders_failed_24h: 2,
+          work_order_sla_timeouts_24h: 1,
+          ram_guard_blocks_24h: 0,
+          wddm_vram_guard_blocks_24h: 1,
+          magnitude_evictions_24h: 0,
+          orphaned_work_orders_24h: 0,
+          scheduler_runs_ok_24h: 3,
+          scheduler_runs_failed_24h: 0,
+          scheduler_runs_skipped_24h: 0,
+          engine_lifecycle_events_24h: 1,
+          error_code_histogram: { sla_timeout: 1, wddm_vram_guard_block: 1 },
+          crash_fingerprints: [
+            { equinox_version: '5.15.2', file_line: 'src/llm.rs:1422', recorded_at_hour: '2026-12-21T11:00:00Z' },
+          ],
+        }
+      : undefined,
+  };
+}
+
+function sampleObs(idx, { firstPass = true, applied = true, rework = false, model = 'qwen4-35b-a3b' } = {}) {
+  const hex = crypto.createHash('sha256').update(`obs_${idx}_${model}`).digest('hex').slice(0, 20);
+  return {
+    obs_id: `obs_${hex}`,
+    recorded_at_hour: '2026-12-21T11:00:00Z',
+    engine_kind: 'local',
+    backend: 'magnitude',
+    model_canonical: model,
+    quantization: 'iq2_s',
+    requested_by_provider: 'gemini',
+    task_category: 'unit_test',
+    language_family: 'rust',
+    complexity_level: 1,
+    files_bucket: '1',
+    spec_chars_bucket: '500-1500',
+    diff_lines_added: 32,
+    diff_lines_removed: 4,
+    verification_tier: 'unit_test_suite',
+    verify_passed: firstPass,
+    applied,
+    first_pass_ok: firstPass,
+    rework_detected: rework,
+    rework_reason_code: rework ? 'same_file_followup' : null,
+    failure_category: firstPass ? null : 'verify_failed',
+    steps_taken: 3,
+    tool_errors: firstPass ? 0 : 1,
+    duration_ms: 14500,
+    tokens_in: 3800,
+    tokens_out: 540,
+    tok_per_sec: 37.2,
+    frontier_tokens_saved: 12400,
+    net_roi_usd: firstPass ? 0.18 : -0.02,
+    quality_score: firstPass ? 94 : 42,
+    system_load_level: 'calm',
+    gpu_util_pct: 20,
+    ram_used_pct: 55,
+    cpu_load_pct: 25,
+    isolated_worktree: true,
+  };
+}
+
+test('eqx-bench/v1 ingest rejects PII/paths, enforces idempotency, quorum, Wilson CI, CSV export, and admin auth', async () => {
+  await withServer({ env: { EQUINOX_ADMIN_TOKEN: 'adm_test_token_987654321' } }, async ({ baseUrl }) => {
+    // 1. Reject PII / Windows file paths anywhere in payload
+    const badPii = sampleTelemetryBatch('inst_aaaaaaaa1111', [sampleObs('bad1')]);
+    badPii.hardware.gpu_model_norm = 'C:\\Users\\Alice\\GPU';
+    const rPii = await fetch(`${baseUrl}/api/telemetry/v1/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(badPii),
+    });
+    assert.equal(rPii.status, 400);
+    assert.match((await rPii.json()).error, /PII\/path firewall/i);
+
+    // 2. Reject impossible zero-duration huge diff
+    const badPhys = sampleTelemetryBatch('inst_aaaaaaaa1111', [{ ...sampleObs('bad2'), duration_ms: 0, diff_lines_added: 500 }]);
+    const rPhys = await fetch(`${baseUrl}/api/telemetry/v1/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(badPhys),
+    });
+    assert.equal(rPhys.status, 400);
+
+    // 3. Ingest 35 observations across 5 distinct installs -> reaches official quorum (N>=30 && installs>=5)!
+    for (let inst = 1; inst <= 5; inst += 1) {
+      const obs = [];
+      for (let j = 0; j < 7; j += 1) {
+        obs.push(sampleObs(`${inst}_${j}`, { firstPass: j < 6, applied: j < 6, rework: j === 5 }));
+      }
+      const res = await fetch(`${baseUrl}/api/telemetry/v1/ingest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sampleTelemetryBatch(`inst_beta_user_000${inst}`, obs, { withDiagnostics: inst === 1 })),
+      });
+      assert.equal(res.status, 201);
+      const body = await res.json();
+      assert.equal(body.observations_inserted, 7);
+      assert.equal(body.observations_deduped, 0);
+      assert.equal(body.trust_tier, 'beta_opt_in');
+    }
+
+    // 4. Re-sending the exact same batch is 100% idempotent (0 inserted, 7 deduped)
+    const dupObs = [];
+    for (let j = 0; j < 7; j += 1) dupObs.push(sampleObs(`1_${j}`, { firstPass: j < 6 }));
+    const rDup = await fetch(`${baseUrl}/api/telemetry/v1/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sampleTelemetryBatch('inst_beta_user_0001', dupObs, { withDiagnostics: false })),
+    });
+    assert.equal(rDup.status, 201);
+    const dupJson = await rDup.json();
+    assert.equal(dupJson.observations_inserted, 0);
+    assert.equal(dupJson.observations_deduped, 7);
+
+    // 5. Query strict verified index (include_low_n omitted -> only quorum_met rows returned!)
+    const idxResp = await fetch(`${baseUrl}/api/benchmarks/v1/index`);
+    assert.equal(idxResp.status, 200);
+    const idx = await idxResp.json();
+    assert.equal(idx.schema_version, 'eqx-bench/v1');
+    assert.equal(idx.summary.total_observations, 35);
+    assert.equal(idx.summary.unique_installs, 5);
+    assert.equal(idx.rows.length, 1);
+    const row = idx.rows[0];
+    assert.equal(row.quorum_met, true);
+    assert.equal(row.n_observations, 35);
+    assert.equal(row.n_distinct_installs, 5);
+    // 30/35 = 85.7%, Wilson 95% CI strictly inside (0, 100) and bracketing 85.7
+    assert.equal(row.first_pass_verified_rate, 85.7);
+    assert.ok(row.first_pass_ci95_low > 65 && row.first_pass_ci95_low < 85.7);
+    assert.ok(row.first_pass_ci95_high > 85.7 && row.first_pass_ci95_high < 96);
+    assert.equal(idx.frontier_providers.length, 1);
+    assert.equal(idx.frontier_providers[0].provider, 'claude');
+
+    // 6. Open CSV export contains header + row and NEVER leaks any install_id
+    const csvResp = await fetch(`${baseUrl}/api/benchmarks/v1/export?format=csv`);
+    assert.equal(csvResp.status, 200);
+    const csvText = await csvResp.text();
+    assert.ok(csvText.startsWith('engine_kind,backend,model_canonical,'));
+    assert.ok(csvText.includes('qwen4-35b-a3b'));
+    assert.ok(!csvText.includes('inst_beta_user'));
+
+    // 7. Admin Beta Diagnostics requires valid Bearer token
+    const rNoAuth = await fetch(`${baseUrl}/api/admin/beta-diagnostics`);
+    assert.equal(rNoAuth.status, 401);
+    const rOkAuth = await fetch(`${baseUrl}/api/admin/beta-diagnostics`, {
+      headers: { Authorization: 'Bearer adm_test_token_987654321' },
+    });
+    assert.equal(rOkAuth.status, 200);
+    const diag = await rOkAuth.json();
+    assert.equal(diag.reports_count_7d, 1);
+    assert.equal(diag.guards_and_runtime_7d.wddm_vram_guard_blocks, 1);
+    assert.equal(diag.error_code_histogram_7d.sla_timeout, 1);
+    assert.equal(diag.crash_fingerprints_7d[0].file_line, 'src/llm.rs:1422');
+  });
+});

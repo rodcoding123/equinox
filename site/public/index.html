@@ -521,8 +521,72 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
               <div class="kpi"><span id="kpi-models">—</span><small>Models</small></div>
             </div>
             <p class="lb-lede">
-              Edit pass rates and tokens per second from developer machines. Official baselines are measured on one RTX 4080 SUPER; community rows are self-reported opt-in telemetry only and are not independently verified.
+              Applied, real-repository coding outcomes from opt-in Equinox machines (<code>eqx-bench/v1</code>): first-pass verified rate with 95% Wilson CI, applied &amp; rework rates, net ROI, and hardware load — zero code or paths collected.
             </p>
+          </div>
+
+          <!-- Empirical Applied AI Index (`eqx-bench/v1`) -->
+          <div class="table-wrap" id="empirical-index-panel" data-reveal style="margin-bottom:28px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.08);">
+              <div>
+                <div style="font-weight:600;font-size:15px;">Equinox Empirical AI Index (<code>eqx-bench/v1</code>)</div>
+                <div id="emp-summary-line" style="font-size:12.5px;opacity:0.75;margin-top:2px;">
+                  Loading stratified applied benchmark index…
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <select id="emp-cat" class="under-field" aria-label="Filter task category">
+                  <option value="all">Category: All</option>
+                  <option value="unit_test">Unit Tests</option>
+                  <option value="bugfix">Bugfix</option>
+                  <option value="refactor">Refactor</option>
+                  <option value="feature">Feature</option>
+                  <option value="i18n">i18n</option>
+                  <option value="config">Config</option>
+                  <option value="ui">UI</option>
+                  <option value="shader">Shader</option>
+                </select>
+                <select id="emp-lang" class="under-field" aria-label="Filter language">
+                  <option value="all">Language: All</option>
+                  <option value="rust">Rust</option>
+                  <option value="typescript">TypeScript</option>
+                  <option value="javascript">JavaScript</option>
+                  <option value="python">Python</option>
+                  <option value="gdscript">GDScript</option>
+                  <option value="cpp">C++</option>
+                  <option value="go">Go</option>
+                </select>
+                <select id="emp-verify" class="under-field" aria-label="Filter verification tier">
+                  <option value="all">Verify: All</option>
+                  <option value="unit_test_suite">Unit Test Suite</option>
+                  <option value="compiler_typecheck">Compiler / Typecheck</option>
+                  <option value="linter">Linter</option>
+                  <option value="syntax_only">Syntax Only</option>
+                </select>
+                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:0.85;cursor:pointer;">
+                  <input id="emp-low-n" type="checkbox" checked />
+                  Include early Beta samples
+                </label>
+                <a class="btn btn-sm btn-line" href="/api/benchmarks/v1/export?format=csv">CSV</a>
+                <a class="btn btn-sm btn-line" href="/api/benchmarks/v1/export?format=json">JSON</a>
+              </div>
+            </div>
+            <table class="lb-table">
+              <thead>
+                <tr>
+                  <th>Model &amp; Backend</th>
+                  <th>VRAM Tier</th>
+                  <th>First-Pass Verified (95% CI)</th>
+                  <th>Applied / Rework</th>
+                  <th>Net ROI &amp; Speed</th>
+                  <th>Sample &amp; Quorum</th>
+                </tr>
+              </thead>
+              <tbody id="emp-tbody">
+                <tr><td colspan="6" class="empty-cell">Loading empirical index…</td></tr>
+              </tbody>
+            </table>
+            <div id="emp-frontier-strip" style="padding:10px 16px;border-top:1px solid rgba(255,255,255,0.08);font-size:12px;opacity:0.82;display:none;"></div>
           </div>
 
           <div class="lb-controls" data-reveal>
@@ -795,7 +859,7 @@ equinox license status</code></pre>
               <details class="faq-item" open>
                 <summary>Does my code pass through your servers?<i class="faq-plus" aria-hidden="true"></i></summary>
                 <p>
-                  There are no Equinox servers for your code to pass through. Equinox binds to <code>127.0.0.1:7420</code> and stores memory in SQLite at <code>~/.equinox/equinox.db</code>. No account, no daemon telemetry, no online license check (this marketing site is served via Cloudflare). Three opt-in features touch the network on your terms: peer review sends a diff to the CLIs you already pay for (redaction is best-effort; <code>--local-only</code> keeps it on your GPU), the model catalog fetches public leaderboards, and phone remote access stays off until you enable it.
+                  There are no Equinox servers for your code to pass through. Equinox binds to <code>127.0.0.1:7420</code> and stores memory in SQLite at <code>~/.equinox/equinox.db</code>. No account, no online license check, and <strong>zero daemon telemetry by default</strong> (this marketing site is served via Cloudflare). Opt-in features touch the network strictly on your terms: peer review sends a diff to the CLIs you already pay for (redaction is best-effort; <code>--local-only</code> keeps it on your GPU), the model catalog fetches public leaderboards, phone remote access stays off until you enable it, and our Glass-Box Empirical Benchmark &amp; Beta Diagnostics (<code>eqx-bench/v1</code>) stays off until you opt in and lets you inspect the exact JSON payload (numbers &amp; enums only, zero code/paths) before anything leaves your machine.
                 </p>
               </details>
 
