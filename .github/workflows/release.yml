@@ -48,7 +48,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: equinox-windows-x86_64.zip
             bin: equinox.exe
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             asset: equinox-macos-arm64.tar.gz
             bin: equinox
