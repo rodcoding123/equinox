@@ -47,11 +47,23 @@ impl HookProvider {
     }
 }
 
+/// Codex R45 P2 #9 + R46 P2 #9: One logical file edit (possibly carrying both source and
+/// destination aliases for a rename/move) with its exact changed-line count and exact
+/// unmodified filename (preserving trailing whitespace on Unix!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFileEdit {
+    pub aliases: Vec<String>,
+    pub changed_lines: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolInspection {
     pub tool_name: String,
     pub cwd: Option<String>,
     pub target_paths: Vec<String>,
+    /// Codex R45 P2 #9 + R46 P2 #9: Per-file edit entries (with rename aliases grouped so a
+    /// `*** Move to:` rename is NEVER double-counted, and structured filenames NEVER trimmed!).
+    pub target_file_edits: Vec<TargetFileEdit>,
     pub changed_lines: usize,
     pub is_create_or_overwrite: bool,
     pub is_edit_tool: bool,
@@ -220,10 +232,12 @@ fn handle_pre_tool(cfg: &EquinoxConfig, provider: &HookProvider, payload: &Value
             // Automatic Rework Detector (<1ms): if frontier directly edits a file touched by a
             // recent local worker for this same provider, charge the honest rework cost into Adaptive ROI!
             if let Some(db) = db.as_ref() {
-                let _ = crate::adaptive::record_possible_rework(
+                let _ = crate::adaptive::record_possible_rework_in_repo_with_edits(
                     db,
                     cfg,
                     provider.id(),
+                    inspection.cwd.as_deref().map(Path::new),
+                    &inspection.target_file_edits,
                     &inspection.target_paths,
                     inspection.changed_lines,
                 );
@@ -502,6 +516,7 @@ pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolIn
         tool_name: tool_name.clone(),
         cwd,
         target_paths: Vec::new(),
+        target_file_edits: Vec::new(),
         changed_lines: 0,
         is_create_or_overwrite: false,
         is_edit_tool: false,
@@ -512,18 +527,20 @@ pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolIn
         "write_file" | "write_to_file" | "write" | "create_file" => {
             out.is_edit_tool = true;
             out.is_create_or_overwrite = true;
-            if let Some(p) = first_str(args, &["Path", "file_path", "path", "TargetFile"]) {
-                out.target_paths.push(p.to_string());
-            }
             if let Some(content) = first_str(args, &["Content", "content", "CodeContent"]) {
                 out.changed_lines = count_lines(content);
+            }
+            if let Some(p) = first_str(args, &["Path", "file_path", "path", "TargetFile"]) {
+                out.target_paths.push(p.to_string());
+                record_target_file_edit(&mut out.target_file_edits, &[p.to_string()], out.changed_lines);
             }
         }
         // Antigravity edit_file / Claude Edit / MultiEdit
         "edit_file" | "edit" | "multiedit" | "multi_edit" | "replace_file_content"
         | "multi_replace_file_content" => {
             out.is_edit_tool = true;
-            if let Some(p) = first_str(args, &["Path", "file_path", "path", "TargetFile"]) {
+            let top_path = first_str(args, &["Path", "file_path", "path", "TargetFile"]);
+            if let Some(p) = top_path {
                 out.target_paths.push(p.to_string());
             }
             // Single edit pair
@@ -533,7 +550,11 @@ pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolIn
             if target.is_some() || replacement.is_some() {
                 let t_lines = target.map(count_lines).unwrap_or(0);
                 let r_lines = replacement.map(count_lines).unwrap_or(0);
-                out.changed_lines += t_lines.max(r_lines);
+                let delta = t_lines.max(r_lines);
+                out.changed_lines += delta;
+                if let Some(p) = top_path {
+                    record_target_file_edit(&mut out.target_file_edits, &[p.to_string()], delta);
+                }
             }
             // Batch edits (`Edits` in Antigravity, `edits` in Claude MultiEdit, `ReplacementChunks`)
             for key in ["Edits", "edits", "ReplacementChunks"] {
@@ -548,7 +569,16 @@ pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolIn
                         )
                         .map(count_lines)
                         .unwrap_or(0);
-                        out.changed_lines += t_lines.max(r_lines);
+                        let delta = t_lines.max(r_lines);
+                        out.changed_lines += delta;
+                        let item_path = first_str(item, &["Path", "file_path", "path", "TargetFile"])
+                            .or(top_path);
+                        if let Some(p) = item_path {
+                            if !out.target_paths.iter().any(|existing| existing == p) {
+                                out.target_paths.push(p.to_string());
+                            }
+                            record_target_file_edit(&mut out.target_file_edits, &[p.to_string()], delta);
+                        }
                     }
                 }
             }
@@ -582,27 +612,97 @@ pub fn parse_tool_inspection(provider: &HookProvider, payload: &Value) -> ToolIn
     out
 }
 
+fn record_target_file_edit(entries: &mut Vec<TargetFileEdit>, aliases: &[String], lines: usize) {
+    // Codex R46 P2 #9: Preserve exact filenames verbatim (NEVER `.trim()`, which aliases
+    // distinct Unix filenames like `"a.rs "` with `"a.rs"`!) and group rename aliases into a
+    // single logical edit so `*** Move to:` is NEVER double-counted!
+    let mut clean_aliases: Vec<String> = Vec::with_capacity(aliases.len());
+    for a in aliases {
+        if !a.is_empty() && !clean_aliases.iter().any(|existing| existing == a) {
+            clean_aliases.push(a.clone());
+        }
+    }
+    if clean_aliases.is_empty() {
+        return;
+    }
+    if clean_aliases.len() == 1 {
+        let single = &clean_aliases[0];
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.aliases.len() == 1 && &e.aliases[0] == single)
+        {
+            existing.changed_lines = existing.changed_lines.saturating_add(lines);
+            return;
+        }
+    }
+    entries.push(TargetFileEdit {
+        aliases: clean_aliases,
+        changed_lines: lines,
+    });
+}
+
+fn parse_apply_patch_header_path<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(prefix)?;
+    // `apply_patch` headers format as `*** Update File: <path>` with a single leading separator
+    // space; preserve any intentional trailing whitespace in Unix filenames verbatim!
+    let path = rest.strip_prefix(' ').unwrap_or(rest);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 fn parse_apply_patch_into(patch: &str, out: &mut ToolInspection) {
     let mut changed = 0usize;
+    let mut current_paths: Vec<String> = Vec::new();
+    let mut current_changed = 0usize;
+    let flush_current = |paths: &mut Vec<String>, lines: &mut usize, out: &mut ToolInspection| {
+        if !paths.is_empty() {
+            record_target_file_edit(&mut out.target_file_edits, paths, *lines);
+            paths.clear();
+        }
+        *lines = 0;
+    };
     for line in patch.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("*** Add File:") {
-            let path = rest.trim();
-            if !path.is_empty() {
+        if let Some(path) = parse_apply_patch_header_path(line, "*** Add File:") {
+            flush_current(&mut current_paths, &mut current_changed, out);
+            out.target_paths.push(path.to_string());
+            current_paths.push(path.to_string());
+            out.is_create_or_overwrite = true;
+        } else if let Some(path) = parse_apply_patch_header_path(line, "*** Update File:") {
+            flush_current(&mut current_paths, &mut current_changed, out);
+            out.target_paths.push(path.to_string());
+            current_paths.push(path.to_string());
+        } else if let Some(path) = parse_apply_patch_header_path(line, "*** Delete File:") {
+            flush_current(&mut current_paths, &mut current_changed, out);
+            out.target_paths.push(path.to_string());
+            current_paths.push(path.to_string());
+        } else if let Some(path) = parse_apply_patch_header_path(line, "*** Move to:") {
+            if !out.target_paths.iter().any(|p| p == path) {
                 out.target_paths.push(path.to_string());
-                out.is_create_or_overwrite = true;
             }
-        } else if let Some(rest) = trimmed.strip_prefix("*** Update File:") {
-            let path = rest.trim();
-            if !path.is_empty() {
-                out.target_paths.push(path.to_string());
+            if !current_paths.iter().any(|p| p == path) {
+                current_paths.push(path.to_string());
+            }
+        } else if line == "*** End Patch" {
+            flush_current(&mut current_paths, &mut current_changed, out);
+        } else if !current_paths.is_empty() {
+            // Codex R47 P2 #8: Inside a structured `*** Add/Update/Delete File:` section,
+            // Codex `apply_patch` has NO unified-diff `+++`/`---` headers — every `+` or `-`
+            // prefix line is real content (e.g., removing a `-- SQL comment` produces `--- ...`)!
+            if line.starts_with('+') || line.starts_with('-') {
+                changed += 1;
+                current_changed += 1;
             }
         } else if (line.starts_with('+') && !line.starts_with("+++"))
             || (line.starts_with('-') && !line.starts_with("---"))
         {
             changed += 1;
+            current_changed += 1;
         }
     }
+    flush_current(&mut current_paths, &mut current_changed, out);
     out.changed_lines = changed;
 }
 
@@ -642,6 +742,11 @@ fn inspect_codex_bash_write(cmd: &str, out: &mut ToolInspection) {
             out.is_create_or_overwrite = true;
             out.target_paths.push(clean.to_string());
             out.changed_lines = line_count.saturating_sub(2);
+            record_target_file_edit(
+                &mut out.target_file_edits,
+                &[clean.to_string()],
+                out.changed_lines,
+            );
             break;
         }
     }

@@ -149,14 +149,38 @@ struct ResidencyState {
     last_reconciled_at: Option<Instant>,
     /// R7/R10/R11: Last Magnitude model confirmed loaded by a succeeded turn (NEVER before inference!).
     last_magnitude_model: Option<String>,
+    /// Codex R34 P1 #2: Most recently admitted Magnitude model (even BEFORE post-turn confirmation!)
+    /// so an overlapping request for a DIFFERENT model immediately bumps `ownership_epoch` and
+    /// prevents a delayed completion of an earlier unconfirmed model from certifying the wrong model!
+    last_magnitude_pending_model: Option<String>,
+    /// Codex R30 P1 #2: Canonical HTTP origin of the active/resident Magnitude daemon (e.g.
+    /// `http://127.0.0.1:10100` or custom `http://127.0.0.1:10101`) so eviction ALWAYS targets
+    /// the actual resident Magnitude daemon rather than an incoming Ollama fallback config!
+    last_magnitude_origin: Option<String>,
+    /// Codex R35 P1 #1: Set of ALL Magnitude daemon origins whose VRAM residency has NOT yet been
+    /// confirmed evicted (e.g. when a `chain_reset` or rollback reveals a peer's `:10100` alongside
+    /// this manager's retained `:10101`). Every origin in this set MUST be evicted before admitting
+    /// an incompatible lane!
+    unresolved_magnitude_origins: std::collections::BTreeSet<String>,
+    /// Codex R34 P1 #1: Set when IPC state-file loss, chain reset, or same-chain revision rollback
+    /// retains a live local Magnitude origin/lane in memory before re-anchoring it durably in IPC.
+    retained_magnitude_origin_unpersisted: bool,
     magnitude_confirmed_resident: bool,
     last_magnitude_confirmed_at: Option<Instant>,
+    /// Codex R25 P2 #7: Live Magnitude daemon boot identity (`"<id>:<pid>"` from `/health`) recorded
+    /// when `magnitude_confirmed_resident` is confirmed so an independent Magnitude service stop or
+    /// restart IMMEDIATELY invalidates warm residency and restores the cold-load Step-1 timeout!
+    last_magnitude_instance_id: Option<String>,
     /// H-04: Monotonic generation bumped on every eviction/transition so delayed post-inference
     /// calls to `record_ollama_load_succeeded` can NEVER resurrect invalidated Ollama ownership!
     ownership_epoch: u64,
     /// C11-M05: Last cross-process IPC state revision synchronized into this manager's memory so
     /// authoritative removals performed by sibling processes are adopted instead of resurrected!
     last_synced_ipc_revision: u64,
+    /// Monotonic per-chain revision high-water marks (NEVER cleared when the IPC state file
+    /// disappears!) so a rollback sequence (`Chain A rev 12 -> missing file -> restored Chain A
+    /// rev 8 -> Chain A rev 9`) can NEVER resurrect historical `owned_ollama_models` below `12`!
+    max_observed_ipc_revision_by_chain: std::collections::BTreeMap<Option<String>, u64>,
     /// R15: Per-write 128-bit UUID nonce from the last synced IPC state file so delete-and-recreate
     /// ABA resets reusing the same `(lane, state_revision)` can NEVER preserve stale residency state!
     last_synced_ipc_nonce: Option<String>,
@@ -176,6 +200,13 @@ struct ResidencyState {
     /// C12-M04: Per-origin incarnation numbers synchronized from IPC state so remove-then-readd
     /// transitions across skipped IPC revisions invalidate stale in-memory Ollama ownership!
     synced_origin_generations: std::collections::BTreeMap<String, u64>,
+    /// Codex R37 P1 #2: Most recently observed cross-process managed `llama-server` PID & pending
+    /// startup owner so IPC state-file loss, chain reset, or same-chain revision rollback can NEVER
+    /// erase a live foreign `llama-server` owner and allow Magnitude/Ollama to start alongside it!
+    last_observed_managed_pid: Option<u32>,
+    last_observed_startup_pending_owner_pid: Option<u32>,
+    last_observed_startup_pending_bin_name: Option<String>,
+    retained_managed_owner_unpersisted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +246,22 @@ struct GpuIpcStateRecord {
     /// R16: Persistent UUID identifying this IPC state file lineage across normal writes; changes on delete-and-recreate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_chain_id: Option<String>,
+    /// Cross-process Unix timestamp (seconds) of the last confirmed successful Magnitude inference turn.
+    /// Allows sibling `equinox mcp` processes and restarted daemons to preserve warm Magnitude VRAM
+    /// instead of evicting it for short Ollama helper calls. Cleared on any transition away from Magnitude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_magnitude_used_unix_secs: Option<u64>,
+    /// Codex R30 P1 #2: Canonical HTTP origin of the active Magnitude daemon persisted across processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_magnitude_origin: Option<String>,
+    /// Codex R30 P2 #9: Active/confirmed Magnitude model name persisted across processes so sibling
+    /// model switches (`A -> B`) invalidate stale cross-process warm timestamps cleanly!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_magnitude_model: Option<String>,
+    /// Codex R35 P1 #1: Persisted union of ALL unresolved Magnitude origins (e.g. after chain reset
+    /// or rollback reconciling two distinct live origins `:10101` and `:10100`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unresolved_magnitude_origins: Vec<String>,
 }
 
 /// C2-H03 + H-03 + M1 + F-M01 + C10-M04 + C11-M05 + C12-M04: Crash-consistent cross-process GPU
@@ -235,6 +282,10 @@ struct CrossProcessGpuLock {
     observed_state_chain_id: Option<String>,
     observed_ollama_origin_generations: std::collections::BTreeMap<String, u64>,
     observed_owned_ollama_models: Vec<(String, String)>,
+    observed_last_magnitude_used_unix_secs: Option<u64>,
+    observed_last_magnitude_origin: Option<String>,
+    observed_last_magnitude_model: Option<String>,
+    observed_unresolved_magnitude_origins: Vec<String>,
     observed_has_state_file: bool,
 }
 
@@ -244,18 +295,40 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
         && (w.active_lane == ActiveGpuLane::Magnitude
             || w.magnitude_confirmed_resident
             || w.last_magnitude_model.is_some()
+            || w.last_magnitude_pending_model.is_some()
             || w.last_magnitude_confirmed_at.is_some())
     {
         let should_bump_epoch =
             w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
         w.magnitude_confirmed_resident = false;
         w.last_magnitude_model = None;
+        w.last_magnitude_pending_model = None;
         w.last_magnitude_confirmed_at = None;
+        w.last_magnitude_instance_id = None;
         if should_bump_epoch {
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
     }
+    let all_mag_persisted = w.unresolved_magnitude_origins.iter().all(|o| {
+        lk.observed_unresolved_magnitude_origins.iter().any(|po| po == o)
+            || (lk.observed_lane == ActiveGpuLane::Magnitude
+                && lk.observed_last_magnitude_origin.as_deref() == Some(o.as_str()))
+    });
+    if all_mag_persisted
+        && ((lk.observed_lane == ActiveGpuLane::Magnitude
+            && lk.observed_last_magnitude_origin == w.last_magnitude_origin)
+            || (w.last_magnitude_origin.is_none()
+                && w.unresolved_magnitude_origins.is_empty()
+                && w.active_lane != ActiveGpuLane::Magnitude))
+    {
+        w.retained_magnitude_origin_unpersisted = false;
+    }
     w.last_synced_ipc_revision = lk.observed_state_revision;
+    let chain_hwm = w
+        .max_observed_ipc_revision_by_chain
+        .entry(lk.observed_state_chain_id.clone())
+        .or_insert(0);
+    *chain_hwm = (*chain_hwm).max(lk.observed_state_revision);
     w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
     w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
     w.ipc_state_lost = false;
@@ -267,41 +340,25 @@ fn commit_ipc_sync(w: &mut ResidencyState, lk: &CrossProcessGpuLock) {
         w.retained_origins_unpersisted = false;
     }
     w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
+    w.last_observed_managed_pid = lk.observed_managed_pid;
+    w.last_observed_startup_pending_owner_pid = lk.observed_startup_pending_owner_pid;
+    w.last_observed_startup_pending_bin_name = lk.observed_startup_pending_bin_name.clone();
+    w.retained_managed_owner_unpersisted = false;
 }
 
 /// C11-M05 + C12-M04 + R15 + R16 + R17 + R19 + R22: Reconciles in-memory `ResidencyState` against
 /// the authoritative versioned IPC state record held under exclusive lock, returning `true` when IPC
 /// diverged (lane/revision/nonce/chain reset or missing state file) so callers always re-reconcile!
 fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProcessGpuLock) -> bool {
-    // R17/R19/R24: Centralize Magnitude confirmation invalidation, epoch bump & recency reset BEFORE
-    // updating `w.last_synced_ipc_*` so EVERY caller enforces fail-closed invalidation on divergence!
-    let ipc_identity_diverged = if lk.observed_has_state_file {
-        lk.observed_state_revision != w.last_synced_ipc_revision
-            || lk.observed_state_nonce.is_none()
-            || lk.observed_state_nonce != w.last_synced_ipc_nonce
-            || lk.observed_state_chain_id.is_none()
-            || lk.observed_state_chain_id != w.last_synced_ipc_chain_id
-    } else {
-        true
-    };
-    let magnitude_ipc_diverged =
-        ipc_identity_diverged || lk.observed_lane != ActiveGpuLane::Magnitude;
-    if magnitude_ipc_diverged
-        && (w.active_lane == ActiveGpuLane::Magnitude
-            || w.magnitude_confirmed_resident
-            || w.last_magnitude_model.is_some()
-            || w.last_magnitude_confirmed_at.is_some())
-    {
-        let should_bump_epoch =
-            w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
-        w.magnitude_confirmed_resident = false;
-        w.last_magnitude_model = None;
-        w.last_magnitude_confirmed_at = None;
-        if should_bump_epoch {
-            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
-        }
-    }
+    // R17/R19/R24 + Codex R34 P1 #1: Compute revision rollback & chain-reset predicates BEFORE
+    // mutating any Magnitude lane/origin state so a restored older IPC snapshot can NEVER erase a
+    // live resident Magnitude origin!
     let was_initial_sync = !w.has_synced_ipc;
+    let prev_chain_hwm = w
+        .max_observed_ipc_revision_by_chain
+        .get(&lk.observed_state_chain_id)
+        .copied()
+        .unwrap_or(0);
     // R19: A valid pre-upgrade v2 IPC state record has `(state_nonce: None, state_chain_id: None)`.
     // Re-syncing that EXACT unchanged record at the same revision must NOT be mistaken for a chain reset!
     let pre_upgrade_same_rev = lk.observed_has_state_file
@@ -320,6 +377,163 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             && !pre_upgrade_same_rev
             && (lk.observed_state_chain_id.is_none()
                 || lk.observed_state_chain_id != w.last_synced_ipc_chain_id));
+    let strict_rev_advance = lk.observed_state_revision > prev_chain_hwm;
+    let is_ipc_rollback = lk.observed_has_state_file
+        && !was_initial_sync
+        && !pre_upgrade_same_rev
+        && ((lk.observed_state_chain_id == w.last_synced_ipc_chain_id
+            && lk.observed_state_revision < w.last_synced_ipc_revision)
+            || lk.observed_state_revision < prev_chain_hwm
+            || (nonce_diverged && !chain_reset && !strict_rev_advance));
+
+    let ipc_identity_diverged = if lk.observed_has_state_file {
+        lk.observed_state_revision != w.last_synced_ipc_revision
+            || lk.observed_state_nonce.is_none()
+            || lk.observed_state_nonce != w.last_synced_ipc_nonce
+            || lk.observed_state_chain_id.is_none()
+            || lk.observed_state_chain_id != w.last_synced_ipc_chain_id
+    } else {
+        true
+    };
+    let magnitude_ipc_diverged =
+        ipc_identity_diverged || lk.observed_lane != ActiveGpuLane::Magnitude;
+    if magnitude_ipc_diverged
+        && (w.active_lane == ActiveGpuLane::Magnitude
+            || w.magnitude_confirmed_resident
+            || w.last_magnitude_model.is_some()
+            || w.last_magnitude_pending_model.is_some()
+            || w.last_magnitude_confirmed_at.is_some())
+    {
+        let should_bump_epoch =
+            w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
+        w.magnitude_confirmed_resident = false;
+        w.last_magnitude_model = None;
+        w.last_magnitude_pending_model = None;
+        w.last_magnitude_confirmed_at = None;
+        w.last_magnitude_instance_id = None;
+        if should_bump_epoch {
+            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+        }
+    }
+    // Codex R31 P1 #3 + R32 P1 #1 + R33 P1 #3 + R34 P1 #1 + R35 P1 #1 + R36 P2 #10:
+    // - Handle an unchanged, matching IPC identity (`!ipc_identity_diverged && !was_initial_sync
+    //   && !retain_unresolved_fail_closed && !retained_magnitude_origin_unpersisted`) as a clean
+    //   no-op so re-entering the slow path after the 5s fast-path window NEVER triggers recovery,
+    //   NEVER pollutes `unresolved_magnitude_origins`, and NEVER clears warm Magnitude evidence!
+    // - Only adopt an authoritative FORWARD IPC state update (`!is_ipc_rollback && !chain_reset
+    //   && !retained_magnitude_origin_unpersisted && (was_initial_sync || strict_rev_advance)`)
+    //   for Magnitude origin/lane clearing!
+    // - On IPC state-file disappearance, chain reset, or same-chain revision rollback, preserve the
+    //   UNION of BOTH locally retained AND IPC-observed Magnitude origins in
+    //   `w.unresolved_magnitude_origins` so re-anchoring NEVER overwrites a sibling process's
+    //   different live Magnitude origin (e.g. `:10100` vs `:10101`)!
+    let retain_unresolved_fail_closed = chain_reset || is_ipc_rollback;
+    let unchanged_ipc_identity = lk.observed_has_state_file
+        && !was_initial_sync
+        && !ipc_identity_diverged
+        && !retain_unresolved_fail_closed
+        && !w.retained_magnitude_origin_unpersisted;
+    let mut auth_mag_origins: std::collections::BTreeSet<String> = lk
+        .observed_unresolved_magnitude_origins
+        .iter()
+        .cloned()
+        .collect();
+    if lk.observed_lane == ActiveGpuLane::Magnitude {
+        if let Some(ref obs_orig) = lk.observed_last_magnitude_origin {
+            auth_mag_origins.insert(obs_orig.clone());
+        } else if lk.observed_has_state_file && auth_mag_origins.is_empty() {
+            auth_mag_origins.insert("http://127.0.0.1:10100".to_string());
+        }
+    }
+    let has_local_mag = !w.unresolved_magnitude_origins.is_empty()
+        || w.last_magnitude_origin.is_some()
+        || w.active_lane == ActiveGpuLane::Magnitude;
+    let authoritative_mag_forward = lk.observed_has_state_file
+        && !retain_unresolved_fail_closed
+        && !w.retained_magnitude_origin_unpersisted
+        && (was_initial_sync || strict_rev_advance);
+    if unchanged_ipc_identity {
+        // Exact matching IPC revision, nonce, and chain_id with no pending unpersisted recovery:
+        // preserve healthy warm residency cleanly without injecting the current origin into unresolved!
+        w.unresolved_magnitude_origins = lk
+            .observed_unresolved_magnitude_origins
+            .iter()
+            .cloned()
+            .collect();
+        if lk.observed_lane == ActiveGpuLane::Magnitude {
+            w.last_magnitude_origin = lk.observed_last_magnitude_origin.clone();
+        }
+    } else if authoritative_mag_forward {
+        w.unresolved_magnitude_origins = lk
+            .observed_unresolved_magnitude_origins
+            .iter()
+            .cloned()
+            .collect();
+        if lk.observed_lane == ActiveGpuLane::Magnitude {
+            w.last_magnitude_origin = lk.observed_last_magnitude_origin.clone();
+        } else {
+            w.last_magnitude_origin = None;
+            w.last_magnitude_pending_model = None;
+            if w.active_lane == ActiveGpuLane::Magnitude {
+                w.active_lane = lk.observed_lane;
+            }
+        }
+    } else if has_local_mag || !auth_mag_origins.is_empty() {
+        if let Some(ref local_orig) = w.last_magnitude_origin {
+            w.unresolved_magnitude_origins.insert(local_orig.clone());
+        } else if w.active_lane == ActiveGpuLane::Magnitude
+            && w.unresolved_magnitude_origins.is_empty()
+        {
+            w.unresolved_magnitude_origins
+                .insert("http://127.0.0.1:10100".to_string());
+        }
+        w.unresolved_magnitude_origins.extend(auth_mag_origins);
+        if w.last_magnitude_origin.is_none() {
+            w.last_magnitude_origin = w.unresolved_magnitude_origins.iter().next().cloned();
+        }
+        w.retained_magnitude_origin_unpersisted = true;
+    }
+    // Codex R37 P1 #2: Preserve live foreign managed `llama-server` PID & pending-startup owner
+    // across IPC loss, chain resets, or same-chain rollbacks! Only adopt authoritative clears on
+    // verified forward/unchanged IPC sync.
+    let authoritative_managed_forward = lk.observed_has_state_file
+        && !retain_unresolved_fail_closed
+        && !w.retained_managed_owner_unpersisted
+        && (was_initial_sync || unchanged_ipc_identity || strict_rev_advance);
+    if authoritative_managed_forward {
+        w.last_observed_managed_pid = lk.observed_managed_pid;
+        w.last_observed_startup_pending_owner_pid = lk.observed_startup_pending_owner_pid;
+        w.last_observed_startup_pending_bin_name = lk.observed_startup_pending_bin_name.clone();
+    } else {
+        // Codex R38 P1 #2: NEVER let a rolled-back dead/stale managed PID overwrite a previously
+        // observed LIVE managed PID, and NEVER let a rolled-back pending owner overwrite a
+        // previously observed pending startup owner!
+        let prev_live_managed = w
+            .last_observed_managed_pid
+            .filter(|pid| is_os_pid_alive(*pid));
+        let obs_live_managed = lk
+            .observed_managed_pid
+            .filter(|pid| is_os_pid_alive(*pid));
+        if let Some(prev_pid) = prev_live_managed {
+            if lk.observed_managed_pid != Some(prev_pid) {
+                w.retained_managed_owner_unpersisted = true;
+            }
+            w.last_observed_managed_pid = Some(prev_pid);
+        } else if let Some(obs_pid) = obs_live_managed {
+            w.last_observed_managed_pid = Some(obs_pid);
+        } else {
+            w.last_observed_managed_pid = None;
+        }
+        if let Some(prev_pend) = w.last_observed_startup_pending_owner_pid {
+            if lk.observed_startup_pending_owner_pid != Some(prev_pend) {
+                w.retained_managed_owner_unpersisted = true;
+            }
+        } else if let Some(pend_pid) = lk.observed_startup_pending_owner_pid {
+            w.last_observed_startup_pending_owner_pid = Some(pend_pid);
+            w.last_observed_startup_pending_bin_name =
+                lk.observed_startup_pending_bin_name.clone();
+        }
+    }
     if lk.observed_has_state_file
         && (lk.observed_state_revision > w.last_synced_ipc_revision
             || was_initial_sync
@@ -334,7 +548,7 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
         let revision_advanced =
             lk.observed_state_revision > w.last_synced_ipc_revision || nonce_diverged || chain_reset;
         let is_origin_invalidated = |origin: &str| -> bool {
-            if chain_reset || !auth_set.contains(origin) {
+            if retain_unresolved_fail_closed || !auth_set.contains(origin) {
                 return true;
             }
             if revision_advanced {
@@ -378,7 +592,10 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             }
         }
 
-        if chain_reset
+        // Codex R35 P1 #2: Treat same-chain IPC rollback (`is_ipc_rollback`) identically to
+        // `chain_reset` for unresolved Ollama origin retention — invalidating owned model caches
+        // while preserving `unresolved_ollama_origins` + `last_known_ollama_origin` fail-closed!
+        if retain_unresolved_fail_closed
             && (!w.unresolved_ollama_origins.is_empty() || w.last_known_ollama_origin.is_some())
         {
             w.retained_origins_unpersisted = true;
@@ -388,10 +605,10 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
                 .retain(|(o, _)| !invalidated_origins.contains(o));
             w.externally_owned_ollama_models
                 .retain(|(o, _)| !invalidated_origins.contains(o));
-            // R20/R22: On a delete-and-recreate `chain_reset` or while retained origins have not
-            // yet been persisted to disk, retain `last_known_ollama_origin` and
+            // R20/R22 + Codex R35 P1 #2: On `chain_reset`, `is_ipc_rollback`, or while retained
+            // origins have not yet been persisted to disk, retain `last_known_ollama_origin` and
             // `unresolved_ollama_origins` fail-closed for mandatory-empty verification!
-            if !chain_reset
+            if !retain_unresolved_fail_closed
                 && !w.retained_origins_unpersisted
                 && w.last_known_ollama_origin
                     .as_ref()
@@ -402,35 +619,52 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             }
             w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
         }
-        if chain_reset || w.retained_origins_unpersisted {
-            w.unresolved_ollama_origins.extend(auth_set);
+        if retain_unresolved_fail_closed || w.retained_origins_unpersisted {
+            w.unresolved_ollama_origins.extend(auth_set.iter().cloned());
         } else {
-            w.unresolved_ollama_origins = auth_set;
+            w.unresolved_ollama_origins = auth_set.clone();
         }
-        // R2-WDDM: Hydrate Equinox-owned Ollama models persisted by a prior daemon run (or sibling
-        // process) for active, non-invalidated origins without resurrecting externally replaced models!
-        for (o, m) in &lk.observed_owned_ollama_models {
-            if w.unresolved_ollama_origins.contains(o)
-                && (was_initial_sync || !invalidated_origins.contains(o))
-                && !w
-                    .externally_owned_ollama_models
-                    .iter()
-                    .any(|(eo, em)| eo == o && ollama_model_matches(em, m))
-            {
-                w.owned_ollama_models.insert((o.clone(), m.clone()));
+        // R2-WDDM + Cross-Process Authoritative Model-Level Reconciliation:
+        // Require EITHER initial sync OR a revision STRICTLY ABOVE the persistent per-chain
+        // high-water mark (`> max_observed_ipc_revision_by_chain[chain]`) with no `chain_reset`
+        // before adopting persisted ownership! Preserving the per-chain map across missing-file
+        // purges ensures BOTH direct rollback (`12 -> 8 -> 9`) AND disappear-then-restore rollback
+        // (`Chain A rev 12 -> missing -> restored Chain A rev 8 -> Chain A rev 9`) refuse stale ownership!
+        if !chain_reset && (was_initial_sync || strict_rev_advance) {
+            let prev_owned = w.owned_ollama_models.clone();
+            w.owned_ollama_models.retain(|(o, _)| !auth_set.contains(o));
+            for (o, m) in &lk.observed_owned_ollama_models {
+                if auth_set.contains(o)
+                    && w.unresolved_ollama_origins.contains(o)
+                    && !w
+                        .externally_owned_ollama_models
+                        .iter()
+                        .any(|(eo, em)| eo == o && ollama_model_matches(em, m))
+                {
+                    w.owned_ollama_models.insert((o.clone(), m.clone()));
+                }
+            }
+            if w.owned_ollama_models != prev_owned {
+                w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
             }
         }
         w.synced_origin_generations = lk.observed_ollama_origin_generations.clone();
         w.last_synced_ipc_revision = lk.observed_state_revision;
+        let chain_hwm = w
+            .max_observed_ipc_revision_by_chain
+            .entry(lk.observed_state_chain_id.clone())
+            .or_insert(0);
+        *chain_hwm = (*chain_hwm).max(lk.observed_state_revision);
         w.last_synced_ipc_nonce = lk.observed_state_nonce.clone();
         w.last_synced_ipc_chain_id = lk.observed_state_chain_id.clone();
         w.ipc_state_lost = false;
         w.has_synced_ipc = true;
     } else if !lk.observed_has_state_file && !was_initial_sync {
         // R16/R20/R21/R22: State file disappeared after a prior sync — purge cached model ownership
-        // fail-closed while preserving `last_synced_ipc_revision`, setting `ipc_state_lost`, marking
-        // retained origins unpersisted, and retaining `unresolved_ollama_origins` /
-        // `last_known_ollama_origin` so ANY recreated state file forces mandatory-empty verification!
+        // fail-closed while preserving `last_synced_ipc_revision` AND `max_observed_ipc_revision_by_chain`,
+        // setting `ipc_state_lost`, marking retained origins unpersisted, and retaining
+        // `unresolved_ollama_origins` / `last_known_ollama_origin` so ANY recreated state file forces
+        // mandatory-empty verification and restored older chains can NEVER re-adopt historical ownership!
         if !w.unresolved_ollama_origins.is_empty() || w.last_known_ollama_origin.is_some() {
             w.retained_origins_unpersisted = true;
         }
@@ -446,10 +680,10 @@ fn sync_residency_from_authoritative_ipc(w: &mut ResidencyState, lk: &CrossProce
             w.unresolved_ollama_origins.insert(origin.clone());
         }
     }
-    if ipc_identity_diverged || chain_reset || !lk.observed_has_state_file {
+    if ipc_identity_diverged || chain_reset || !lk.observed_has_state_file || is_ipc_rollback {
         w.last_reconciled_at = None;
     }
-    magnitude_ipc_diverged || chain_reset || !lk.observed_has_state_file
+    magnitude_ipc_diverged || chain_reset || !lk.observed_has_state_file || is_ipc_rollback
 }
 
 fn is_os_pid_alive(pid: u32) -> bool {
@@ -534,6 +768,10 @@ impl CrossProcessGpuLock {
         Option<String>,
         std::collections::BTreeMap<String, u64>,
         Vec<(String, String)>,
+        Option<u64>,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
         bool,
     )> {
         use std::io::{Read, Seek, SeekFrom};
@@ -605,6 +843,33 @@ impl CrossProcessGpuLock {
                 owned_models.dedup();
                 let state_nonce = rec.state_nonce.filter(|s| !s.trim().is_empty());
                 let state_chain_id = rec.state_chain_id.filter(|s| !s.trim().is_empty());
+                let last_mag_ts = if lane == ActiveGpuLane::Magnitude {
+                    rec.last_magnitude_used_unix_secs.filter(|&ts| ts > 0)
+                } else {
+                    None
+                };
+                let last_mag_origin = if lane == ActiveGpuLane::Magnitude {
+                    rec.last_magnitude_origin.filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                };
+                let last_mag_model = if lane == ActiveGpuLane::Magnitude {
+                    rec.last_magnitude_model
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                let mut unresolved_mag: Vec<String> = rec
+                    .unresolved_magnitude_origins
+                    .into_iter()
+                    .filter_map(|o| {
+                        let t = o.trim().trim_end_matches('/').to_string();
+                        (!t.is_empty()).then_some(t)
+                    })
+                    .collect();
+                unresolved_mag.sort_unstable();
+                unresolved_mag.dedup();
                 return Ok((
                     lane,
                     rec.managed_pid,
@@ -616,6 +881,10 @@ impl CrossProcessGpuLock {
                     state_chain_id,
                     origin_gens,
                     owned_models,
+                    last_mag_ts,
+                    last_mag_origin,
+                    last_mag_model,
+                    unresolved_mag,
                     true,
                 ));
             }
@@ -647,6 +916,10 @@ impl CrossProcessGpuLock {
                 None,
                 None,
                 std::collections::BTreeMap::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
                 Vec::new(),
                 false,
             ));
@@ -688,8 +961,41 @@ impl CrossProcessGpuLock {
             None,
             std::collections::BTreeMap::new(),
             Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
             false,
         ))
+    }
+
+    fn set_unresolved_magnitude_origins(&mut self, origins: &std::collections::BTreeSet<String>) {
+        let mut v: Vec<String> = origins
+            .iter()
+            .filter_map(|o| {
+                let t = o.trim().trim_end_matches('/').to_string();
+                (!t.is_empty()).then_some(t)
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        self.observed_unresolved_magnitude_origins = v;
+    }
+
+    fn set_last_magnitude_used_unix_secs(&mut self, ts: Option<u64>) {
+        self.observed_last_magnitude_used_unix_secs = ts.filter(|&v| v > 0);
+    }
+
+    fn set_last_magnitude_origin(&mut self, origin: Option<String>) {
+        self.observed_last_magnitude_origin = origin
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    fn set_last_magnitude_model(&mut self, model: Option<String>) {
+        self.observed_last_magnitude_model = model
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
     }
 
     fn set_owned_ollama_models(
@@ -793,6 +1099,21 @@ impl CrossProcessGpuLock {
             .observed_state_chain_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let persisted_mag_ts = if lane == ActiveGpuLane::Magnitude {
+            self.observed_last_magnitude_used_unix_secs.filter(|&ts| ts > 0)
+        } else {
+            None
+        };
+        let persisted_mag_origin = if lane == ActiveGpuLane::Magnitude {
+            self.observed_last_magnitude_origin.clone()
+        } else {
+            None
+        };
+        let persisted_mag_model = if lane == ActiveGpuLane::Magnitude {
+            self.observed_last_magnitude_model.clone()
+        } else {
+            None
+        };
         let rec = GpuIpcStateRecord {
             version: 2,
             lane: lane.as_tag().to_string(),
@@ -805,6 +1126,10 @@ impl CrossProcessGpuLock {
             owned_ollama_models: self.observed_owned_ollama_models.clone(),
             state_nonce: Some(next_nonce.clone()),
             state_chain_id: Some(chain_id.clone()),
+            last_magnitude_used_unix_secs: persisted_mag_ts,
+            last_magnitude_origin: persisted_mag_origin.clone(),
+            last_magnitude_model: persisted_mag_model.clone(),
+            unresolved_magnitude_origins: self.observed_unresolved_magnitude_origins.clone(),
         };
         let payload = serde_json::to_vec(&rec)?;
         let tmp_name = format!(
@@ -843,6 +1168,9 @@ impl CrossProcessGpuLock {
         self.observed_state_revision = next_revision;
         self.observed_state_nonce = Some(next_nonce);
         self.observed_state_chain_id = Some(chain_id);
+        self.observed_last_magnitude_used_unix_secs = persisted_mag_ts;
+        self.observed_last_magnitude_origin = persisted_mag_origin;
+        self.observed_last_magnitude_model = persisted_mag_model;
         self.observed_has_state_file = true;
         Ok(())
     }
@@ -881,6 +1209,10 @@ impl CrossProcessGpuLock {
                 observed_state_chain_id,
                 observed_ollama_origin_generations,
                 observed_owned_ollama_models,
+                observed_last_magnitude_used_unix_secs,
+                observed_last_magnitude_origin,
+                observed_last_magnitude_model,
+                observed_unresolved_magnitude_origins,
                 observed_has_state_file,
             ) = Self::read_state_strict(&state_path, &mut file)?;
             Ok(Self {
@@ -896,12 +1228,127 @@ impl CrossProcessGpuLock {
                 observed_state_chain_id,
                 observed_ollama_origin_generations,
                 observed_owned_ollama_models,
+                observed_last_magnitude_used_unix_secs,
+                observed_last_magnitude_origin,
+                observed_last_magnitude_model,
+                observed_unresolved_magnitude_origins,
                 observed_has_state_file,
             })
         })
         .await
         .context("Task de lock IPC de GPU falhou")?
         .map(Some)
+    }
+
+    /// Codex R26 P2 #4 + R29 P2 #5: Bounded non-blocking polling variant of `acquire` using
+    /// `try_lock`, checking `deadline` BOTH before and after lock acquisition AND bounding the
+    /// `spawn_blocking` join itself with `tokio::time::timeout` so blocking-pool saturation NEVER
+    /// causes `try_acquire_bounded` to exceed `max_wait`!
+    async fn try_acquire_bounded(
+        path: Option<std::path::PathBuf>,
+        exclusive: bool,
+        max_wait: Duration,
+    ) -> Result<Option<Self>> {
+        let Some(p) = path else {
+            return Ok(None);
+        };
+        if max_wait.is_zero() {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + max_wait;
+        let handle = tokio::task::spawn_blocking(move || -> Result<Option<Self>> {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let state_path = Self::state_path_for(&p);
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&p)
+                .with_context(|| format!("Falha ao abrir lock IPC de GPU em {}", p.display()))?;
+            loop {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let res = if exclusive {
+                    file.try_lock()
+                } else {
+                    file.try_lock_shared()
+                };
+                match res {
+                    Ok(()) => {
+                        if Instant::now() >= deadline {
+                            let _ = file.unlock();
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(Duration::from_millis(15).min(rem));
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => {
+                        return Err(e).with_context(|| {
+                            format!("Falha ao adquirir lock IPC de GPU em {}", p.display())
+                        });
+                    }
+                }
+            }
+            let (
+                observed_lane,
+                observed_managed_pid,
+                observed_startup_pending_owner_pid,
+                observed_startup_pending_bin_name,
+                observed_unresolved_ollama_origins,
+                observed_state_revision,
+                observed_state_nonce,
+                observed_state_chain_id,
+                observed_ollama_origin_generations,
+                observed_owned_ollama_models,
+                observed_last_magnitude_used_unix_secs,
+                observed_last_magnitude_origin,
+                observed_last_magnitude_model,
+                observed_unresolved_magnitude_origins,
+                observed_has_state_file,
+            ) = Self::read_state_strict(&state_path, &mut file)?;
+            if Instant::now() >= deadline {
+                let _ = file.unlock();
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                file,
+                state_path,
+                observed_lane,
+                observed_managed_pid,
+                observed_startup_pending_owner_pid,
+                observed_startup_pending_bin_name,
+                observed_unresolved_ollama_origins,
+                observed_state_revision,
+                observed_state_nonce,
+                observed_state_chain_id,
+                observed_ollama_origin_generations,
+                observed_owned_ollama_models,
+                observed_last_magnitude_used_unix_secs,
+                observed_last_magnitude_origin,
+                observed_last_magnitude_model,
+                observed_unresolved_magnitude_origins,
+                observed_has_state_file,
+            }))
+        });
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(anyhow!("Task de lock IPC bounded de GPU falhou: {join_err}")),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -931,6 +1378,9 @@ pub struct LocalEngineManager {
     /// managed llama-server lifecycle, Arena, and AutoResearch.
     residency_lock: Arc<RwLock<ResidencyState>>,
     in_flight: Arc<AtomicUsize>,
+    /// Tracks ONLY active local Magnitude inference turns (incremented after endpoint classification
+    /// and residency-guard acquisition) so unrelated remote/Ollama requests never spoof Magnitude warmth!
+    magnitude_in_flight: Arc<AtomicUsize>,
     /// H-05 + H4: Operator-configured minimum free host RAM floor (`routing.min_free_ram_mb`), preserved
     /// across managed cold starts, direct inference, standalone MCP reloads, and Arena warmups!
     configured_min_free_ram_mb: Arc<AtomicU64>,
@@ -963,6 +1413,9 @@ pub struct LocalEngineManager {
     /// exercise production default-candidate anonymous fallback rejection in tests hermetically!
     #[cfg(test)]
     test_extra_anon_candidates: Vec<(String, String)>,
+    /// Codex R29 P1 #1: Optional test hook simulating `magnitude models stop` failure/success.
+    #[cfg(test)]
+    test_magnitude_stop_override: Option<bool>,
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -1113,6 +1566,12 @@ impl LocalEngineManager {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_magnitude_stop_override(mut self, ok: bool) -> Self {
+        self.test_magnitude_stop_override = Some(ok);
+        self
+    }
+
     fn new_with_overrides(
         cfg: &LocalEngineConfig,
         vram_override_mb: Option<u64>,
@@ -1122,16 +1581,16 @@ impl LocalEngineManager {
     ) -> Self {
         // H-07: Disable HTTP redirects on BOTH remote and loopback clients so a consented HTTPS
         // destination can NEVER redirect inference prompts or source code to an unconsented host!
-        // R5-MAG (wo_e720ca6808 / wo_c507a2a042): Allow up to 230s on HTTP transport so Magnitude's
-        // 36.8 GB MoE cold-load + first prefill never hit the 210s step-1 cap prematurely.
-        // Callers with tighter budgets still enforce stricter `tokio::time::timeout`.
+        // R5-MAG + Cold-Load Fix: Allow up to 390s on HTTP transport so Magnitude's 20-37 GB MoE
+        // cold weight import (~220s) + first SSD-streaming prefill (~69s) never hit reqwest's timeout
+        // prematurely before the worker's 360s cold Step-1 budget. Callers enforce tighter `tokio::time::timeout`.
         let client = Client::builder()
-            .timeout(Duration::from_secs(310))
+            .timeout(Duration::from_secs(390))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         let loopback_client = Client::builder()
-            .timeout(Duration::from_secs(310))
+            .timeout(Duration::from_secs(390))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -1160,18 +1619,29 @@ impl LocalEngineManager {
                 unresolved_ollama_origins: std::collections::HashSet::new(),
                 last_reconciled_at: None,
                 last_magnitude_model: None,
+                last_magnitude_pending_model: None,
+                last_magnitude_origin: None,
+                unresolved_magnitude_origins: std::collections::BTreeSet::new(),
+                retained_magnitude_origin_unpersisted: false,
                 magnitude_confirmed_resident: false,
                 last_magnitude_confirmed_at: None,
+                last_magnitude_instance_id: None,
                 ownership_epoch: 1,
                 last_synced_ipc_revision: 0,
+                max_observed_ipc_revision_by_chain: std::collections::BTreeMap::new(),
                 last_synced_ipc_nonce: None,
                 last_synced_ipc_chain_id: None,
                 ipc_state_lost: false,
                 has_synced_ipc: false,
                 retained_origins_unpersisted: false,
                 synced_origin_generations: std::collections::BTreeMap::new(),
+                last_observed_managed_pid: None,
+                last_observed_startup_pending_owner_pid: None,
+                last_observed_startup_pending_bin_name: None,
+                retained_managed_owner_unpersisted: false,
             })),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            magnitude_in_flight: Arc::new(AtomicUsize::new(0)),
             configured_min_free_ram_mb: Arc::new(AtomicU64::new(min_free_ram_mb)),
             min_free_ram_policy_epoch: Arc::new(AtomicU64::new(0)),
             vram_override_mb,
@@ -1190,6 +1660,8 @@ impl LocalEngineManager {
             test_force_default_magnitude_spawn_eligible: false,
             #[cfg(test)]
             test_extra_anon_candidates: Vec::new(),
+            #[cfg(test)]
+            test_magnitude_stop_override: None,
         }
     }
 
@@ -1217,21 +1689,695 @@ impl LocalEngineManager {
             .unwrap_or(false)
     }
 
-    /// Returns true when Magnitude currently holds the active GPU lane and served a turn within `within_secs`,
-    /// OR currently has an in-flight turn (including Step 1 cold-load before `last_used` refreshes).
-    /// Used by background Ollama helpers to avoid evicting a warm 36 GB Magnitude coder model from VRAM+RAM.
-    pub async fn is_magnitude_warm(&self, within_secs: u64) -> bool {
-        let lane = self.residency_lock.read().await.active_lane;
-        if lane != ActiveGpuLane::Magnitude {
+    /// Returns true ONLY when THIS process has confirmed a live Magnitude turn for `want_model`
+    /// within `within_secs` AND the cross-process IPC state file still shows continuous un-evicted
+    /// Magnitude residency (same revision, nonce, chain_id, and active warm timestamp).
+    /// Conservatively returns `false` across restarts, model switches, sibling evictions, or if
+    /// `residency_lock` cannot be acquired within 2s (Codex R27 P2 #5) so cold-load SLA is never undercut!
+    pub async fn is_magnitude_confirmed_warm_locally(
+        &self,
+        want_model: &str,
+        within_secs: u64,
+    ) -> bool {
+        let Ok(r) = tokio::time::timeout(Duration::from_secs(2), self.residency_lock.read()).await
+        else {
+            return false;
+        };
+        let same_model = r
+            .last_magnitude_model
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case(want_model.trim()))
+            .unwrap_or(false);
+        if r.active_lane != ActiveGpuLane::Magnitude
+            || !r.magnitude_confirmed_resident
+            || !same_model
+        {
             return false;
         }
-        if self.in_flight.load(Ordering::SeqCst) > 0 {
+        let local_fresh = r
+            .last_magnitude_confirmed_at
+            .map(|t| t.elapsed() < Duration::from_secs(within_secs))
+            .unwrap_or(false);
+        if !local_fresh {
+            return false;
+        }
+        if let Some(ref lock_path) = self.ipc_lock_path {
+            let state_path = CrossProcessGpuLock::state_path_for(lock_path);
+            let Ok(raw) = std::fs::read_to_string(&state_path) else {
+                return false;
+            };
+            let Ok(rec) = serde_json::from_str::<GpuIpcStateRecord>(&raw) else {
+                return false;
+            };
+            let ipc_warm_fresh = rec
+                .last_magnitude_used_unix_secs
+                .filter(|&ts| ts > 0)
+                .map(|ts| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    now >= ts && now.saturating_sub(ts) < within_secs
+                })
+                .unwrap_or(false);
+            if rec.version != 2
+                || !rec.lane.eq_ignore_ascii_case("magnitude")
+                || rec.state_revision != r.last_synced_ipc_revision
+                || rec.state_nonce.is_none()
+                || rec.state_nonce != r.last_synced_ipc_nonce
+                || rec.state_chain_id.is_none()
+                || rec.state_chain_id != r.last_synced_ipc_chain_id
+                || !ipc_warm_fresh
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn magnitude_origin_from_endpoint(endpoint: &str) -> Option<String> {
+        let u = LocalEngineConfig::parse_http_endpoint_url(endpoint).ok()?;
+        let host = u.host_str()?;
+        Some(match u.port() {
+            Some(p) => format!("{}://{host}:{p}", u.scheme()),
+            None => format!("{}://{host}", u.scheme()),
+        })
+    }
+
+    /// Codex R27 P1 #2 + R28 P1 #2/#3 + R30 P1 #1/#2:
+    /// Phase 1 (BEFORE stop): Clears local warm confirmation + IPC warm timestamp/model while
+    /// RETAINING `ActiveGpuLane::Magnitude` + `last_magnitude_origin` in IPC so if eviction FAILS,
+    /// warm confirmation is already cleared AND the next manager STILL sees Magnitude as needing
+    /// eviction (NEVER falsely publishing `ActiveGpuLane::None` before stop succeeds!).
+    /// Codex R33 P1 #1/#2/#3: Single shared predicate deciding whether Magnitude had prior GPU
+    /// residency (across local lane, authoritative IPC lane, confirmation, or retained custom origin).
+    fn was_magnitude_previously_active(
+        w: &ResidencyState,
+        ipc_lane_before: ActiveGpuLane,
+        ipc_opt: Option<&CrossProcessGpuLock>,
+    ) -> bool {
+        w.active_lane == ActiveGpuLane::Magnitude
+            || ipc_lane_before == ActiveGpuLane::Magnitude
+            || w.magnitude_confirmed_resident
+            || w.last_magnitude_origin.is_some()
+            || !w.unresolved_magnitude_origins.is_empty()
+            || ipc_opt.is_some_and(|lk| !lk.observed_unresolved_magnitude_origins.is_empty())
+    }
+
+    /// Codex R33 P1 #2 + R34 P1 #1 + R35 P1 #1/#2: Immediately re-anchors BOTH retained Magnitude
+    /// origins (preserving the UNION of local + IPC-observed Magnitude origins!) AND retained
+    /// unresolved Ollama origins whenever the IPC state file disappeared, reset, or rolled back,
+    /// BEFORE any eviction or lane admission can fail midway or proceed without probing every origin!
+    fn reanchor_retained_magnitude_origin_if_ipc_lost(
+        w: &mut ResidencyState,
+        ipc_opt: Option<&mut CrossProcessGpuLock>,
+    ) -> Result<()> {
+        if let Some(lk) = ipc_opt {
+            let needs_mag_reanchor = (!lk.observed_has_state_file
+                || w.retained_magnitude_origin_unpersisted)
+                && (!w.unresolved_magnitude_origins.is_empty()
+                    || w.last_magnitude_origin.is_some()
+                    || w.active_lane == ActiveGpuLane::Magnitude);
+            let needs_ollama_reanchor = w.retained_origins_unpersisted
+                && (!w.unresolved_ollama_origins.is_empty()
+                    || w.last_known_ollama_origin.is_some());
+            let needs_managed_reanchor = w.retained_managed_owner_unpersisted
+                && (w.last_observed_managed_pid.is_some()
+                    || w.last_observed_startup_pending_owner_pid.is_some());
+            if needs_mag_reanchor || needs_ollama_reanchor || needs_managed_reanchor {
+                let prev_hwm = w
+                    .max_observed_ipc_revision_by_chain
+                    .get(&lk.observed_state_chain_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(w.last_synced_ipc_revision);
+                lk.observed_state_revision = lk.observed_state_revision.max(prev_hwm);
+                if let Some(ref last_o) = w.last_known_ollama_origin {
+                    w.unresolved_ollama_origins.insert(last_o.clone());
+                }
+                lk.set_unresolved_ollama_origins(&w.unresolved_ollama_origins);
+                lk.set_owned_ollama_models(&w.owned_ollama_models);
+                let effective_managed_pid = if w.retained_managed_owner_unpersisted {
+                    w.last_observed_managed_pid
+                        .filter(|pid| is_os_pid_alive(*pid))
+                        .or_else(|| lk.observed_managed_pid.filter(|pid| is_os_pid_alive(*pid)))
+                } else {
+                    lk.observed_managed_pid
+                        .filter(|pid| is_os_pid_alive(*pid))
+                        .or_else(|| w.last_observed_managed_pid.filter(|pid| is_os_pid_alive(*pid)))
+                };
+                let (effective_pending_pid, effective_pending_bin) =
+                    if w.retained_managed_owner_unpersisted
+                        && w.last_observed_startup_pending_owner_pid.is_some()
+                    {
+                        (
+                            w.last_observed_startup_pending_owner_pid,
+                            w.last_observed_startup_pending_bin_name.clone(),
+                        )
+                    } else if lk.observed_startup_pending_owner_pid.is_some() {
+                        (
+                            lk.observed_startup_pending_owner_pid,
+                            lk.observed_startup_pending_bin_name.clone(),
+                        )
+                    } else {
+                        (
+                            w.last_observed_startup_pending_owner_pid,
+                            w.last_observed_startup_pending_bin_name.clone(),
+                        )
+                    };
+                if needs_mag_reanchor {
+                    if let Some(ref local_orig) = w.last_magnitude_origin {
+                        w.unresolved_magnitude_origins.insert(local_orig.clone());
+                    }
+                    if lk.observed_lane == ActiveGpuLane::Magnitude {
+                        if let Some(ref obs_orig) = lk.observed_last_magnitude_origin {
+                            w.unresolved_magnitude_origins.insert(obs_orig.clone());
+                        }
+                    }
+                    for o in &lk.observed_unresolved_magnitude_origins {
+                        w.unresolved_magnitude_origins.insert(o.clone());
+                    }
+                    if w.unresolved_magnitude_origins.is_empty() {
+                        w.unresolved_magnitude_origins
+                            .insert("http://127.0.0.1:10100".to_string());
+                    }
+                    let primary_orig = w
+                        .last_magnitude_origin
+                        .clone()
+                        .or_else(|| w.unresolved_magnitude_origins.iter().next().cloned())
+                        .unwrap_or_else(|| "http://127.0.0.1:10100".to_string());
+                    w.last_magnitude_origin = Some(primary_orig.clone());
+                    w.active_lane = ActiveGpuLane::Magnitude;
+                    lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
+                    lk.set_last_magnitude_origin(Some(primary_orig));
+                    lk.set_last_magnitude_model(None);
+                    lk.set_last_magnitude_used_unix_secs(None);
+                    lk.write_state_with_pending(
+                        ActiveGpuLane::Magnitude,
+                        effective_managed_pid,
+                        effective_pending_pid,
+                        effective_pending_bin,
+                    )
+                    .context(
+                        "Falha ao re-ancorar origem(ns) Magnitude retida(s) após perda/rollback do arquivo IPC",
+                    )?;
+                    w.retained_magnitude_origin_unpersisted = false;
+                    commit_ipc_sync(w, lk);
+                } else {
+                    let target_lane = if effective_managed_pid.is_some()
+                        && lk.observed_lane == ActiveGpuLane::None
+                    {
+                        ActiveGpuLane::ManagedLlama
+                    } else {
+                        lk.observed_lane
+                    };
+                    lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
+                    lk.write_state_with_pending(
+                        target_lane,
+                        effective_managed_pid,
+                        effective_pending_pid,
+                        effective_pending_bin,
+                    )
+                    .context(
+                        "Falha ao re-ancorar estado retido (Ollama/llama-server) após perda/rollback do arquivo IPC",
+                    )?;
+                    commit_ipc_sync(w, lk);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Codex R32 P1 #1/#2 + R35 P1 #1: Collects EVERY distinct Magnitude origin that may currently
+    /// hold VRAM (union of local `unresolved_magnitude_origins`, IPC `observed_unresolved_magnitude_origins`,
+    /// IPC `observed_last_magnitude_origin`, local `last_magnitude_origin`, or legacy `:10100`
+    /// fallback when Magnitude was active without an explicit origin), optionally excluding the
+    /// target Magnitude origin when staying on Magnitude.
+    fn resolve_all_previous_magnitude_origins(
+        w: &ResidencyState,
+        ipc_opt: Option<&CrossProcessGpuLock>,
+        exclude_origin: Option<&str>,
+    ) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = w.unresolved_magnitude_origins.clone();
+        if let Some(lk) = ipc_opt {
+            for o in &lk.observed_unresolved_magnitude_origins {
+                set.insert(o.clone());
+            }
+            if let Some(ref o) = lk.observed_last_magnitude_origin {
+                set.insert(o.clone());
+            }
+        }
+        if let Some(ref o) = w.last_magnitude_origin {
+            set.insert(o.clone());
+        }
+        if set.is_empty() {
+            let was_mag = w.active_lane == ActiveGpuLane::Magnitude
+                || ipc_opt.is_some_and(|lk| lk.observed_lane == ActiveGpuLane::Magnitude);
+            if was_mag {
+                set.insert("http://127.0.0.1:10100".to_string());
+            }
+        }
+        if let Some(ex) = exclude_origin {
+            set.remove(ex);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Codex R35 P1 #1: Evicts EVERY unresolved/previous Magnitude origin cleanly in two phases,
+    /// persisting progress after each confirmed stop so partial failure NEVER drops an un-evicted
+    /// origin!
+    async fn evict_all_magnitude_origins_verified(
+        &self,
+        cfg: &LocalEngineConfig,
+        w: &mut ResidencyState,
+        mut ipc_opt: Option<&mut CrossProcessGpuLock>,
+        exclude_origin: Option<&str>,
+    ) -> Result<()> {
+        let origins_to_evict =
+            Self::resolve_all_previous_magnitude_origins(w, ipc_opt.as_deref(), exclude_origin);
+        if origins_to_evict.is_empty() {
+            if exclude_origin.is_none() {
+                Self::mark_magnitude_evicted_after_stop(w, ipc_opt)?;
+            }
+            return Ok(());
+        }
+        for o in &origins_to_evict {
+            w.unresolved_magnitude_origins.insert(o.clone());
+        }
+        Self::clear_magnitude_residency_before_stop(w, ipc_opt.as_deref_mut())?;
+        for orig in &origins_to_evict {
+            self.stop_magnitude_active_model_verified(cfg, Some(orig.as_str()))
+                .await?;
+            w.unresolved_magnitude_origins.remove(orig);
+            // Codex R44 P2 #6: NEVER stamp the new `exclude_origin` into memory or IPC BEFORE
+            // admission (foreign llama guard + Ollama eviction) finishes! Keep only actually
+            // remaining un-evicted origins here.
+            if w.last_magnitude_origin.as_deref() == Some(orig.as_str()) {
+                w.last_magnitude_origin = w.unresolved_magnitude_origins.iter().next().cloned();
+            }
+            if !w.unresolved_magnitude_origins.is_empty() {
+                if let Some(ref mut lk) = ipc_opt {
+                    lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
+                    lk.set_last_magnitude_origin(w.last_magnitude_origin.clone());
+                    lk.persist_current_state()
+                        .context("Falha ao atualizar lista IPC de origens Magnitude restantes")?;
+                    commit_ipc_sync(w, lk);
+                }
+            }
+        }
+        if w.unresolved_magnitude_origins.is_empty() {
+            Self::mark_magnitude_evicted_after_stop(w, ipc_opt)?;
+        } else if let Some(lk) = ipc_opt {
+            lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
+            lk.set_last_magnitude_origin(w.last_magnitude_origin.clone());
+            lk.persist_current_state()
+                .context("Falha ao limpar origens Magnitude anteriores após troca de origem")?;
+            commit_ipc_sync(w, lk);
+        }
+        Ok(())
+    }
+
+    fn clear_magnitude_residency_before_stop(
+        w: &mut ResidencyState,
+        ipc_opt: Option<&mut CrossProcessGpuLock>,
+    ) -> Result<()> {
+        let all_origins = Self::resolve_all_previous_magnitude_origins(w, ipc_opt.as_deref(), None);
+        for o in &all_origins {
+            w.unresolved_magnitude_origins.insert(o.clone());
+        }
+        let primary_origin = all_origins.first().cloned();
+        if w.active_lane == ActiveGpuLane::Magnitude
+            || w.magnitude_confirmed_resident
+            || w.last_magnitude_model.is_some()
+            || w.last_magnitude_pending_model.is_some()
+            || w.last_magnitude_confirmed_at.is_some()
+            || w.last_magnitude_instance_id.is_some()
+        {
+            w.last_magnitude_model = None;
+            w.last_magnitude_pending_model = None;
+            w.magnitude_confirmed_resident = false;
+            w.last_magnitude_confirmed_at = None;
+            w.last_magnitude_instance_id = None;
+            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+        }
+        if let Some(lk) = ipc_opt {
+            let had_warm = lk.observed_last_magnitude_used_unix_secs.is_some()
+                || lk.observed_last_magnitude_model.is_some();
+            let prev_unres = lk.observed_unresolved_magnitude_origins.clone();
+            lk.set_last_magnitude_used_unix_secs(None);
+            lk.set_last_magnitude_model(None);
+            lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
+            let unres_changed = lk.observed_unresolved_magnitude_origins != prev_unres;
+            if lk.observed_lane != ActiveGpuLane::Magnitude {
+                if let Some(ref orig) = primary_origin {
+                    lk.set_last_magnitude_origin(Some(orig.clone()));
+                    lk.write_state_preserving_foreign_pending(
+                        ActiveGpuLane::Magnitude,
+                        lk.observed_managed_pid,
+                    )
+                    .context(
+                        "Falha ao re-ancorar origem Magnitude retida no IPC antes da evicção",
+                    )?;
+                    commit_ipc_sync(w, lk);
+                }
+            } else if had_warm || unres_changed {
+                lk.persist_current_state()
+                    .context("Falha ao limpar confirmação warm IPC do Magnitude antes de descarregar modelo")?;
+                commit_ipc_sync(w, lk);
+            }
+        }
+        Ok(())
+    }
+
+    /// Codex R30 P1 #1: Phase 2 (ONLY AFTER ALL `stop_magnitude_active_model_verified` calls return `Ok(())`!):
+    /// Clears `last_magnitude_origin` + `unresolved_magnitude_origins` and transitions IPC lane to `None`.
+    fn mark_magnitude_evicted_after_stop(
+        w: &mut ResidencyState,
+        ipc_opt: Option<&mut CrossProcessGpuLock>,
+    ) -> Result<()> {
+        w.last_magnitude_origin = None;
+        w.last_magnitude_pending_model = None;
+        w.unresolved_magnitude_origins.clear();
+        w.retained_magnitude_origin_unpersisted = false;
+        if w.active_lane == ActiveGpuLane::Magnitude {
+            w.active_lane = ActiveGpuLane::None;
+        }
+        if let Some(lk) = ipc_opt {
+            let had_unres = !lk.observed_unresolved_magnitude_origins.is_empty();
+            lk.set_last_magnitude_origin(None);
+            lk.set_last_magnitude_model(None);
+            lk.set_last_magnitude_used_unix_secs(None);
+            lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
+            if lk.observed_lane == ActiveGpuLane::Magnitude {
+                lk.write_state_preserving_foreign_pending(
+                    ActiveGpuLane::None,
+                    lk.observed_managed_pid,
+                )
+                .context("Falha ao registrar evicção IPC da faixa Magnitude")?;
+                commit_ipc_sync(w, lk);
+            } else if had_unres {
+                lk.persist_current_state()
+                    .context("Falha ao limpar origens Magnitude resolvidas no IPC")?;
+                commit_ipc_sync(w, lk);
+            }
+        }
+        Ok(())
+    }
+
+    /// Codex R25 P2 #7 + R26 P2 #4: Clears confirmed Magnitude warm residency (both in-memory and
+    /// best-effort in the cross-process IPC record within a strict bounded deadline so startup and
+    /// execution deadlines are NEVER delayed by an external process holding the IPC lock!).
+    async fn invalidate_magnitude_residency_bounded(
+        &self,
+        expected_epoch: Option<u64>,
+        max_wait: Duration,
+    ) {
+        let deadline = Instant::now() + max_wait;
+        let Ok(mut w) = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.residency_lock.write(),
+        )
+        .await
+        else {
+            return;
+        };
+        if let Some(exp) = expected_epoch {
+            if w.ownership_epoch != exp {
+                return;
+            }
+        }
+        let had_state = w.magnitude_confirmed_resident
+            || w.last_magnitude_confirmed_at.is_some()
+            || w.last_magnitude_instance_id.is_some()
+            || w.last_magnitude_model.is_some()
+            || w.last_magnitude_pending_model.is_some();
+        if had_state {
+            w.magnitude_confirmed_resident = false;
+            w.last_magnitude_confirmed_at = None;
+            w.last_magnitude_instance_id = None;
+            w.last_magnitude_model = None;
+            w.last_magnitude_pending_model = None;
+            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+        }
+        if w.active_lane == ActiveGpuLane::Magnitude {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                if let Ok(Some(mut ipc_excl)) =
+                    CrossProcessGpuLock::try_acquire_bounded(self.ipc_lock_path.clone(), true, rem)
+                        .await
+                {
+                    if ipc_excl.observed_lane == ActiveGpuLane::Magnitude
+                        && ipc_excl.observed_state_revision == w.last_synced_ipc_revision
+                        && ipc_excl.observed_state_nonce == w.last_synced_ipc_nonce
+                        && ipc_excl.observed_state_chain_id == w.last_synced_ipc_chain_id
+                        && ipc_excl.observed_last_magnitude_used_unix_secs.is_some()
+                    {
+                        ipc_excl.set_last_magnitude_used_unix_secs(None);
+                        if ipc_excl.persist_current_state().is_ok() {
+                            commit_ipc_sync(&mut w, &ipc_excl);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Codex R45 P2 #8 + R46 P2 #6 + R47 P2 #6: Performs validation, invalidation, and provisional
+    /// origin rollback under ONE single `residency_lock.write()` acquisition. Requires non-empty
+    /// exact `expected_model_key`, exact `w.ownership_epoch == expected_epoch`, matching local
+    /// origin/pending state, AND matching authoritative IPC `(rev, nonce, chain_id, origin)` before
+    /// performing ANY mutation! Returns completely unchanged on ANY mismatch or IPC timeout!
+    async fn rollback_provisional_magnitude_origin_bounded(
+        &self,
+        expected_epoch: u64,
+        expected_ipc_rev: u64,
+        expected_ipc_nonce: Option<String>,
+        expected_ipc_chain_id: Option<String>,
+        expected_model_key: &str,
+        provisional_origin: Option<String>,
+        max_wait: Duration,
+    ) {
+        let model_key = expected_model_key.trim();
+        if model_key.is_empty() {
+            return;
+        }
+        let Some(orig) = provisional_origin else {
+            return;
+        };
+        let deadline = Instant::now() + max_wait;
+        let Ok(mut w) = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.residency_lock.write(),
+        )
+        .await
+        else {
+            return;
+        };
+        let local_matches = w.ownership_epoch == expected_epoch
+            && w.active_lane == ActiveGpuLane::Magnitude
+            && !w.magnitude_confirmed_resident
+            && w.last_magnitude_pending_model
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(model_key))
+            && w.last_magnitude_origin.as_deref() == Some(orig.as_str())
+            && !w.unresolved_magnitude_origins.contains(&orig)
+            && w.unresolved_magnitude_origins.is_empty();
+        if !local_matches {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        let ipc_opt = if self.ipc_lock_path.is_some() {
+            match CrossProcessGpuLock::try_acquire_bounded(self.ipc_lock_path.clone(), true, rem)
+                .await
+            {
+                Ok(Some(lk)) => Some(lk),
+                // Codex R47 P2 #6: IPC is configured but could not be acquired -> return completely
+                // unchanged without mutating local pending/confirmed state or advancing epoch!
+                _ => return,
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref lk) = ipc_opt {
+            let ipc_identity_matches = lk.observed_lane == ActiveGpuLane::Magnitude
+                && lk.observed_state_revision == expected_ipc_rev
+                && lk.observed_state_nonce == expected_ipc_nonce
+                && lk.observed_state_chain_id == expected_ipc_chain_id
+                && lk.observed_last_magnitude_origin.as_deref() == Some(orig.as_str())
+                && lk.observed_unresolved_magnitude_origins.is_empty();
+            if !ipc_identity_matches {
+                return;
+            }
+        }
+
+        if let Some(mut lk) = ipc_opt {
+            lk.set_last_magnitude_origin(None);
+            lk.set_last_magnitude_model(None);
+            lk.set_last_magnitude_used_unix_secs(None);
+            let preserved_pid = lk.observed_managed_pid;
+            if lk
+                .write_state_preserving_foreign_pending(ActiveGpuLane::None, preserved_pid)
+                .is_ok()
+            {
+                w.magnitude_confirmed_resident = false;
+                w.last_magnitude_confirmed_at = None;
+                w.last_magnitude_instance_id = None;
+                w.last_magnitude_model = None;
+                w.last_magnitude_pending_model = None;
+                w.last_magnitude_origin = None;
+                w.active_lane = ActiveGpuLane::None;
+                w.last_reconciled_at = None;
+                w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                commit_ipc_sync(&mut w, &lk);
+            }
+        } else {
+            w.magnitude_confirmed_resident = false;
+            w.last_magnitude_confirmed_at = None;
+            w.last_magnitude_instance_id = None;
+            w.last_magnitude_model = None;
+            w.last_magnitude_pending_model = None;
+            w.last_magnitude_origin = None;
+            w.active_lane = ActiveGpuLane::None;
+            w.last_reconciled_at = None;
+            w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Codex R25 P2 #7 + R26 P2 #3/#4 + R27 P2 #5: Bounded end-to-end warm-residency check (5s cap
+    /// across EVERY lock read, `/health` probe, post-probe revalidation, and invalidation — returns
+    /// conservative `false` on timeout so callers NEVER block indefinitely behind a held IPC lock!):
+    /// 1. Checks local + IPC residency + snapshots `(ownership_epoch, last_magnitude_instance_id)`.
+    /// 2. Probes live Magnitude `/health` to verify the EXACT same Magnitude daemon boot instance (`id:pid`).
+    /// 3. Revalidates `ownership_epoch` + authoritative IPC identity AFTER `/health` returns.
+    pub async fn is_magnitude_confirmed_warm_for_endpoint(
+        &self,
+        endpoint: &str,
+        want_model: &str,
+        within_secs: u64,
+    ) -> bool {
+        let op_deadline = Instant::now() + Duration::from_secs(5);
+        let rem = || op_deadline.saturating_duration_since(Instant::now());
+        if !tokio::time::timeout(
+            rem(),
+            self.is_magnitude_confirmed_warm_locally(want_model, within_secs),
+        )
+        .await
+        .unwrap_or(false)
+        {
+            return false;
+        }
+        let Ok(r) = tokio::time::timeout(rem(), self.residency_lock.read()).await else {
+            return false;
+        };
+        let (epoch_before, expected_instance_id, active_mag_origin) = (
+            r.ownership_epoch,
+            r.last_magnitude_instance_id.clone(),
+            r.last_magnitude_origin.clone(),
+        );
+        drop(r);
+        let Some(origin) = Self::magnitude_origin_from_endpoint(endpoint) else {
+            return false;
+        };
+        // Codex R44 P2 #7: Probing a DIFFERENT Magnitude endpoint/origin for the same model MUST
+        // NOT probe-invalidate the healthy active origin's residency or shared IPC warm timestamp!
+        if active_mag_origin.as_deref() != Some(origin.as_str()) {
+            return false;
+        }
+        let probe_budget = rem().min(Duration::from_secs(4));
+        if probe_budget.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(probe_budget, self.probe_magnitude_health_instance(&origin)).await
+        {
+            Ok((MagnitudeHealthProbe::ConfirmedOffline, _)) => {
+                let inv_budget = rem().min(Duration::from_secs(1));
+                if !inv_budget.is_zero() {
+                    self.invalidate_magnitude_residency_bounded(Some(epoch_before), inv_budget)
+                        .await;
+                }
+                false
+            }
+            Ok((MagnitudeHealthProbe::Ready, live_id)) => {
+                match (expected_instance_id.as_deref(), live_id.as_deref()) {
+                    (Some(exp), Some(cur)) if exp == cur => {
+                        let Ok(r) = tokio::time::timeout(rem(), self.residency_lock.read()).await
+                        else {
+                            return false;
+                        };
+                        let epoch_unchanged = r.ownership_epoch == epoch_before
+                            && r.last_magnitude_instance_id.as_deref() == Some(exp);
+                        drop(r);
+                        epoch_unchanged
+                            && tokio::time::timeout(
+                                rem(),
+                                self.is_magnitude_confirmed_warm_locally(want_model, within_secs),
+                            )
+                            .await
+                            .unwrap_or(false)
+                    }
+                    (Some(_), _) => {
+                        let inv_budget = rem().min(Duration::from_secs(1));
+                        if !inv_budget.is_zero() {
+                            self.invalidate_magnitude_residency_bounded(
+                                Some(epoch_before),
+                                inv_budget,
+                            )
+                            .await;
+                        }
+                        false
+                    }
+                    (None, _) => false,
+                }
+            }
+            Ok((MagnitudeHealthProbe::Error, _)) | Err(_) => false,
+        }
+    }
+
+    /// Returns true when Magnitude currently has an active local inference turn in flight OR
+    /// holds the authoritative GPU lane within `within_secs` (consulting cross-process IPC state
+    /// FIRST when `ipc_lock_path` is configured so a sibling switching to Ollama IMMEDIATELY clears
+    /// stale warm state — even while this manager has an unrelated remote/Ollama request in flight!).
+    pub async fn is_magnitude_warm(&self, within_secs: u64) -> bool {
+        if self.magnitude_in_flight.load(Ordering::SeqCst) > 0 {
             return true;
         }
-        let g = self.inner.read().await;
-        g.last_used
-            .map(|t| t.elapsed() < Duration::from_secs(within_secs))
-            .unwrap_or(false)
+        if let Some(ref lock_path) = self.ipc_lock_path {
+            let state_path = CrossProcessGpuLock::state_path_for(lock_path);
+            if let Ok(raw) = std::fs::read_to_string(&state_path) {
+                if let Ok(rec) = serde_json::from_str::<GpuIpcStateRecord>(&raw) {
+                    if rec.version == 2 {
+                        if !rec.lane.eq_ignore_ascii_case("magnitude") {
+                            return false;
+                        }
+                        if let Some(ts) = rec.last_magnitude_used_unix_secs.filter(|&v| v > 0) {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            return now >= ts && now.saturating_sub(ts) < within_secs;
+                        }
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
+        // In-process-only fallback when no cross-process IPC lock is configured (e.g. unit tests).
+        let lane = self.residency_lock.read().await.active_lane;
+        if lane == ActiveGpuLane::Magnitude {
+            let g = self.inner.read().await;
+            if g.last_used
+                .map(|t| t.elapsed() < Duration::from_secs(within_secs))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Keep loaded Magnitude MoE weights warm for 6h so 5-second background Ollama helpers
@@ -1704,11 +2850,17 @@ impl LocalEngineManager {
         if want_model.is_empty() {
             return false;
         }
-        // R7: Report Magnitude resident ONLY when this coordinator actually holds the warm Magnitude
-        // lane for the exact requested model (cold/lazy or unknown Magnitude still returns `false`).
+        // R7 + Codex R26 P1 #2: Report Magnitude resident ONLY when BOTH local/IPC residency AND
+        // the live Magnitude `/health` boot identity (`id:pid`) match (so an independently restarted
+        // Magnitude daemon NEVER bypasses cold-load RAM admission!).
         if LocalEngineConfig::is_magnitude_endpoint(&norm_ep) {
-            let r = self.residency_lock.read().await;
-            return self.is_magnitude_model_resident_with_guard(&r, want_model).await;
+            return self
+                .is_magnitude_confirmed_warm_for_endpoint(
+                    &norm_ep,
+                    want_model,
+                    Self::MAGNITUDE_WARM_WINDOW_SECS,
+                )
+                .await;
         }
         // Managed llama-server: resident ONLY if managed child is alive and loaded with this exact model.
         if cfg.mode == "managed_llama_server" || LocalEngineConfig::is_llama_server_endpoint(&norm_ep) {
@@ -1874,6 +3026,7 @@ impl LocalEngineManager {
         if let Some(ref lk) = ipc_excl {
             sync_residency_from_authoritative_ipc(residency_w, lk);
         }
+        Self::reanchor_retained_magnitude_origin_if_ipc_lost(residency_w, ipc_excl.as_deref_mut())?;
         let bases = self.ollama_bases_for_eviction(cfg, residency_w);
         let mut total_evicted = 0usize;
         for ollama_base in bases {
@@ -1889,22 +3042,23 @@ impl LocalEngineManager {
                     .externally_owned_ollama_models
                     .iter()
                     .any(|(o, _)| o == &ollama_base);
-            // F-M07 + H3 + C10-M04 + C11-M05: Mark previously active origin unresolved, durably
-            // persist to IPC state (propagating any persistence error!), invalidate ownership,
-            // and advance epoch BEFORE any destructive unload or verification!
+            // F-M07 + H3 + C10-M04 + C11-M05 + C12-M04: Clear local AND persisted ownership for
+            // `ollama_base` atomically BEFORE any destructive unload or verification so a failed
+            // or interrupted eviction NEVER leaves stale ownership on disk for future hydration!
+            residency_w
+                .owned_ollama_models
+                .retain(|(o, _)| o != &ollama_base);
+            residency_w.ownership_epoch = residency_w.ownership_epoch.wrapping_add(1);
             if was_active_or_unresolved {
                 residency_w.unresolved_ollama_origins.insert(ollama_base.clone());
                 if let Some(lk) = ipc_excl.as_deref_mut() {
                     lk.set_unresolved_ollama_origins(&residency_w.unresolved_ollama_origins);
+                    lk.set_owned_ollama_models(&residency_w.owned_ollama_models);
                     lk.bump_ollama_origin_generation(&ollama_base);
                     lk.persist_current_state()?;
                     commit_ipc_sync(residency_w, lk);
                 }
             }
-            residency_w
-                .owned_ollama_models
-                .retain(|(o, _)| o != &ollama_base);
-            residency_w.ownership_epoch = residency_w.ownership_epoch.wrapping_add(1);
             match self
                 .evict_ollama_models_at(&ollama_base, &owned_for_origin, was_active_or_unresolved)
                 .await
@@ -2120,21 +3274,42 @@ impl LocalEngineManager {
             .unwrap_or_else(|_| Stdio::null());
         cmd.stdout(Stdio::null()).stderr(stderr_cfg).kill_on_drop(true);
 
-        // C2-H03 + H-03 + H-04 + F-M01: Acquire exclusive GPU lock, verify NO foreign Equinox process
-        // owns an alive managed llama-server OR left an unresolved interrupted startup-pending marker!
+        // C2-H03 + H-03 + H-04 + F-M01 + Codex R37 P1 #2: Acquire exclusive GPU lock, sync &
+        // re-anchor any retained managed/Magnitude/Ollama state FIRST, then verify NO foreign Equinox
+        // process owns an alive managed llama-server OR left an unresolved interrupted startup-pending marker!
         let mut residency_w = self.residency_lock.write().await;
         let mut ipc_excl = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await?;
-        let ipc_lane_before = ipc_excl
+        if let Some(ref lk) = ipc_excl {
+            sync_residency_from_authoritative_ipc(&mut residency_w, lk);
+        }
+        if let Err(e) = Self::reanchor_retained_magnitude_origin_if_ipc_lost(
+            &mut residency_w,
+            ipc_excl.as_mut(),
+        ) {
+            let mut st = self.inner.write().await;
+            st.status = "idle_unloaded".to_string();
+            st.last_error = Some(e.to_string());
+            return Err(e);
+        }
+        let ipc_managed_pid_before = ipc_excl
             .as_ref()
-            .map(|lk| lk.observed_lane)
-            .unwrap_or(ActiveGpuLane::None);
-        let ipc_managed_pid_before = ipc_excl.as_ref().and_then(|lk| lk.observed_managed_pid);
+            .and_then(|lk| lk.observed_managed_pid)
+            .or(residency_w.last_observed_managed_pid);
         let ipc_pending_before = ipc_excl
             .as_ref()
-            .and_then(|lk| lk.observed_startup_pending_owner_pid);
-        let ipc_pending_bin_before = ipc_excl
+            .and_then(|lk| lk.observed_startup_pending_owner_pid)
+            .or(residency_w.last_observed_startup_pending_owner_pid);
+        let ipc_pending_bin_before = if ipc_excl
             .as_ref()
-            .and_then(|lk| lk.observed_startup_pending_bin_name.clone());
+            .and_then(|lk| lk.observed_startup_pending_owner_pid)
+            .is_some()
+        {
+            ipc_excl
+                .as_ref()
+                .and_then(|lk| lk.observed_startup_pending_bin_name.clone())
+        } else {
+            residency_w.last_observed_startup_pending_bin_name.clone()
+        };
         if let Err(e) = self.guard_foreign_managed_owner_with_pending(
             ipc_managed_pid_before,
             ipc_pending_before,
@@ -2148,10 +3323,37 @@ impl LocalEngineManager {
             return Err(e);
         }
         let needs_mutual_exclusion = self.effective_vram_mb().map(|v| v <= 17_408).unwrap_or(true);
-        if let Some(ref lk) = ipc_excl {
-            sync_residency_from_authoritative_ipc(&mut residency_w, lk);
-        }
+        let mut ipc_lane_before = ipc_excl
+            .as_ref()
+            .map(|lk| lk.observed_lane)
+            .unwrap_or(ActiveGpuLane::None);
         if needs_mutual_exclusion {
+            // Codex R28 P1 #3 + R33 P1 #1 + R35 P1 #1: Evict ALL resident/unresolved Magnitude
+            // origins BEFORE spawning managed `llama-server` on <=16 GB GPUs!
+            let mag_was_active = Self::was_magnitude_previously_active(
+                &residency_w,
+                ipc_lane_before,
+                ipc_excl.as_ref(),
+            );
+            if mag_was_active {
+                if let Err(e) = self
+                    .evict_all_magnitude_origins_verified(
+                        cfg,
+                        &mut residency_w,
+                        ipc_excl.as_mut(),
+                        None,
+                    )
+                    .await
+                {
+                    let mut st = self.inner.write().await;
+                    st.status = "idle_unloaded".to_string();
+                    st.last_error = Some(e.to_string());
+                    return Err(e);
+                }
+                if ipc_lane_before == ActiveGpuLane::Magnitude {
+                    ipc_lane_before = ActiveGpuLane::None;
+                }
+            }
             if let Err(e) = self
                 .evict_and_reconcile_owned_ollama_with_ipc(cfg, &mut residency_w, ipc_excl.as_mut())
                 .await
@@ -2422,6 +3624,7 @@ impl LocalEngineManager {
             }
             if let Some(ref mut lk) = ipc_excl {
                 sync_residency_from_authoritative_ipc(&mut w, lk);
+                Self::reanchor_retained_magnitude_origin_if_ipc_lost(&mut w, Some(lk))?;
                 let foreign_alive = lk
                     .observed_managed_pid
                     .filter(|pid| Some(*pid) != stopped_live_pid && is_os_pid_alive(*pid));
@@ -2431,6 +3634,7 @@ impl LocalEngineManager {
                     lk.observed_lane
                 };
                 lk.set_unresolved_ollama_origins(&w.unresolved_ollama_origins);
+                lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
                 lk.write_state_preserving_foreign_pending(next_lane, foreign_alive)?;
                 commit_ipc_sync(&mut w, lk);
             }
@@ -2450,6 +3654,7 @@ impl LocalEngineManager {
             }
             if let Some(ref mut lk) = ipc_excl {
                 sync_residency_from_authoritative_ipc(&mut w, lk);
+                Self::reanchor_retained_magnitude_origin_if_ipc_lost(&mut w, Some(lk))?;
                 let foreign_alive = lk
                     .observed_managed_pid
                     .filter(|pid| Some(*pid) != stopped_live_pid && is_os_pid_alive(*pid));
@@ -2459,6 +3664,7 @@ impl LocalEngineManager {
                     lk.observed_lane
                 };
                 lk.set_unresolved_ollama_origins(&w.unresolved_ollama_origins);
+                lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
                 lk.write_state_preserving_foreign_pending(next_lane, foreign_alive)?;
                 commit_ipc_sync(&mut w, lk);
             }
@@ -2572,7 +3778,27 @@ impl LocalEngineManager {
         p.is_empty() || p == "/inference/v1"
     }
 
-    async fn probe_magnitude_health(&self, base: &str) -> MagnitudeHealthProbe {
+    fn parse_magnitude_health_instance_id(body: &str) -> Option<String> {
+        let val: serde_json::Value = serde_json::from_str(body).ok()?;
+        let id_str = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pid_str = val.get("pid").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        });
+        match (id_str, pid_str) {
+            (Some(id), Some(pid)) => Some(format!("{id}:{pid}")),
+            (Some(id), None) => Some(id.to_string()),
+            (None, Some(pid)) => Some(format!("pid:{pid}")),
+            (None, None) => None,
+        }
+    }
+
+    async fn probe_magnitude_health_instance(&self, base: &str) -> (MagnitudeHealthProbe, Option<String>) {
         let clean = base.trim_end_matches('/');
         let health_url = format!("{clean}/health");
         match self
@@ -2586,16 +3812,33 @@ impl LocalEngineManager {
         {
             Ok(resp) => {
                 if resp.status().is_success() {
-                    MagnitudeHealthProbe::Ready
+                    // Codex R33 P2 #9: Strictly cap `/health` body at 64 KiB inside the 2s timeout
+                    // (oversized/incomplete/timed-out responses fail indeterminate as `Error`).
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        read_response_bytes_bounded(resp, 64 * 1024),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => {
+                            let body = String::from_utf8_lossy(&bytes);
+                            let instance_id = Self::parse_magnitude_health_instance_id(&body);
+                            (MagnitudeHealthProbe::Ready, instance_id)
+                        }
+                        _ => (MagnitudeHealthProbe::Error, None),
+                    }
                 } else {
-                    MagnitudeHealthProbe::Error
+                    (MagnitudeHealthProbe::Error, None)
                 }
             }
-            Err(e) if e.is_connect() || crate::setup::is_reqwest_confirmed_connection_refused(&e) => {
-                MagnitudeHealthProbe::ConfirmedOffline
+            Err(e) if crate::setup::is_reqwest_confirmed_connection_refused(&e) => {
+                (MagnitudeHealthProbe::ConfirmedOffline, None)
             }
-            Err(e) if e.is_timeout() && Self::is_loopback_endpoint(clean) => {
-                // Confirm real ConnectionRefused via a bounded raw TCP connect (hanging HTTP servers accept TCP in <5ms).
+            Err(e) if (e.is_connect() || e.is_timeout()) && Self::is_loopback_endpoint(clean) => {
+                // Codex R31 P1 #4: NEVER treat generic `e.is_connect()` (which includes TLS handshake
+                // failures, expired certs, or DNS errors!) as `ConfirmedOffline`. Require an explicit
+                // raw TCP `ConnectionRefused` on loopback — a live HTTPS/TLS or hanging server accepts
+                // the TCP handshake (`Ok(_)`) and cleanly falls through to `MagnitudeHealthProbe::Error`!
                 if let Ok(parsed) = LocalEngineConfig::parse_http_endpoint_url(clean) {
                     if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) {
                         let clean_host = host.trim_matches(|c| c == '[' || c == ']');
@@ -2606,16 +3849,20 @@ impl LocalEngineManager {
                         .await
                         {
                             Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                                return MagnitudeHealthProbe::ConfirmedOffline;
+                                return (MagnitudeHealthProbe::ConfirmedOffline, None);
                             }
                             _ => {}
                         }
                     }
                 }
-                MagnitudeHealthProbe::Error
+                (MagnitudeHealthProbe::Error, None)
             }
-            Err(_) => MagnitudeHealthProbe::Error,
+            Err(_) => (MagnitudeHealthProbe::Error, None),
         }
+    }
+
+    async fn probe_magnitude_health(&self, base: &str) -> MagnitudeHealthProbe {
+        self.probe_magnitude_health_instance(base).await.0
     }
 
     /// Auto-starts local default Magnitude (`magnitude serve`) ONLY on confirmed TCP refusal at
@@ -2657,51 +3904,204 @@ impl LocalEngineManager {
         )
     }
 
-    /// R7-WDDM: Symmetrically unloads Magnitude's active resident model (~800ms, keeps service
-    /// `Ready`!) when transitioning away from `ActiveGpuLane::Magnitude` on GPUs <= 16 GB VRAM so
-    /// Ollama/llama-server never shares VRAM with a lingering ~10 GB Magnitude worker.
-    async fn stop_magnitude_active_model_best_effort(&self) -> bool {
-        if cfg!(test) {
-            return false;
+    /// R7-WDDM + Codex R29 P1 #1 + R30 P1 #2 + P2 #6/#7:
+    /// Symmetrically unloads Magnitude's active resident model when transitioning away from
+    /// `ActiveGpuLane::Magnitude` on GPUs <= 16 GB.
+    /// - Targets the exact persisted `recorded_mag_origin` first (never misprobing :10100 when a
+    ///   custom Magnitude port like :10101 was loaded!).
+    /// - Enforces ONE absolute 6s `stop_deadline` across child wait, kill+reap, AND pipe draining
+    ///   (aborting reader tasks on timeout so an inherited descendant FD can never hang the GPU lock!).
+    /// - Accepts ONLY `ConfirmedOffline` or strict exit code 0 (`status.success()`); rejects EVERY
+    ///   non-zero exit fail-closed (zero ambiguous substring guessing!).
+    async fn stop_magnitude_active_model_verified(
+        &self,
+        cfg: &LocalEngineConfig,
+        recorded_mag_origin: Option<&str>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        {
+            let _ = (cfg, recorded_mag_origin);
+            return match self.test_magnitude_stop_override {
+                Some(false) => Err(anyhow!(
+                    "WDDM VRAM guard: falha ao descarregar modelo ativo no Magnitude — abortado fail-closed para evitar sobreposição de VRAM."
+                )),
+                Some(true) | None => Ok(()),
+            };
         }
-        let Some(bin) = Self::find_magnitude_bin() else {
-            return false;
-        };
-        let fut = tokio::task::spawn_blocking(move || {
-            let mut cmd = std::process::Command::new(&bin);
+        #[cfg(not(test))]
+        {
+            use tokio::io::AsyncReadExt;
+            // Codex R32 P1 #2: Strictly target the recorded previous Magnitude origin, falling back
+            // ONLY to the legacy default `http://127.0.0.1:10100` (NEVER probing a newly configured
+            // `cfg.coder_endpoint` that might be offline while `:10100` still holds VRAM!).
+            let _ = cfg;
+            let mag_origin = recorded_mag_origin
+                .and_then(Self::magnitude_origin_from_endpoint)
+                .unwrap_or_else(|| "http://127.0.0.1:10100".to_string());
+            if matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.probe_magnitude_health(&mag_origin),
+                )
+                .await,
+                Ok(MagnitudeHealthProbe::ConfirmedOffline)
+            ) {
+                return Ok(());
+            }
+            if !Self::is_default_magnitude_origin(&mag_origin) {
+                return Err(anyhow!(
+                    "WDDM VRAM guard: Magnitude ativo em origem customizada `{mag_origin}` (CLI `magnitude models stop` só controla :10100) — descarregue o modelo manualmente antes de trocar de motor."
+                ));
+            }
+            let Some(bin) = Self::find_magnitude_bin() else {
+                return Err(anyhow!(
+                    "WDDM VRAM guard: Magnitude está online em {mag_origin}, mas o binário `magnitude` não foi encontrado para descarregar o modelo ativo — abortado fail-closed."
+                ));
+            };
+            // Codex R30 P2 #7 + R31 P2 #11/#12: Single absolute 6s `stop_deadline` covering normal
+            // wait (5s cap, reserving >=1s inside the 6s budget for start_kill + bounded reap),
+            // supervised background reaping on overrun, AND abort-on-drop pipe reader guards so
+            // timed-out/cancelled readers NEVER detach or leak FDs!
+            let stop_deadline = Instant::now() + Duration::from_secs(6);
+            let mut cmd = Command::new(&bin);
             cmd.args(["models", "stop"])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
             }
-            cmd.status().map(|s| s.success()).unwrap_or(false)
-        });
-        match tokio::time::timeout(Duration::from_secs(5), fut).await {
-            Ok(Ok(true)) => {
-                tracing::info!("WDDM Mutual VRAM Exclusion: stopped active Magnitude model to release VRAM");
-                true
+            let mut child = cmd.spawn().with_context(|| {
+                format!("WDDM VRAM guard: falha ao executar `{bin} models stop`")
+            })?;
+            struct AbortOnDrop(Option<tokio::task::JoinHandle<Vec<u8>>>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        h.abort();
+                    }
+                }
             }
-            Ok(Ok(false)) => {
-                tracing::debug!("Magnitude `models stop` exited non-zero (likely no active model)");
-                false
+            impl AbortOnDrop {
+                async fn drain_until(&mut self, deadline: Instant) -> Vec<u8> {
+                    let Some(ref mut h) = self.0 else {
+                        return Vec::new();
+                    };
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(rem, &mut *h).await {
+                        Ok(Ok(bytes)) => {
+                            self.0 = None;
+                            bytes
+                        }
+                        _ => {
+                            if let Some(h) = self.0.take() {
+                                h.abort();
+                            }
+                            Vec::new()
+                        }
+                    }
+                }
+                fn abort_now(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        h.abort();
+                    }
+                }
             }
-            _ => {
-                tracing::debug!("Magnitude `models stop` timed out or failed");
-                false
+            let mut out_pipe = child.stdout.take();
+            let mut err_pipe = child.stderr.take();
+            let mut out_guard = AbortOnDrop(Some(tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = out_pipe {
+                    let _ = r.take(8192).read_to_end(&mut buf).await;
+                }
+                buf
+            })));
+            let mut err_guard = AbortOnDrop(Some(tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = err_pipe {
+                    let _ = r.take(8192).read_to_end(&mut buf).await;
+                }
+                buf
+            })));
+            let wait_budget = Duration::from_secs(5)
+                .min(stop_deadline.saturating_duration_since(Instant::now()));
+            match tokio::time::timeout(wait_budget, child.wait()).await {
+                Ok(Ok(status)) => {
+                    let out_bytes = out_guard.drain_until(stop_deadline).await;
+                    let err_bytes = err_guard.drain_until(stop_deadline).await;
+                    if status.success() {
+                        tracing::info!(
+                            "WDDM Mutual VRAM Exclusion: stopped active Magnitude model to release VRAM"
+                        );
+                        return Ok(());
+                    }
+                    let combined = format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&out_bytes).trim(),
+                        String::from_utf8_lossy(&err_bytes).trim()
+                    )
+                    .trim()
+                    .to_string();
+                    Err(anyhow!(
+                        "WDDM VRAM guard: `magnitude models stop` falhou (exit {:?}: {}) — abortado fail-closed para evitar sobreposição de VRAM.",
+                        status.code(),
+                        if combined.is_empty() { "sem saída" } else { combined.as_str() }
+                    ))
+                }
+                Ok(Err(e)) => {
+                    out_guard.abort_now();
+                    err_guard.abort_now();
+                    let _ = child.start_kill();
+                    let reap_rem = stop_deadline.saturating_duration_since(Instant::now());
+                    if tokio::time::timeout(reap_rem, child.wait()).await.is_err() {
+                        tokio::spawn(async move {
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+                        });
+                    }
+                    Err(anyhow!(
+                        "WDDM VRAM guard: erro aguardando `magnitude models stop`: {e}"
+                    ))
+                }
+                Err(_) => {
+                    out_guard.abort_now();
+                    err_guard.abort_now();
+                    let _ = child.start_kill();
+                    let reap_rem = stop_deadline.saturating_duration_since(Instant::now());
+                    if tokio::time::timeout(reap_rem, child.wait()).await.is_err() {
+                        tokio::spawn(async move {
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+                        });
+                    }
+                    Err(anyhow!(
+                        "WDDM VRAM guard: `magnitude models stop` excedeu 6s e foi encerrado — abortado fail-closed para evitar sobreposição de VRAM."
+                    ))
+                }
             }
         }
     }
 
     pub(crate) async fn try_start_magnitude_at(&self, base: &str) -> bool {
         let clean = base.trim_end_matches('/');
-        match self.probe_magnitude_health(clean).await {
-            MagnitudeHealthProbe::Ready => return true,
-            MagnitudeHealthProbe::Error => return false,
-            MagnitudeHealthProbe::ConfirmedOffline => {}
+        // Enforce a single strict 30s wall-clock budget across initial probe, spawn, and readiness loop!
+        let startup_deadline = Instant::now() + Duration::from_secs(30);
+        let init_rem = startup_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(init_rem, self.probe_magnitude_health(clean)).await {
+            Ok(MagnitudeHealthProbe::Ready) => return true,
+            Ok(MagnitudeHealthProbe::Error) | Err(_) => return false,
+            Ok(MagnitudeHealthProbe::ConfirmedOffline) => {
+                // Codex R25 P2 #7 + R26 P2 #4: Confirmed service loss — invalidate warm residency
+                // within the remaining startup deadline (capped at 2s) so startup never overshoots 30s!
+                let inv_budget = startup_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2));
+                if !inv_budget.is_zero() {
+                    self.invalidate_magnitude_residency_bounded(None, inv_budget).await;
+                }
+            }
         }
         let origin_eligible = Self::is_default_magnitude_origin(clean) || {
             #[cfg(test)]
@@ -2739,10 +4139,23 @@ impl LocalEngineManager {
         if cmd.spawn().is_err() {
             return false;
         }
-        // Cold first boot on Windows CUDA takes ~14s (returns 503 while starting) — wait up to 30s.
-        for _ in 0..60 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if matches!(self.probe_magnitude_health(clean).await, MagnitudeHealthProbe::Ready) {
+        // Cold first boot on Windows CUDA takes ~14s (returns 503 while starting).
+        // Bound every readiness probe by the remaining wall-clock budget so total wait never overshoots 30s!
+        while Instant::now() < startup_deadline {
+            let sleep_for = Duration::from_millis(500)
+                .min(startup_deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                break;
+            }
+            tokio::time::sleep(sleep_for).await;
+            let probe_rem = startup_deadline.saturating_duration_since(Instant::now());
+            if probe_rem.is_zero() {
+                break;
+            }
+            if matches!(
+                tokio::time::timeout(probe_rem, self.probe_magnitude_health(clean)).await,
+                Ok(MagnitudeHealthProbe::Ready)
+            ) {
                 return true;
             }
         }
@@ -2759,10 +4172,12 @@ impl LocalEngineManager {
 
     pub(crate) async fn try_start_ollama_at(&self, ollama_base: &str) -> bool {
         let base = ollama_base.trim_end_matches('/');
-        match crate::setup::detect_ollama_models_probe(base).await {
-            crate::setup::OllamaTagsProbe::Ready(_) => return true,
-            crate::setup::OllamaTagsProbe::Error(_) => return false,
-            crate::setup::OllamaTagsProbe::ConfirmedOffline => {}
+        let startup_deadline = Instant::now() + Duration::from_secs(15);
+        let init_rem = startup_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(init_rem, crate::setup::detect_ollama_models_probe(base)).await {
+            Ok(crate::setup::OllamaTagsProbe::Ready(_)) => return true,
+            Ok(crate::setup::OllamaTagsProbe::Error(_)) | Err(_) => return false,
+            Ok(crate::setup::OllamaTagsProbe::ConfirmedOffline) => {}
         }
         let origin_eligible = crate::setup::is_default_ollama_installation_origin(base) || {
             #[cfg(test)]
@@ -2819,11 +4234,20 @@ impl LocalEngineManager {
             return false;
         }
 
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        while Instant::now() < startup_deadline {
+            let sleep_for = Duration::from_millis(500)
+                .min(startup_deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                break;
+            }
+            tokio::time::sleep(sleep_for).await;
+            let probe_rem = startup_deadline.saturating_duration_since(Instant::now());
+            if probe_rem.is_zero() {
+                break;
+            }
             if matches!(
-                crate::setup::detect_ollama_models_probe(base).await,
-                crate::setup::OllamaTagsProbe::Ready(_)
+                tokio::time::timeout(probe_rem, crate::setup::detect_ollama_models_probe(base)).await,
+                Ok(crate::setup::OllamaTagsProbe::Ready(_))
             ) {
                 return true;
             }
@@ -2915,13 +4339,29 @@ impl LocalEngineManager {
         bases
     }
 
+    /// Codex R27 P2 #7: Fetches live resident Ollama model names from `/api/ps` ONCE (bounded 1.2s)
+    /// so fallback candidate selection never issues N sequential `/api/ps` HTTP requests!
+    pub async fn live_ollama_resident_models(&self, ollama_base: &str) -> Vec<String> {
+        match self.probe_ollama_inventory(ollama_base).await {
+            OllamaInventoryProbe::Ready(models) => models,
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn ollama_model_matches_name(a: &str, b: &str) -> bool {
+        ollama_model_matches(a, b)
+    }
+
     /// M-02 + C2-M02 + C2-H04: Bounded, no-redirect, no-proxy `/api/ps` probe that explicitly
     /// distinguishes `Offline` vs `Ready` vs `Malformed` vs `Error` (NEVER converting malformed JSON
     /// or missing `"models"` into an empty resident list!).
     async fn probe_ollama_inventory(&self, ollama_base: &str) -> OllamaInventoryProbe {
         let base = ollama_base.trim_end_matches('/');
         let client = Client::builder()
-            .timeout(Duration::from_millis(1200))
+            // Windows loopback SYN retries ~2.05s before returning WSAECONNREFUSED; give connect
+            // 2.5s so an offline Ollama cleanly resolves as `Offline` instead of a 1.2s timeout error.
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_millis(3000))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -3170,12 +4610,48 @@ impl LocalEngineManager {
         let (guard, ipc, preload_state_raw, ownership_epoch) = self
             .acquire_gpu_residency_guard(&fake_cfg, &fake_cfg.endpoint, ActiveGpuLane::Ollama, model)
             .await?;
-        // F-H04 + C10-M05 + C11-M06: Re-probe LIVE `/api/ps` residency AFTER acquiring the final
-        // execution & IPC lock, reconciling BOTH RAM admission AND bidirectional ownership evidence
-        // (including purging vanished owned/external markers if RAM admission aborts)!
-        let (resident_post_guard, preload_state) = self
+        // F-H04 + C10-M05 + C11-M06 + Codex R30 P1 #3: Re-probe LIVE `/api/ps` residency AFTER
+        // acquiring the final execution & IPC lock. If cached `AlreadyOwned` is contradicted BEFORE
+        // inference, durably purge stale ownership from memory + IPC NOW before returning the guard!
+        let (mut guard, mut ipc, mut preload_state_raw, mut ownership_epoch) = (
+            guard,
+            ipc,
+            preload_state_raw,
+            ownership_epoch,
+        );
+        let (mut resident_post_guard, mut preload_state) = self
             .reconcile_post_lock_ollama_residency(ollama_base, model, preload_state_raw)
             .await;
+        if preload_state_raw == PreloadCheckState::AlreadyOwned
+            && matches!(
+                preload_state,
+                PreloadCheckState::ConfirmedAbsent | PreloadCheckState::ConfirmedExternal
+            )
+        {
+            drop(ipc);
+            drop(guard);
+            let _ = self
+                .reconcile_ollama_post_lock_observation(
+                    ollama_base,
+                    model,
+                    preload_state_raw,
+                    preload_state,
+                    ownership_epoch,
+                )
+                .await?;
+            let re = self
+                .acquire_gpu_residency_guard(&fake_cfg, &fake_cfg.endpoint, ActiveGpuLane::Ollama, model)
+                .await?;
+            guard = re.0;
+            ipc = re.1;
+            preload_state_raw = re.2;
+            ownership_epoch = re.3;
+            let rec = self
+                .reconcile_post_lock_ollama_residency(ollama_base, model, preload_state_raw)
+                .await;
+            resident_post_guard = rec.0;
+            preload_state = rec.1;
+        }
         if let Err(e) = self.check_cold_load_ram_admission_for(
             &fake_cfg,
             &fake_cfg.endpoint,
@@ -3187,14 +4663,15 @@ impl LocalEngineManager {
         ) {
             drop(ipc);
             drop(guard);
-            self.reconcile_ollama_post_lock_observation(
-                ollama_base,
-                model,
-                preload_state_raw,
-                preload_state,
-                ownership_epoch,
-            )
-            .await;
+            let _ = self
+                .reconcile_ollama_post_lock_observation(
+                    ollama_base,
+                    model,
+                    preload_state_raw,
+                    preload_state,
+                    ownership_epoch,
+                )
+                .await;
             return Err(e);
         }
         Ok(ExternalGpuGuard {
@@ -3205,11 +4682,10 @@ impl LocalEngineManager {
         })
     }
 
-    /// C11-M06 + C12-M06: Invalidates obsolete owned/external Ollama evidence when a post-lock
-    /// `/api/ps` probe positively observed absence (`ConfirmedAbsent`) or an external takeover
-    /// (`ConfirmedExternal`) and the inference turn aborted before `record_ollama_load_succeeded`.
-    /// Returns the resulting `ownership_epoch` when `expected_epoch` matched so a subsequent
-    /// independent fallback reconciliation in the same turn can still record its own outcome!
+    /// C11-M06 + C12-M06 + Codex R30 P2 #8: Invalidates obsolete owned/external Ollama evidence
+    /// when a post-lock `/api/ps` probe positively observed absence (`ConfirmedAbsent`) or an
+    /// external takeover (`ConfirmedExternal`), durably persisting removed ownership into IPC and
+    /// propagating persistence errors (marking `retained_origins_unpersisted = true` on failure)!
     pub async fn reconcile_ollama_post_lock_observation(
         &self,
         ollama_base: &str,
@@ -3217,17 +4693,35 @@ impl LocalEngineManager {
         initial_state: PreloadCheckState,
         observed_state: PreloadCheckState,
         expected_epoch: u64,
-    ) -> u64 {
+    ) -> Result<u64> {
         if model.trim().is_empty() {
-            return expected_epoch;
+            return Ok(expected_epoch);
         }
         let origin_key = LocalEngineConfig::canonicalize_native_ollama_base(ollama_base)
             .unwrap_or_else(|| ollama_base.trim_end_matches('/').to_string());
         let model_key = model.trim().to_ascii_lowercase();
         if observed_state == PreloadCheckState::ConfirmedAbsent {
             let mut w = self.residency_lock.write().await;
+            let mut ipc_excl = match CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await {
+                Ok(lk) => lk,
+                Err(e) => {
+                    w.retained_origins_unpersisted = true;
+                    return Err(e);
+                }
+            };
+            if let Some(ref lk) = ipc_excl {
+                sync_residency_from_authoritative_ipc(&mut w, lk);
+            }
+            // Codex R36 P1 #1: Re-anchor any retained Ollama/Magnitude origins discovered across
+            // IPC loss/rollback BEFORE returning on epoch mismatch or releasing the exclusive lock!
+            if let Err(e) =
+                Self::reanchor_retained_magnitude_origin_if_ipc_lost(&mut w, ipc_excl.as_mut())
+            {
+                w.retained_origins_unpersisted = true;
+                return Err(e);
+            }
             if w.ownership_epoch != expected_epoch {
-                return expected_epoch;
+                return Ok(expected_epoch);
             }
             let prev_owned = w.owned_ollama_models.len();
             let prev_ext = w.externally_owned_ollama_models.len();
@@ -3240,21 +4734,61 @@ impl LocalEngineManager {
             {
                 w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
             }
-            return w.ownership_epoch;
+            if w.owned_ollama_models.len() != prev_owned {
+                if let Some(ref mut lk) = ipc_excl {
+                    lk.set_owned_ollama_models(&w.owned_ollama_models);
+                    if let Err(e) = lk.persist_current_state() {
+                        w.retained_origins_unpersisted = true;
+                        return Err(e);
+                    }
+                    commit_ipc_sync(&mut w, lk);
+                }
+            }
+            return Ok(w.ownership_epoch);
         } else if observed_state == PreloadCheckState::ConfirmedExternal
             && initial_state != PreloadCheckState::ConfirmedExternal
         {
             let mut w = self.residency_lock.write().await;
-            if w.ownership_epoch != expected_epoch {
-                return expected_epoch;
+            let mut ipc_excl = match CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), true).await {
+                Ok(lk) => lk,
+                Err(e) => {
+                    w.retained_origins_unpersisted = true;
+                    return Err(e);
+                }
+            };
+            if let Some(ref lk) = ipc_excl {
+                sync_residency_from_authoritative_ipc(&mut w, lk);
             }
+            // Codex R36 P1 #1: Re-anchor any retained Ollama/Magnitude origins discovered across
+            // IPC loss/rollback BEFORE returning on epoch mismatch or releasing the exclusive lock!
+            if let Err(e) =
+                Self::reanchor_retained_magnitude_origin_if_ipc_lost(&mut w, ipc_excl.as_mut())
+            {
+                w.retained_origins_unpersisted = true;
+                return Err(e);
+            }
+            if w.ownership_epoch != expected_epoch {
+                return Ok(expected_epoch);
+            }
+            let prev_owned = w.owned_ollama_models.len();
             w.owned_ollama_models
                 .retain(|(o, m)| !(o == &origin_key && ollama_model_matches(m, &model_key)));
             w.externally_owned_ollama_models
                 .insert((origin_key, model_key));
-            return w.ownership_epoch;
+            if w.owned_ollama_models.len() != prev_owned {
+                w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                if let Some(ref mut lk) = ipc_excl {
+                    lk.set_owned_ollama_models(&w.owned_ollama_models);
+                    if let Err(e) = lk.persist_current_state() {
+                        w.retained_origins_unpersisted = true;
+                        return Err(e);
+                    }
+                    commit_ipc_sync(&mut w, lk);
+                }
+            }
+            return Ok(w.ownership_epoch);
         }
-        expected_epoch
+        Ok(expected_epoch)
     }
 
     /// H-04 + F-H03 + F-M07 + C10-M04 + C10-M05 + C11-M05 + C11-M06: Records verified Equinox
@@ -3280,14 +4814,25 @@ impl LocalEngineManager {
         if let Some(ref lk) = ipc_excl {
             sync_residency_from_authoritative_ipc(&mut w, lk);
         }
+        // Codex R36 P1 #1: Re-anchor any retained Ollama/Magnitude origins discovered across IPC
+        // loss/rollback BEFORE returning on epoch mismatch or releasing the exclusive lock!
+        Self::reanchor_retained_magnitude_origin_if_ipc_lost(&mut w, ipc_excl.as_mut())?;
         if w.ownership_epoch != expected_epoch {
             return Ok(());
         }
         if preload_state == PreloadCheckState::ConfirmedExternal {
+            let prev_owned = w.owned_ollama_models.len();
             w.owned_ollama_models
                 .retain(|(o, m)| !(o == &origin_key && ollama_model_matches(m, &model_key)));
             w.externally_owned_ollama_models
                 .insert((origin_key, model_key));
+            if w.owned_ollama_models.len() != prev_owned {
+                if let Some(ref mut lk) = ipc_excl {
+                    lk.set_owned_ollama_models(&w.owned_ollama_models);
+                    lk.persist_current_state()?;
+                    commit_ipc_sync(&mut w, lk);
+                }
+            }
             return Ok(());
         }
         if preload_state != PreloadCheckState::ConfirmedAbsent {
@@ -3323,6 +4868,32 @@ impl LocalEngineManager {
         PreloadCheckState,
         u64,
     )> {
+        let (g, ipc, p, ep, _) = self
+            .acquire_gpu_residency_guard_inner(
+                cfg,
+                resolved_endpoint,
+                target_lane,
+                active_model,
+                false,
+            )
+            .await?;
+        Ok((g, ipc, p, ep))
+    }
+
+    async fn acquire_gpu_residency_guard_inner(
+        &self,
+        cfg: &LocalEngineConfig,
+        resolved_endpoint: &str,
+        target_lane: ActiveGpuLane,
+        active_model: &str,
+        enforce_magnitude_ram_admission: bool,
+    ) -> Result<(
+        tokio::sync::RwLockReadGuard<'_, ResidencyState>,
+        Option<CrossProcessGpuLock>,
+        PreloadCheckState,
+        u64,
+        bool,
+    )> {
         let vram_mb = self.effective_vram_mb();
         let needs_mutual_exclusion = vram_mb.map(|v| v <= 17_408).unwrap_or(true);
         let ollama_origin_now = if target_lane == ActiveGpuLane::Ollama {
@@ -3347,11 +4918,33 @@ impl LocalEngineManager {
             } else {
                 true
             };
-            // R23/R25: Never take Magnitude (or exclusive Other) fast path while unresolved or
-            // unpersisted retained Ollama origins remain!
+            // R23/R25 + Codex R29 P1 #2 + R31 P1 #3 + P2 #10:
+            // Require POSITIVE equality on BOTH Magnitude model AND canonical origin in BOTH local
+            // state AND IPC on the fast path — unknown/unconfirmed or mismatched model/origin MUST
+            // go through exclusive reconciliation!
             let needs_exclusive_origin_clear = needs_mutual_exclusion
                 && matches!(target_lane, ActiveGpuLane::Magnitude | ActiveGpuLane::Other);
-            let mag_fast_ok = (target_lane != ActiveGpuLane::Magnitude || recency_ok)
+            let mag_origin_now_fast = (target_lane == ActiveGpuLane::Magnitude)
+                .then(|| Self::magnitude_origin_from_endpoint(resolved_endpoint))
+                .flatten();
+            let mag_model_same = target_lane != ActiveGpuLane::Magnitude
+                || (!model_key.is_empty()
+                    && r.last_magnitude_model
+                        .as_deref()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(&model_key)));
+            let mag_origin_same = target_lane != ActiveGpuLane::Magnitude
+                || (mag_origin_now_fast.is_some()
+                    && r.last_magnitude_origin.as_deref() == mag_origin_now_fast.as_deref());
+            let mag_fast_ok = (target_lane != ActiveGpuLane::Magnitude
+                || (recency_ok && mag_model_same && mag_origin_same))
+                && (target_lane == ActiveGpuLane::Magnitude || r.last_magnitude_origin.is_none())
+                && r.unresolved_magnitude_origins.is_empty()
+                && !r.retained_magnitude_origin_unpersisted
+                && !r.retained_managed_owner_unpersisted
+                && (!needs_mutual_exclusion
+                    || target_lane == ActiveGpuLane::ManagedLlama
+                    || (r.last_observed_managed_pid.is_none()
+                        && r.last_observed_startup_pending_owner_pid.is_none()))
                 && (!needs_exclusive_origin_clear
                     || (r.unresolved_ollama_origins.is_empty() && !r.retained_origins_unpersisted));
             // R18: Enforce symmetric lane equality unconditionally on fast path, matching reacquisition.
@@ -3360,7 +4953,16 @@ impl LocalEngineManager {
                 let ipc_shared = CrossProcessGpuLock::acquire(self.ipc_lock_path.clone(), false).await?;
                 let ipc_lane_ok = match &ipc_shared {
                     Some(lk) => {
+                        let ipc_mag_identity_ok = target_lane != ActiveGpuLane::Magnitude
+                            || (lk.observed_last_magnitude_origin.as_deref()
+                                == mag_origin_now_fast.as_deref()
+                                && lk
+                                    .observed_last_magnitude_model
+                                    .as_deref()
+                                    .is_some_and(|prev| prev.eq_ignore_ascii_case(&model_key)));
                         lk.observed_lane == target_lane
+                            && ipc_mag_identity_ok
+                            && lk.observed_unresolved_magnitude_origins.is_empty()
                             && (!needs_exclusive_origin_clear
                                 || lk.observed_unresolved_ollama_origins.is_empty())
                             && (!needs_mutual_exclusion
@@ -3415,7 +5017,7 @@ impl LocalEngineManager {
                         PreloadCheckState::Unknown
                     };
                     let epoch = r.ownership_epoch;
-                    return Ok((r, ipc_shared, preload_state, epoch));
+                    return Ok((r, ipc_shared, preload_state, epoch, false));
                 }
             }
         }
@@ -3428,6 +5030,10 @@ impl LocalEngineManager {
                 .as_ref()
                 .map(|lk| sync_residency_from_authoritative_ipc(&mut w, lk))
                 .unwrap_or(false);
+            // Codex R33 P1 #2: Immediately re-anchor any retained local Magnitude origin into IPC
+            // if the IPC state file disappeared, BEFORE any Ollama/managed reconciliation can write
+            // an intermediate `lane = None` record on error!
+            Self::reanchor_retained_magnitude_origin_if_ipc_lost(&mut w, ipc_excl.as_mut())?;
             let ipc_lane_before = ipc_excl
                 .as_ref()
                 .map(|lk| lk.observed_lane)
@@ -3439,26 +5045,39 @@ impl LocalEngineManager {
                 && (w.active_lane == ActiveGpuLane::Magnitude
                     || w.magnitude_confirmed_resident
                     || w.last_magnitude_model.is_some()
+                    || w.last_magnitude_pending_model.is_some()
                     || w.last_magnitude_confirmed_at.is_some())
             {
                 let should_bump_epoch =
                     w.magnitude_confirmed_resident || w.active_lane == ActiveGpuLane::Magnitude;
                 w.magnitude_confirmed_resident = false;
                 w.last_magnitude_model = None;
+                w.last_magnitude_pending_model = None;
                 w.last_magnitude_confirmed_at = None;
+                w.last_magnitude_instance_id = None;
                 if should_bump_epoch {
                     w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
                 }
             }
             let ipc_managed_pid_before = ipc_excl
                 .as_ref()
-                .and_then(|lk| lk.observed_managed_pid);
+                .and_then(|lk| lk.observed_managed_pid)
+                .or(w.last_observed_managed_pid);
             let ipc_pending_before = ipc_excl
                 .as_ref()
-                .and_then(|lk| lk.observed_startup_pending_owner_pid);
-            let ipc_pending_bin_before = ipc_excl
+                .and_then(|lk| lk.observed_startup_pending_owner_pid)
+                .or(w.last_observed_startup_pending_owner_pid);
+            let ipc_pending_bin_before = if ipc_excl
                 .as_ref()
-                .and_then(|lk| lk.observed_startup_pending_bin_name.clone());
+                .and_then(|lk| lk.observed_startup_pending_owner_pid)
+                .is_some()
+            {
+                ipc_excl
+                    .as_ref()
+                    .and_then(|lk| lk.observed_startup_pending_bin_name.clone())
+            } else {
+                w.last_observed_startup_pending_bin_name.clone()
+            };
             let mut preload_state = PreloadCheckState::Unknown;
 
             if let Some(ref ok) = ollama_origin_now {
@@ -3523,12 +5142,29 @@ impl LocalEngineManager {
                 .map(|pid| Some(pid) != local_live_managed_pid && is_os_pid_alive(pid))
                 .unwrap_or(false);
 
+            let mag_origin_now = (target_lane == ActiveGpuLane::Magnitude)
+                .then(|| Self::magnitude_origin_from_endpoint(resolved_endpoint))
+                .flatten();
+            // Codex R31 P1 #3 + R32 P1 #1/#2 + R35 P1 #1: Resolve ALL previous/unresolved Magnitude
+            // origins centrally — preserving BOTH retained and observed origins across chain resets!
+            let prev_mag_was_active =
+                Self::was_magnitude_previously_active(&w, ipc_lane_before, ipc_excl.as_ref());
+            let other_mag_origins = Self::resolve_all_previous_magnitude_origins(
+                &w,
+                ipc_excl.as_ref(),
+                mag_origin_now.as_deref(),
+            );
+            let mag_origin_changed = target_lane == ActiveGpuLane::Magnitude
+                && prev_mag_was_active
+                && !other_mag_origins.is_empty();
+
             let cross_proc_diverged = needs_mutual_exclusion
                 && ipc_excl.is_some()
                 && ipc_lane_before != target_lane;
             let needs_mag_reconcile = needs_mutual_exclusion
                 && target_lane == ActiveGpuLane::Magnitude
                 && (w.active_lane != ActiveGpuLane::Magnitude
+                    || mag_origin_changed
                     || cross_proc_diverged
                     || ipc_sync_diverged
                     || !w.unresolved_ollama_origins.is_empty()
@@ -3540,6 +5176,20 @@ impl LocalEngineManager {
                         .unwrap_or(true));
 
             if needs_mag_reconcile {
+                if mag_origin_changed {
+                    tracing::info!(
+                        other_origins = ?other_mag_origins,
+                        new_origin = ?mag_origin_now,
+                        "WDDM Mutual VRAM Exclusion: switching Magnitude origin — evicting all previous Magnitude servers first"
+                    );
+                    self.evict_all_magnitude_origins_verified(
+                        cfg,
+                        &mut w,
+                        ipc_excl.as_mut(),
+                        mag_origin_now.as_deref(),
+                    )
+                    .await?;
+                }
                 let stopped_live_pid = self.unload_managed_unlocked().await?;
                 self.guard_foreign_managed_owner_with_pending(
                     ipc_managed_pid_before,
@@ -3559,11 +5209,12 @@ impl LocalEngineManager {
                         "WDDM Mutual VRAM Exclusion: verified free GPU before Magnitude execution"
                     );
                 }
-                w.active_lane = ActiveGpuLane::Magnitude;
-                w.last_reconciled_at = Some(Instant::now());
+                // Codex R46 P2 #5: Defer `w.active_lane = ActiveGpuLane::Magnitude` and
+                // `w.last_reconciled_at` until AFTER Magnitude RAM admission succeeds below!
             } else if needs_mutual_exclusion
                 && (w.active_lane != target_lane
                     || cross_proc_diverged
+                    || (target_lane != ActiveGpuLane::Magnitude && prev_mag_was_active)
                     || (target_lane != ActiveGpuLane::ManagedLlama
                         && (local_live_managed_pid.is_some()
                             || foreign_managed_alive
@@ -3571,13 +5222,23 @@ impl LocalEngineManager {
                     || (target_lane == ActiveGpuLane::Other
                         && !w.unresolved_ollama_origins.is_empty()))
             {
+                // Codex R27 P1 #2 + R28 P1 #2 + R29 P1 #1 + R30 P1 #1/#2 + R32 P1 #1/#2:
+                // 1) Clear warm confirmation/timestamp while KEEPING `ActiveGpuLane::Magnitude` + origin in IPC
+                // 2) Verify Magnitude eviction against the exact centrally resolved previous origin
+                // 3) ONLY AFTER verified eviction, clear Magnitude lane + origin in IPC!
                 match target_lane {
                     ActiveGpuLane::Ollama => {
-                        if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
+                        if prev_mag_was_active {
                             tracing::info!(
                                 "GPU Residency Coordinator: Magnitude turns drained; transitioning back to Ollama"
                             );
-                            let _ = self.stop_magnitude_active_model_best_effort().await;
+                            self.evict_all_magnitude_origins_verified(
+                                cfg,
+                                &mut w,
+                                ipc_excl.as_mut(),
+                                None,
+                            )
+                            .await?;
                         }
                         let stopped_live_pid = self.unload_managed_unlocked().await?;
                         self.guard_foreign_managed_owner_with_pending(
@@ -3589,8 +5250,14 @@ impl LocalEngineManager {
                         )?;
                     }
                     ActiveGpuLane::Other => {
-                        if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
-                            let _ = self.stop_magnitude_active_model_best_effort().await;
+                        if prev_mag_was_active {
+                            self.evict_all_magnitude_origins_verified(
+                                cfg,
+                                &mut w,
+                                ipc_excl.as_mut(),
+                                None,
+                            )
+                            .await?;
                         }
                         let stopped_live_pid = self.unload_managed_unlocked().await?;
                         self.guard_foreign_managed_owner_with_pending(
@@ -3612,11 +5279,17 @@ impl LocalEngineManager {
                             local_live_managed_pid,
                             "acionar llama-server",
                         )?;
-                        if w.active_lane == ActiveGpuLane::Magnitude || ipc_lane_before == ActiveGpuLane::Magnitude {
+                        if prev_mag_was_active {
                             tracing::info!(
                                 "GPU Residency Coordinator: Magnitude turns drained; transitioning back to managed llama-server"
                             );
-                            let _ = self.stop_magnitude_active_model_best_effort().await;
+                            self.evict_all_magnitude_origins_verified(
+                                cfg,
+                                &mut w,
+                                ipc_excl.as_mut(),
+                                None,
+                            )
+                            .await?;
                         }
                     }
                     ActiveGpuLane::Magnitude | ActiveGpuLane::None => {}
@@ -3628,8 +5301,10 @@ impl LocalEngineManager {
                 // transitions; never bump epoch on same-lane Ollama -> Ollama reconciliation!
                 if prev_lane == ActiveGpuLane::Magnitude && target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
+                    w.last_magnitude_pending_model = None;
                     w.magnitude_confirmed_resident = false;
                     w.last_magnitude_confirmed_at = None;
+                    w.last_magnitude_instance_id = None;
                     w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
                 }
             } else {
@@ -3643,13 +5318,163 @@ impl LocalEngineManager {
                     )?;
                 }
                 let prev_lane = w.active_lane;
-                w.active_lane = target_lane;
-                w.last_reconciled_at = Some(Instant::now());
+                if target_lane != ActiveGpuLane::Magnitude {
+                    w.active_lane = target_lane;
+                    w.last_reconciled_at = Some(Instant::now());
+                }
                 if prev_lane == ActiveGpuLane::Magnitude && target_lane != ActiveGpuLane::Magnitude {
                     w.last_magnitude_model = None;
+                    w.last_magnitude_pending_model = None;
                     w.magnitude_confirmed_resident = false;
                     w.last_magnitude_confirmed_at = None;
+                    w.last_magnitude_instance_id = None;
                     w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                }
+            }
+
+            // Codex R29 P1 #2 + R30 P1 #2 + P2 #9:
+            // - Record exact Magnitude origin in memory + IPC so eviction NEVER probes the wrong port!
+            // - Detect cross-process AND local Magnitude model switching (`B != A`) — OR unknown
+            //   previous model when an IPC warm timestamp exists — and clear confirmation + warm
+            //   timestamp BEFORE returning the guard and BEFORE `chat_once` is polled!
+            let mut newly_published_mag_origin = false;
+            if target_lane == ActiveGpuLane::Magnitude {
+                let origin_already_known = mag_origin_now.as_deref().is_some_and(|o| {
+                    w.last_magnitude_origin.as_deref() == Some(o)
+                        || w.unresolved_magnitude_origins.contains(o)
+                        || ipc_excl.as_ref().is_some_and(|lk| {
+                            lk.observed_last_magnitude_origin.as_deref() == Some(o)
+                                || lk
+                                    .observed_unresolved_magnitude_origins
+                                    .iter()
+                                    .any(|u| u == o)
+                        })
+                });
+                // Codex R45 P2 #8: Check live Magnitude RAM admission STRICTLY BEFORE publishing
+                // `mag_origin_now` or `ActiveGpuLane::Magnitude` into memory or IPC so a rejected
+                // cold load on a custom Magnitude endpoint NEVER leaves an unused origin requiring
+                // manual stop on future transitions!
+                if enforce_magnitude_ram_admission {
+                    let live_same_instance = if !mag_origin_changed
+                        && w.magnitude_confirmed_resident
+                        && w.last_magnitude_origin == mag_origin_now
+                        && !model_key.is_empty()
+                        && w.last_magnitude_model
+                            .as_deref()
+                            .is_some_and(|prev| prev.eq_ignore_ascii_case(&model_key))
+                        && w.last_magnitude_confirmed_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(Self::MAGNITUDE_WARM_WINDOW_SECS))
+                        && w.last_magnitude_instance_id.is_some()
+                    {
+                        if let Some(orig) = mag_origin_now.as_deref() {
+                            match tokio::time::timeout(
+                                Duration::from_secs(3),
+                                self.probe_magnitude_health_instance(orig),
+                            )
+                            .await
+                            {
+                                Ok((MagnitudeHealthProbe::Ready, Some(cur))) => {
+                                    w.last_magnitude_instance_id.as_deref() == Some(cur.as_str())
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if let Err(e) = self.check_cold_load_ram_admission_for(
+                        cfg,
+                        resolved_endpoint,
+                        active_model,
+                        false,
+                        live_same_instance,
+                        None,
+                        "carregar modelo",
+                    ) {
+                        if !live_same_instance {
+                            if w.magnitude_confirmed_resident
+                                || w.last_magnitude_confirmed_at.is_some()
+                                || w.last_magnitude_instance_id.is_some()
+                                || w.last_magnitude_model.is_some()
+                                || w.last_magnitude_pending_model.is_some()
+                            {
+                                w.magnitude_confirmed_resident = false;
+                                w.last_magnitude_confirmed_at = None;
+                                w.last_magnitude_instance_id = None;
+                                w.last_magnitude_model = None;
+                                w.last_magnitude_pending_model = None;
+                                w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                            }
+                            if let Some(ref mut lk) = ipc_excl {
+                                if lk.observed_last_magnitude_used_unix_secs.is_some() {
+                                    lk.set_last_magnitude_used_unix_secs(None);
+                                    if lk.persist_current_state().is_ok() {
+                                        commit_ipc_sync(&mut w, lk);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+                // Codex R46 P2 #5: Publish `active_lane = Magnitude` and `last_reconciled_at`
+                // ONLY AFTER live RAM admission has passed!
+                w.active_lane = ActiveGpuLane::Magnitude;
+                w.last_reconciled_at = Some(Instant::now());
+                newly_published_mag_origin = mag_origin_now.is_some() && !origin_already_known;
+                if mag_origin_changed {
+                    w.last_magnitude_model = None;
+                    w.last_magnitude_pending_model = None;
+                    w.magnitude_confirmed_resident = false;
+                    w.last_magnitude_confirmed_at = None;
+                    w.last_magnitude_instance_id = None;
+                    w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                    if let Some(ref mut lk) = ipc_excl {
+                        lk.set_last_magnitude_used_unix_secs(None);
+                        lk.set_last_magnitude_model(None);
+                    }
+                }
+                w.last_magnitude_origin = mag_origin_now.clone();
+                if let Some(ref mut lk) = ipc_excl {
+                    lk.set_last_magnitude_origin(mag_origin_now);
+                }
+                if !model_key.is_empty() {
+                    let local_mismatch = w
+                        .last_magnitude_model
+                        .as_deref()
+                        .is_some_and(|prev| !prev.eq_ignore_ascii_case(&model_key));
+                    let pending_mismatch = w
+                        .last_magnitude_pending_model
+                        .as_deref()
+                        .is_some_and(|prev| !prev.eq_ignore_ascii_case(&model_key));
+                    let ipc_prev_model = ipc_excl
+                        .as_ref()
+                        .and_then(|lk| lk.observed_last_magnitude_model.as_deref());
+                    let ipc_has_warm_ts = ipc_excl
+                        .as_ref()
+                        .and_then(|lk| lk.observed_last_magnitude_used_unix_secs)
+                        .is_some();
+                    let ipc_mismatch_or_unknown = match ipc_prev_model {
+                        Some(prev) => !prev.eq_ignore_ascii_case(&model_key),
+                        None => ipc_has_warm_ts && w.last_magnitude_model.is_none(),
+                    };
+                    if local_mismatch || pending_mismatch || ipc_mismatch_or_unknown {
+                        w.last_magnitude_model = None;
+                        w.magnitude_confirmed_resident = false;
+                        w.last_magnitude_confirmed_at = None;
+                        w.last_magnitude_instance_id = None;
+                        w.ownership_epoch = w.ownership_epoch.wrapping_add(1);
+                        if let Some(ref mut lk) = ipc_excl {
+                            lk.set_last_magnitude_used_unix_secs(None);
+                            lk.set_last_magnitude_model(None);
+                        }
+                    }
+                    // Codex R34 P1 #2: Record the admitted target model immediately (even before
+                    // post-turn confirmation!) so any overlapping request for a different model B
+                    // triggers `pending_mismatch` and bumps `ownership_epoch`!
+                    w.last_magnitude_pending_model = Some(model_key.clone());
                 }
             }
 
@@ -3679,6 +5504,7 @@ impl LocalEngineManager {
                 };
                 lk.set_unresolved_ollama_origins(&w.unresolved_ollama_origins);
                 lk.set_owned_ollama_models(&w.owned_ollama_models);
+                lk.set_unresolved_magnitude_origins(&w.unresolved_magnitude_origins);
                 lk.write_state_preserving_foreign_pending(target_lane, persisted_managed_pid)?;
                 commit_ipc_sync(&mut w, lk);
             }
@@ -3715,7 +5541,13 @@ impl LocalEngineManager {
                 None => true,
             };
             if confirmed_same_lane {
-                return Ok((w.downgrade(), ipc_shared, preload_state, epoch));
+                return Ok((
+                    w.downgrade(),
+                    ipc_shared,
+                    preload_state,
+                    epoch,
+                    newly_published_mag_origin,
+                ));
             }
             drop(ipc_shared);
             drop(w);
@@ -4120,27 +5952,97 @@ impl LocalEngineManager {
         // H-03 + H-04 + C2-H04 + C11-M06 + C12-M06: Hold GPU residency guard across local inference
         // turns ONLY — remote HTTPS endpoints do NOT consume local WDDM VRAM and MUST NOT clobber
         // local GPU lock state!
-        let (residency_guard, ipc_guard, preload_state_raw, primary_preload_state, ownership_epoch) = if is_local_gpu_dest {
-            let (g, ipc, p_raw, ep) = self
-                .acquire_gpu_residency_guard(cfg, &endpoint, target_lane, &model)
+        struct MagnitudeTurnBinding {
+            ipc_rev: u64,
+            ipc_nonce: Option<String>,
+            ipc_chain_id: Option<String>,
+            origin: Option<String>,
+            model_key: String,
+        }
+        let (
+            mut residency_guard,
+            mut ipc_guard,
+            preload_state_raw,
+            primary_preload_state,
+            primary_ownership_epoch,
+            pre_turn_magnitude_instance_id,
+            mag_turn_binding,
+        ) = if is_local_gpu_dest {
+            let (mut g, mut ipc, mut p_raw, mut ep, newly_published_mag_origin) = self
+                .acquire_gpu_residency_guard_inner(
+                    cfg,
+                    &endpoint,
+                    target_lane,
+                    &model,
+                    is_magnitude,
+                )
                 .await?;
-            // F-H04 + C10-M05 + C11-M06: Immediately AFTER acquiring execution & IPC guards and BEFORE
-            // dispatching `chat_once`, perform a LIVE residency probe reconciling BOTH cold-load
-            // RAM admission AND ownership classification!
-            let (resident_post_guard, p_reconciled) = if is_ollama {
+            // F-H04 + C10-M05 + C11-M06 + Codex R28 P1 #1 + R30 P1 #3:
+            // Immediately AFTER acquiring execution & IPC guards and BEFORE dispatching `chat_once`,
+            // perform ONE live residency probe. If an Ollama fast-path `AlreadyOwned` assumption is
+            // contradicted by live `/api/ps` (`ConfirmedAbsent` or `ConfirmedExternal`), durably
+            // purge stale ownership from BOTH memory AND IPC BEFORE `chat_once` (so cancelling
+            // `chat_once` via step timeout can NEVER leave stale ownership behind!).
+            let (resident_post_guard, p_reconciled, pre_mag_id) = if is_ollama {
                 if let Some(origin_base) = LocalEngineConfig::ollama_native_api_base_from_endpoint(&endpoint) {
-                    self.reconcile_post_lock_ollama_residency(&origin_base, &model, p_raw)
-                        .await
+                    let (mut r_ok, mut p_rec) = self
+                        .reconcile_post_lock_ollama_residency(&origin_base, &model, p_raw)
+                        .await;
+                    if p_raw == PreloadCheckState::AlreadyOwned
+                        && matches!(
+                            p_rec,
+                            PreloadCheckState::ConfirmedAbsent | PreloadCheckState::ConfirmedExternal
+                        )
+                    {
+                        drop(ipc);
+                        drop(g);
+                        let _ = self
+                            .reconcile_ollama_post_lock_observation(
+                                &origin_base,
+                                &model,
+                                p_raw,
+                                p_rec,
+                                ep,
+                            )
+                            .await?;
+                        let re = self
+                            .acquire_gpu_residency_guard(cfg, &endpoint, target_lane, &model)
+                            .await?;
+                        g = re.0;
+                        ipc = re.1;
+                        p_raw = re.2;
+                        ep = re.3;
+                        let rec2 = self
+                            .reconcile_post_lock_ollama_residency(&origin_base, &model, p_raw)
+                            .await;
+                        r_ok = rec2.0;
+                        p_rec = rec2.1;
+                    }
+                    (r_ok, p_rec, None)
                 } else {
-                    (false, PreloadCheckState::Unknown)
+                    (false, PreloadCheckState::Unknown, None)
                 }
             } else if LocalEngineConfig::is_magnitude_endpoint(&endpoint) {
-                // R7: Reuse the already-held `residency_guard` — NEVER re-acquire
-                // `self.residency_lock.read().await` here (deadlocks under Tokio's fair RwLock!).
-                (
-                    self.is_magnitude_model_resident_with_guard(&g, &model).await,
-                    p_raw,
-                )
+                let pre_id = if let Some(origin) = Self::magnitude_origin_from_endpoint(&endpoint) {
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.probe_magnitude_health_instance(&origin),
+                    )
+                    .await
+                    {
+                        Ok((MagnitudeHealthProbe::Ready, id)) => id,
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let local_resident = self.is_magnitude_model_resident_with_guard(&g, &model).await;
+                let live_same_instance = local_resident
+                    && matches!(
+                        (g.last_magnitude_instance_id.as_deref(), pre_id.as_deref()),
+                        (Some(exp), Some(cur)) if exp == cur
+                    );
+                (live_same_instance, p_raw, pre_id)
             } else {
                 let mut probe_le = cfg.clone();
                 probe_le.endpoint = endpoint.clone();
@@ -4148,7 +6050,7 @@ impl LocalEngineManager {
                 probe_le.coder_model = None;
                 probe_le.coder_endpoint = None;
                 probe_le.coder_backend = None;
-                (self.is_model_resident(&probe_le).await, p_raw)
+                (self.is_model_resident(&probe_le).await, p_raw, None)
             };
             if let Err(e) = self.check_cold_load_ram_admission_for(
                 cfg,
@@ -4159,28 +6061,78 @@ impl LocalEngineManager {
                 None,
                 "carregar modelo",
             ) {
+                let rollback_rev = g.last_synced_ipc_revision;
+                let rollback_nonce = g.last_synced_ipc_nonce.clone();
+                let rollback_chain = g.last_synced_ipc_chain_id.clone();
                 drop(ipc);
                 drop(g);
-                if is_ollama {
-                    if let Some(origin_base) =
-                        LocalEngineConfig::ollama_native_api_base_from_endpoint(&endpoint)
-                    {
-                        self.reconcile_ollama_post_lock_observation(
-                            &origin_base,
-                            &model,
-                            p_raw,
-                            p_reconciled,
+                if LocalEngineConfig::is_magnitude_endpoint(&endpoint) && !resident_post_guard {
+                    if newly_published_mag_origin {
+                        self.rollback_provisional_magnitude_origin_bounded(
                             ep,
+                            rollback_rev,
+                            rollback_nonce,
+                            rollback_chain,
+                            &model.trim().to_ascii_lowercase(),
+                            Self::magnitude_origin_from_endpoint(&endpoint),
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                    } else {
+                        self.invalidate_magnitude_residency_bounded(
+                            Some(ep),
+                            Duration::from_secs(1),
                         )
                         .await;
                     }
                 }
+                if is_ollama {
+                    if let Some(origin_base) =
+                        LocalEngineConfig::ollama_native_api_base_from_endpoint(&endpoint)
+                    {
+                        let _ = self
+                            .reconcile_ollama_post_lock_observation(
+                                &origin_base,
+                                &model,
+                                p_raw,
+                                p_reconciled,
+                                ep,
+                            )
+                            .await;
+                    }
+                }
                 return Err(e);
             }
-            (Some(g), ipc, p_raw, p_reconciled, ep)
+            let binding = if is_magnitude {
+                Some(MagnitudeTurnBinding {
+                    ipc_rev: g.last_synced_ipc_revision,
+                    ipc_nonce: g.last_synced_ipc_nonce.clone(),
+                    ipc_chain_id: g.last_synced_ipc_chain_id.clone(),
+                    origin: g.last_magnitude_origin.clone(),
+                    model_key: model.trim().to_ascii_lowercase(),
+                })
+            } else {
+                None
+            };
+            (Some(g), ipc, p_raw, p_reconciled, ep, pre_mag_id, binding)
         } else {
-            (None, None, PreloadCheckState::Unknown, PreloadCheckState::Unknown, 0)
+            (
+                None,
+                None,
+                PreloadCheckState::Unknown,
+                PreloadCheckState::Unknown,
+                0,
+                None,
+                None,
+            )
         };
+        let _magnitude_in_flight_guard =
+            if is_local_gpu_dest && target_lane == ActiveGpuLane::Magnitude {
+                self.magnitude_in_flight.fetch_add(1, Ordering::SeqCst);
+                Some(InFlightGuard(self.magnitude_in_flight.clone()))
+            } else {
+                None
+            };
 
         let primary = self
             .chat_once(
@@ -4198,26 +6150,209 @@ impl LocalEngineManager {
 
         let primary_succeeded = primary.is_ok();
         if is_local_gpu_dest && target_lane == ActiveGpuLane::Magnitude {
+            // Codex R29 P2 #6: Probe live Magnitude `/health` on BOTH succeeded AND failed turns
+            // so a mid-turn daemon restart causing a connection reset or HTTP 500 ALSO clears
+            // stale IPC warm timestamps cleanly!
+            let post_turn_instance_id =
+                if let Some(origin) = Self::magnitude_origin_from_endpoint(&endpoint) {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.probe_magnitude_health_instance(&origin),
+                    )
+                    .await
+                    {
+                        Ok((MagnitudeHealthProbe::Ready, id)) => id,
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            let confirmed_continuous_instance_id = match (
+                pre_turn_magnitude_instance_id.as_deref(),
+                post_turn_instance_id.as_deref(),
+            ) {
+                (Some(pre), Some(post)) if pre == post => Some(post.to_string()),
+                _ => None,
+            };
+            let continuity_lost = confirmed_continuous_instance_id.is_none();
             drop(residency_guard);
             drop(ipc_guard);
-            let mut w = self.residency_lock.write().await;
-            if w.active_lane == ActiveGpuLane::Magnitude && w.ownership_epoch == ownership_epoch {
-                if primary_succeeded {
-                    w.last_magnitude_model = Some(model.trim().to_ascii_lowercase());
-                    w.magnitude_confirmed_resident = true;
-                    w.last_magnitude_confirmed_at = Some(Instant::now());
-                } else {
-                    w.magnitude_confirmed_resident = false;
-                    w.last_magnitude_confirmed_at = None;
-                    if let Err(ref e) = primary {
-                        let s = e.to_string().to_ascii_lowercase();
-                        if s.contains("409") || s.contains("unloaded") || s.contains("stopped") {
+            // Codex R28 P2 #4 & #5: Bound BOTH `residency_lock.write()` AND IPC acquisition
+            // across success stamping, mid-turn restart IPC clearing, AND HTTP 409 cleanup!
+            let post_deadline = Instant::now() + Duration::from_secs(3);
+            if let Ok(mut w) = tokio::time::timeout(
+                post_deadline.saturating_duration_since(Instant::now()),
+                self.residency_lock.write(),
+            )
+            .await
+            {
+                // Codex R34 P1 #2: Bind post-turn Magnitude stamping strictly to the EXACT
+                // `(ownership_epoch, ipc_rev, ipc_nonce, ipc_chain_id, origin, model)` captured
+                // when this turn's guard was acquired — rejecting stale completions from an earlier
+                // unconfirmed request even if a concurrent request for another model was cancelled!
+                let binding_matches_local = mag_turn_binding.as_ref().is_some_and(|b| {
+                    w.active_lane == ActiveGpuLane::Magnitude
+                        && w.ownership_epoch == primary_ownership_epoch
+                        && w.last_synced_ipc_revision == b.ipc_rev
+                        && w.last_synced_ipc_nonce == b.ipc_nonce
+                        && w.last_synced_ipc_chain_id == b.ipc_chain_id
+                        && w.last_magnitude_origin == b.origin
+                        && (w.last_magnitude_pending_model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(&b.model_key))
+                            || w.last_magnitude_model
+                                .as_deref()
+                                .is_some_and(|m| m.eq_ignore_ascii_case(&b.model_key)))
+                });
+                if let (true, Some(ref binding)) = (binding_matches_local, mag_turn_binding.as_ref())
+                {
+                    let ipc_matches_binding = |lk: &CrossProcessGpuLock| -> bool {
+                        lk.observed_lane == ActiveGpuLane::Magnitude
+                            && lk.observed_state_revision == binding.ipc_rev
+                            && lk.observed_state_nonce == binding.ipc_nonce
+                            && lk.observed_state_chain_id == binding.ipc_chain_id
+                            && lk.observed_last_magnitude_origin == binding.origin
+                    };
+                    let clear_ipc_warm_bounded = |w: &mut ResidencyState,
+                                                  ipc_excl_opt: Option<CrossProcessGpuLock>| {
+                        if let Some(mut ipc_excl) = ipc_excl_opt {
+                            if ipc_matches_binding(&ipc_excl) {
+                                if ipc_excl.observed_last_magnitude_used_unix_secs.is_some()
+                                    || ipc_excl.observed_last_magnitude_model.is_some()
+                                {
+                                    ipc_excl.set_last_magnitude_used_unix_secs(None);
+                                    ipc_excl.set_last_magnitude_model(None);
+                                    if ipc_excl.persist_current_state().is_ok() {
+                                        commit_ipc_sync(w, &ipc_excl);
+                                    }
+                                }
+                            } else {
+                                // Codex R37 P1 #1: IPC disappeared, reset, rolled back, or diverged
+                                // during an inference whose continuity could not be verified -> sync
+                                // divergence AND re-anchor any retained origins/managed owners BEFORE
+                                // releasing the exclusive IPC lock!
+                                let _ = sync_residency_from_authoritative_ipc(w, &ipc_excl);
+                                let _ = Self::reanchor_retained_magnitude_origin_if_ipc_lost(
+                                    w,
+                                    Some(&mut ipc_excl),
+                                );
+                            }
+                        }
+                    };
+                    if primary_succeeded {
+                        if let Some(stable_id) = confirmed_continuous_instance_id {
+                            // Verify IPC continuity FIRST when cross-process IPC is enabled so a
+                            // sibling process switch to another model/lane prevents even local
+                            // warm certification of a stale model!
+                            let mut allow_local_stamp = self.ipc_lock_path.is_none();
+                            if self.ipc_lock_path.is_some() {
+                                let rem = post_deadline.saturating_duration_since(Instant::now());
+                                if !rem.is_zero() {
+                                    if let Ok(Some(mut ipc_excl)) =
+                                        CrossProcessGpuLock::try_acquire_bounded(
+                                            self.ipc_lock_path.clone(),
+                                            true,
+                                            rem,
+                                        )
+                                        .await
+                                    {
+                                        if ipc_matches_binding(&ipc_excl) {
+                                            let now_unix = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_secs())
+                                                .unwrap_or(0);
+                                            let needs_stamp = ipc_excl
+                                                .observed_last_magnitude_used_unix_secs
+                                                .map(|prev| now_unix.saturating_sub(prev) >= 60)
+                                                .unwrap_or(true)
+                                                || ipc_excl.observed_last_magnitude_model.as_deref()
+                                                    != Some(binding.model_key.as_str());
+                                            if needs_stamp && now_unix > 0 {
+                                                ipc_excl
+                                                    .set_last_magnitude_used_unix_secs(Some(now_unix));
+                                                ipc_excl.set_last_magnitude_model(Some(
+                                                    binding.model_key.clone(),
+                                                ));
+                                                if ipc_excl.persist_current_state().is_ok() {
+                                                    commit_ipc_sync(&mut w, &ipc_excl);
+                                                    allow_local_stamp = true;
+                                                }
+                                            } else {
+                                                allow_local_stamp = true;
+                                            }
+                                        } else {
+                                            // Sibling process already changed IPC state (or IPC
+                                            // disappeared/rolled back): adopt divergence AND
+                                            // immediately re-anchor any retained origins before
+                                            // releasing the exclusive IPC lock (Codex R36 P1 #1)!
+                                            let _ = sync_residency_from_authoritative_ipc(
+                                                &mut w,
+                                                &ipc_excl,
+                                            );
+                                            let _ = Self::reanchor_retained_magnitude_origin_if_ipc_lost(
+                                                &mut w,
+                                                Some(&mut ipc_excl),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if allow_local_stamp {
+                                w.last_magnitude_model = Some(binding.model_key.clone());
+                                w.last_magnitude_pending_model = Some(binding.model_key.clone());
+                                w.magnitude_confirmed_resident = true;
+                                w.last_magnitude_confirmed_at = Some(Instant::now());
+                                w.last_magnitude_instance_id = Some(stable_id);
+                            }
+                        } else {
+                            // Codex R28 P2 #5: Mid-turn restart (or missing boot id): clear BOTH
+                            // local confirmation AND matching IPC warm timestamp cleanly (bounded)!
+                            w.magnitude_confirmed_resident = false;
+                            w.last_magnitude_confirmed_at = None;
+                            w.last_magnitude_instance_id = None;
                             w.last_magnitude_model = None;
+                            w.last_magnitude_pending_model = None;
+                            let rem = post_deadline.saturating_duration_since(Instant::now());
+                            if !rem.is_zero() {
+                                if let Ok(ipc_opt) = CrossProcessGpuLock::try_acquire_bounded(
+                                    self.ipc_lock_path.clone(),
+                                    true,
+                                    rem,
+                                )
+                                .await
+                                {
+                                    clear_ipc_warm_bounded(&mut w, ipc_opt);
+                                }
+                            }
+                        }
+                    } else {
+                        w.magnitude_confirmed_resident = false;
+                        w.last_magnitude_confirmed_at = None;
+                        w.last_magnitude_instance_id = None;
+                        let explicit_unload = primary.as_ref().err().is_some_and(|e| {
+                            let s = e.to_string().to_ascii_lowercase();
+                            s.contains("409") || s.contains("unloaded") || s.contains("stopped")
+                        });
+                        if explicit_unload || continuity_lost {
+                            w.last_magnitude_model = None;
+                            w.last_magnitude_pending_model = None;
+                            let rem = post_deadline.saturating_duration_since(Instant::now());
+                            if !rem.is_zero() {
+                                if let Ok(ipc_opt) = CrossProcessGpuLock::try_acquire_bounded(
+                                    self.ipc_lock_path.clone(),
+                                    true,
+                                    rem,
+                                )
+                                .await
+                                {
+                                    clear_ipc_warm_bounded(&mut w, ipc_opt);
+                                }
+                            }
                         }
                     }
                 }
+                drop(w);
             }
-            drop(w);
             return primary;
         }
         let needs_fallback = if pinned {
@@ -4236,11 +6371,13 @@ impl LocalEngineManager {
             }
         };
 
+        let mut fallback_ownership_epoch = primary_ownership_epoch;
         let mut final_res = primary;
-        // C12-M06: Track fallback ownership observations and execution outcome completely
-        // independently of the primary model so neither failed-primary cleanup nor
-        // false-refusal primary load recording is ever bypassed!
-        let mut fallback_outcome: Option<(String, PreloadCheckState, PreloadCheckState, bool)> = None;
+        // C12-M06 + Codex R32 P1 #3: Track fallback ownership observations and execution outcome
+        // with its OWN `fallback_ownership_epoch` completely distinct from `primary_ownership_epoch`
+        // so primary ownership is NEVER resurrected under a reacquired fallback epoch!
+        let mut fallback_outcome: Option<(String, PreloadCheckState, PreloadCheckState, bool, bool)> =
+            None;
 
         if needs_fallback {
             let backends = self.probe_backends_filtered(cfg, require_loopback).await;
@@ -4264,10 +6401,11 @@ impl LocalEngineManager {
                 fb_eq.local_engine.coder_model = None;
                 fb_eq.local_engine.coder_endpoint = None;
                 fb_eq.local_engine.coder_backend = None;
+                let mut primary_already_reconciled = false;
                 let (fb_resident_post_guard, fb_preload_raw, fb_preload_state) =
                     if let Some(origin_base) = LocalEngineConfig::ollama_native_api_base_from_endpoint(&endpoint) {
                         let fb_key = fallback_model.trim().to_ascii_lowercase();
-                        let fb_raw = if let Some(ref rg) = residency_guard {
+                        let mut fb_raw = if let Some(ref rg) = residency_guard {
                             if rg
                                 .owned_ollama_models
                                 .iter()
@@ -4286,9 +6424,83 @@ impl LocalEngineManager {
                         } else {
                             PreloadCheckState::Unknown
                         };
-                        let (fb_res_now, fb_rec) = self
+                        let (mut fb_res_now, mut fb_rec) = self
                             .reconcile_post_lock_ollama_residency(&origin_base, &fallback_model, fb_raw)
                             .await;
+                        // Codex R31 P1 #5 + R32 P1 #3: Mirror primary contradiction reconciliation on
+                        // automatic Ollama fallback! Finalize primary (whether succeeded or failed!)
+                        // under its ORIGINAL `primary_ownership_epoch` BEFORE purging stale fallback
+                        // ownership and reacquiring guards into a separate `fallback_ownership_epoch`!
+                        if fb_raw == PreloadCheckState::AlreadyOwned
+                            && matches!(
+                                fb_rec,
+                                PreloadCheckState::ConfirmedAbsent
+                                    | PreloadCheckState::ConfirmedExternal
+                            )
+                        {
+                            let _ = ipc_guard.take();
+                            let _ = residency_guard.take();
+                            if primary_succeeded {
+                                self.record_ollama_load_succeeded(
+                                    &origin_base,
+                                    &model,
+                                    primary_preload_state,
+                                    primary_ownership_epoch,
+                                )
+                                .await?;
+                                primary_already_reconciled = true;
+                            } else {
+                                fallback_ownership_epoch = match self
+                                    .reconcile_ollama_post_lock_observation(
+                                        &origin_base,
+                                        &model,
+                                        preload_state_raw,
+                                        primary_preload_state,
+                                        primary_ownership_epoch,
+                                    )
+                                    .await
+                                {
+                                    Ok(ep) => {
+                                        primary_already_reconciled = true;
+                                        ep
+                                    }
+                                    Err(re) => {
+                                        tracing::warn!(error = %re, "Falha ao persistir reconciliação primária antes do fallback Ollama");
+                                        primary_ownership_epoch
+                                    }
+                                };
+                            }
+                            let _ = self
+                                .reconcile_ollama_post_lock_observation(
+                                    &origin_base,
+                                    &fallback_model,
+                                    fb_raw,
+                                    fb_rec,
+                                    fallback_ownership_epoch,
+                                )
+                                .await?;
+                            let re = self
+                                .acquire_gpu_residency_guard(
+                                    cfg,
+                                    &endpoint,
+                                    target_lane,
+                                    &fallback_model,
+                                )
+                                .await?;
+                            residency_guard = Some(re.0);
+                            ipc_guard = re.1;
+                            fb_raw = re.2;
+                            fallback_ownership_epoch = re.3;
+                            let rec2 = self
+                                .reconcile_post_lock_ollama_residency(
+                                    &origin_base,
+                                    &fallback_model,
+                                    fb_raw,
+                                )
+                                .await;
+                            fb_res_now = rec2.0;
+                            fb_rec = rec2.1;
+                        }
                         (fb_res_now, fb_raw, fb_rec)
                     } else {
                         (false, PreloadCheckState::Unknown, PreloadCheckState::Unknown)
@@ -4310,7 +6522,13 @@ impl LocalEngineManager {
                     tracing::warn!(
                         "Skipping Ollama fallback `{fallback_model}` due to cold-load RAM admission guard (need >= {min_ram} MiB, spill ~{spill_mb} MiB, avail {fresh_ram} MiB)"
                     );
-                    fallback_outcome = Some((fallback_model, fb_preload_raw, fb_preload_state, false));
+                    fallback_outcome = Some((
+                        fallback_model,
+                        fb_preload_raw,
+                        fb_preload_state,
+                        false,
+                        primary_already_reconciled,
+                    ));
                 } else {
                     tracing::warn!(
                         "Primary local model `{model}` stalled or false-refused; auto-failing over turn to VRAM-safe `{fallback_model}`"
@@ -4330,11 +6548,23 @@ impl LocalEngineManager {
                         .await
                     {
                         Ok(fb) => {
-                            fallback_outcome = Some((fallback_model, fb_preload_raw, fb_preload_state, true));
+                            fallback_outcome = Some((
+                                fallback_model,
+                                fb_preload_raw,
+                                fb_preload_state,
+                                true,
+                                primary_already_reconciled,
+                            ));
                             final_res = Ok(fb);
                         }
                         Err(_) => {
-                            fallback_outcome = Some((fallback_model, fb_preload_raw, fb_preload_state, false));
+                            fallback_outcome = Some((
+                                fallback_model,
+                                fb_preload_raw,
+                                fb_preload_state,
+                                false,
+                                primary_already_reconciled,
+                            ));
                         }
                     }
                 }
@@ -4347,32 +6577,47 @@ impl LocalEngineManager {
         drop(residency_guard);
         if is_ollama {
             if let Some(origin_base) = LocalEngineConfig::ollama_native_api_base_from_endpoint(&endpoint) {
-                // Step 1: Always reconcile primary model independently of fallback!
-                let epoch_after_primary = if primary_succeeded {
+                let primary_pre_reconciled = fallback_outcome
+                    .as_ref()
+                    .map(|(_, _, _, _, done)| *done)
+                    .unwrap_or(false);
+                // Step 1: Always reconcile primary model under its ORIGINAL `primary_ownership_epoch`
+                // (never reusing a reacquired `fallback_ownership_epoch` — Codex R32 P1 #3!).
+                let epoch_after_primary = if primary_pre_reconciled {
+                    fallback_ownership_epoch
+                } else if primary_succeeded {
                     if let Err(pe) = self
                         .record_ollama_load_succeeded(
                             &origin_base,
                             &model,
                             primary_preload_state,
-                            ownership_epoch,
+                            primary_ownership_epoch,
                         )
                         .await
                     {
                         return Err(pe);
                     }
-                    ownership_epoch
+                    fallback_ownership_epoch
                 } else {
-                    self.reconcile_ollama_post_lock_observation(
-                        &origin_base,
-                        &model,
-                        preload_state_raw,
-                        primary_preload_state,
-                        ownership_epoch,
-                    )
-                    .await
+                    match self
+                        .reconcile_ollama_post_lock_observation(
+                            &origin_base,
+                            &model,
+                            preload_state_raw,
+                            primary_preload_state,
+                            primary_ownership_epoch,
+                        )
+                        .await
+                    {
+                        Ok(ep) => ep,
+                        Err(re) => {
+                            tracing::warn!(error = %re, "Falha ao persistir reconciliação IPC Ollama após erro");
+                            fallback_ownership_epoch
+                        }
+                    }
                 };
                 // Step 2: Independently reconcile fallback model if it was probed/attempted!
-                if let Some((fb_model, fb_raw, fb_state, fb_succeeded)) = fallback_outcome {
+                if let Some((fb_model, fb_raw, fb_state, fb_succeeded, _)) = fallback_outcome {
                     if fb_succeeded {
                         if let Err(pe) = self
                             .record_ollama_load_succeeded(
@@ -4385,15 +6630,17 @@ impl LocalEngineManager {
                         {
                             return Err(pe);
                         }
-                    } else {
-                        self.reconcile_ollama_post_lock_observation(
+                    } else if let Err(re) = self
+                        .reconcile_ollama_post_lock_observation(
                             &origin_base,
                             &fb_model,
                             fb_raw,
                             fb_state,
                             epoch_after_primary,
                         )
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(error = %re, "Falha ao persistir reconciliação IPC Ollama após fallback");
                     }
                 }
             }
@@ -6787,6 +9034,10 @@ mod tests {
                     owned_ollama_models: vec![],
                     state_nonce: None,
                     state_chain_id: None,
+                    last_magnitude_used_unix_secs: None,
+                    last_magnitude_origin: None,
+                    last_magnitude_model: None,
+                    unresolved_magnitude_origins: vec![],
                 })
                 .unwrap(),
             )
@@ -7682,6 +9933,10 @@ mod tests {
                     owned_ollama_models: vec![],
                     state_nonce: None,
                     state_chain_id: None,
+                    last_magnitude_used_unix_secs: None,
+                    last_magnitude_origin: None,
+                    last_magnitude_model: None,
+                    unresolved_magnitude_origins: vec![],
                 })
                 .unwrap(),
             )
@@ -9038,5 +11293,1910 @@ mod tests {
             }
             assert!(!mgr.should_defer_background_ollama().await);
         }
+    }
+
+    #[tokio::test]
+    async fn cross_process_magnitude_warm_and_sibling_ollama_ownership_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lock_dir = std::env::temp_dir().join(format!("equinox_xproc_mag_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let lock_path = lock_dir.join("gpu_residency.lock");
+
+        let keep_alive_zero_hits = Arc::new(AtomicUsize::new(0));
+        let ollama_resident = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kaz = keep_alive_zero_hits.clone();
+        let ol_res = ollama_resident.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let kaz = kaz.clone();
+                let ol_res = ol_res.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.starts_with("GET /api/ps") {
+                        if ol_res.load(Ordering::SeqCst) {
+                            r#"{"models":[{"name":"granite4:tiny-h"}]}"#
+                        } else {
+                            r#"{"models":[]}"#
+                        }
+                    } else if req.starts_with("POST /api/generate")
+                        && (req.contains("\"keep_alive\":0") || req.contains("\"keep_alive\": 0"))
+                    {
+                        kaz.fetch_add(1, Ordering::SeqCst);
+                        ol_res.store(false, Ordering::SeqCst);
+                        r#"{"done":true}"#
+                    } else {
+                        r#"{"done":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut mag_cfg = crate::config::EquinoxConfig::default().local_engine;
+        mag_cfg.mode = "external".into();
+        mag_cfg.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+        mag_cfg.model = "qwen4-35b-a3b".into();
+
+        // Part A: Manager A transitions to Magnitude & stamps cross-process warm timestamp.
+        let mgr_a = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+            .with_ipc_lock_path(lock_path.clone());
+        let mgr_b = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+            .with_ipc_lock_path(lock_path.clone());
+        {
+            let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+            ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+        }
+        // Fresh sibling Manager B (e.g. `equinox mcp`) immediately sees Magnitude warm!
+        assert!(
+            mgr_b.is_magnitude_warm(600).await,
+            "sibling process must detect warm Magnitude via IPC state file"
+        );
+        assert!(
+            !mgr_b.is_magnitude_confirmed_warm_locally("qwen4-35b-a3b", 600).await,
+            "local cold-load SLA check must remain conservative across processes/restarts"
+        );
+        // Verify model mismatch & IPC divergence both invalidate local warm SLA check:
+        {
+            let mut r = mgr_a.residency_lock.write().await;
+            let ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), false)
+                .await
+                .unwrap()
+                .unwrap();
+            r.active_lane = ActiveGpuLane::Magnitude;
+            r.magnitude_confirmed_resident = true;
+            r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+            r.last_magnitude_confirmed_at = Some(Instant::now());
+            commit_ipc_sync(&mut r, &ipc);
+        }
+        assert!(mgr_a.is_magnitude_confirmed_warm_locally("qwen4-35b-a3b", 600).await);
+        assert!(
+            !mgr_a.is_magnitude_confirmed_warm_locally("other-model-70b", 600).await,
+            "switching requested Magnitude model must return false so cold SLA applies"
+        );
+        // Codex R25 P2 #7: Restarting or stopping the Magnitude service independently MUST
+        // invalidate warm residency so the next work order receives the cold-load Step-1 timeout!
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mag_port = mag_listener.local_addr().unwrap().port();
+            let mag_origin = format!("http://127.0.0.1:{mag_port}");
+            let mag_ep = format!("{mag_origin}/inference/v1");
+            let mag_gen = Arc::new(AtomicU64::new(1));
+            let mag_gen_srv = mag_gen.clone();
+            let mag_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = mag_listener.accept().await else {
+                        break;
+                    };
+                    let g = mag_gen_srv.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /inference/v1/models") {
+                            r#"{"data":[{"id":"qwen4-35b-a3b"}]}"#.to_string()
+                        } else {
+                            format!(
+                                r#"{{"service":"magnitude-acn","id":"boot-{g}","pid":{},"state":{{"_tag":"Ready"}}}}"#,
+                                1000 + g
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            {
+                let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                ipc.set_last_magnitude_origin(Some(mag_origin.clone()));
+                ipc.persist_current_state().unwrap();
+                let mut r = mgr_a.residency_lock.write().await;
+                r.last_magnitude_origin = Some(mag_origin.clone());
+                r.last_magnitude_instance_id = Some("boot-1:1001".into());
+                commit_ipc_sync(&mut r, &ipc);
+            }
+            assert!(
+                mgr_a
+                    .is_magnitude_confirmed_warm_for_endpoint(&mag_ep, "qwen4-35b-a3b", 600)
+                    .await,
+                "same live Magnitude boot instance (boot-1:1001) must remain warm"
+            );
+            // Codex R44 P2 #7: Probing a DIFFERENT offline Magnitude origin for the same model
+            // MUST return false WITHOUT invalidating the active origin's warm residency or IPC!
+            {
+                let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let closed_port = closed_listener.local_addr().unwrap().port();
+                drop(closed_listener);
+                let other_ep = format!("http://127.0.0.1:{closed_port}/inference/v1");
+                assert!(
+                    !mgr_a
+                        .is_magnitude_confirmed_warm_for_endpoint(&other_ep, "qwen4-35b-a3b", 600)
+                        .await,
+                    "Codex R44 P2 #7: different Magnitude origin must return false"
+                );
+                assert!(
+                    mgr_a
+                        .is_magnitude_confirmed_warm_for_endpoint(&mag_ep, "qwen4-35b-a3b", 600)
+                        .await,
+                    "Codex R44 P2 #7: probing a different Magnitude origin MUST NOT invalidate the live active origin!"
+                );
+            }
+            // Independent restart -> new boot id/pid (boot-2:1002)!
+            mag_gen.store(2, Ordering::SeqCst);
+            assert!(
+                !mgr_a
+                    .is_magnitude_confirmed_warm_for_endpoint(&mag_ep, "qwen4-35b-a3b", 600)
+                    .await,
+                "Codex R25 P2 #7: restarted Magnitude service with new id/pid MUST invalidate warm SLA!"
+            );
+            assert!(
+                !mgr_a.residency_lock.read().await.magnitude_confirmed_resident,
+                "Codex R25 P2 #7: residency must be cleared after restart mismatch!"
+            );
+            // Codex R26 P1 #2: Restarted Magnitude with low RAM MUST fail cold-load RAM admission
+            // via BOTH `is_model_resident` AND `chat_loopback_only`!
+            {
+                let mut low_ram_cfg = crate::config::EquinoxConfig::default().local_engine;
+                low_ram_cfg.endpoint = mag_ep.clone();
+                low_ram_cfg.model = "qwen4-35b-a3b".into();
+                low_ram_cfg.mode = "external".into();
+                let mgr_low = LocalEngineManager::new_for_test(&low_ram_cfg, Some(16_384), None)
+                    .with_ipc_lock_path(lock_path.clone())
+                    .with_ram_available_override_mb(1024);
+                {
+                    let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                    ipc.set_last_magnitude_origin(Some(mag_origin.clone()));
+                    ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                    let mut r = mgr_low.residency_lock.write().await;
+                    r.active_lane = ActiveGpuLane::Magnitude;
+                    r.magnitude_confirmed_resident = true;
+                    r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                    r.last_magnitude_origin = Some(mag_origin.clone());
+                    r.last_magnitude_confirmed_at = Some(Instant::now());
+                    // Stale pre-restart boot identity (live mock now serves boot-2:1002!)
+                    r.last_magnitude_instance_id = Some("boot-1:1001".into());
+                    commit_ipc_sync(&mut r, &ipc);
+                }
+                assert!(
+                    !mgr_low.is_model_resident(&low_ram_cfg).await,
+                    "Codex R26 P1 #2: restarted Magnitude MUST NOT pass is_model_resident!"
+                );
+                // Re-seed stale boot-1 identity and test direct `chat_loopback_only` RAM gate!
+                {
+                    let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                    ipc.set_last_magnitude_origin(Some(mag_origin.clone()));
+                    ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                    let mut r = mgr_low.residency_lock.write().await;
+                    r.active_lane = ActiveGpuLane::Magnitude;
+                    r.magnitude_confirmed_resident = true;
+                    r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                    r.last_magnitude_origin = Some(mag_origin.clone());
+                    r.last_magnitude_confirmed_at = Some(Instant::now());
+                    r.last_magnitude_instance_id = Some("boot-1:1001".into());
+                    commit_ipc_sync(&mut r, &ipc);
+                }
+                let msgs = vec![json!({"role":"user","content":"hi"})];
+                let err_ram = mgr_low
+                    .chat_loopback_only(&low_ram_cfg, &msgs, None, 0.1, 16)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err_ram.contains("Proteção anti-crash"),
+                    "Codex R26 P1 #2: restarted Magnitude under low RAM MUST be rejected by RAM admission, got: {err_ram}"
+                );
+            }
+            // Codex R26 P2 #3 & #4:
+            // - Concurrent eviction during `/health` probe MUST fail post-probe revalidation!
+            // - Bounded invalidation MUST NOT block indefinitely when another handle holds IPC lock!
+            {
+                let delay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let delay_port = delay_listener.local_addr().unwrap().port();
+                let delay_origin = format!("http://127.0.0.1:{delay_port}");
+                let delay_ep = format!("{delay_origin}/inference/v1");
+                let delay_srv = tokio::spawn(async move {
+                    if let Ok((mut s, _)) = delay_listener.accept().await {
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let body = r#"{"service":"magnitude-acn","id":"boot-2","pid":1002,"state":{"_tag":"Ready"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+                {
+                    let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                    ipc.set_last_magnitude_origin(Some(delay_origin.clone()));
+                    ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                    let mut r = mgr_a.residency_lock.write().await;
+                    r.active_lane = ActiveGpuLane::Magnitude;
+                    r.magnitude_confirmed_resident = true;
+                    r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                    r.last_magnitude_origin = Some(delay_origin.clone());
+                    r.last_magnitude_confirmed_at = Some(Instant::now());
+                    r.last_magnitude_instance_id = Some("boot-2:1002".into());
+                    commit_ipc_sync(&mut r, &ipc);
+                }
+                let mgr_probe = mgr_a.clone();
+                let ep_probe = delay_ep.clone();
+                let probe_task = tokio::spawn(async move {
+                    mgr_probe
+                        .is_magnitude_confirmed_warm_for_endpoint(&ep_probe, "qwen4-35b-a3b", 600)
+                        .await
+                });
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                // Concurrent cross-process eviction while `/health` is in flight on SAME daemon boot-2!
+                {
+                    let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    ipc.write_state(ActiveGpuLane::Ollama, None).unwrap();
+                }
+                assert!(
+                    !probe_task.await.unwrap(),
+                    "Codex R26 P2 #3: concurrent eviction during /health probe MUST fail post-probe warm revalidation!"
+                );
+                delay_srv.abort();
+
+                // P2 #4: Hold exclusive IPC lock -> bounded invalidation MUST return well within 500ms!
+                let _held_ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                {
+                    let mut r = mgr_a.residency_lock.write().await;
+                    r.active_lane = ActiveGpuLane::Magnitude;
+                    r.magnitude_confirmed_resident = true;
+                    r.last_magnitude_instance_id = Some("boot-2:1002".into());
+                }
+                let t_inv = Instant::now();
+                mgr_a
+                    .invalidate_magnitude_residency_bounded(None, Duration::from_millis(120))
+                    .await;
+                assert!(
+                    t_inv.elapsed() < Duration::from_secs(1),
+                    "Codex R26 P2 #4: bounded invalidation must not block on held IPC lock (took {:?})",
+                    t_inv.elapsed()
+                );
+                assert!(
+                    !mgr_a.residency_lock.read().await.magnitude_confirmed_resident,
+                    "in-memory residency must still be cleared immediately even when IPC lock is busy"
+                );
+                drop(_held_ipc);
+
+                // Codex R27 P2 #5: Holding `residency_lock.write()` MUST NOT hang warm-residency probes!
+                let _held_res = mgr_a.residency_lock.write().await;
+                let t_probe = Instant::now();
+                assert!(
+                    !mgr_a
+                        .is_magnitude_confirmed_warm_for_endpoint(&mag_ep, "qwen4-35b-a3b", 600)
+                        .await,
+                    "Codex R27 P2 #5: warm probe must return conservative false on lock timeout"
+                );
+                assert!(
+                    t_probe.elapsed() < Duration::from_secs(6),
+                    "Codex R27 P2 #5: warm probe must stay bounded under residency_lock contention (took {:?})",
+                    t_probe.elapsed()
+                );
+                drop(_held_res);
+
+                // Codex R27 P1 #1: Magnitude daemon restarting BETWEEN chat_once completion and
+                // post-turn /health probe MUST NOT publish warm residency for the new cold boot!
+                {
+                    let restart_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let restart_port = restart_listener.local_addr().unwrap().port();
+                    let restart_ep = format!("http://127.0.0.1:{restart_port}/inference/v1");
+                    let boot_id = Arc::new(AtomicU64::new(1));
+                    let boot_srv_id = boot_id.clone();
+                    let restart_srv = tokio::spawn(async move {
+                        loop {
+                            let Ok((mut s, _)) = restart_listener.accept().await else { break };
+                            let bid = boot_srv_id.clone();
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                let n = s.read(&mut buf).await.unwrap_or(0);
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let body = if req.starts_with("GET /inference/v1/models") {
+                                    r#"{"data":[{"id":"qwen4-35b-a3b"}]}"#.to_string()
+                                } else if req.starts_with("POST ") {
+                                    // Simulate independent daemon restart right as inference finishes!
+                                    bid.store(2, Ordering::SeqCst);
+                                    r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":4}}"#.to_string()
+                                } else {
+                                    let g = bid.load(Ordering::SeqCst);
+                                    format!(
+                                        r#"{{"service":"magnitude-acn","id":"mid-restart-{g}","pid":{},"state":{{"_tag":"Ready"}}}}"#,
+                                        2000 + g
+                                    )
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = s.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    });
+                    let mut rcfg = crate::config::EquinoxConfig::default().local_engine;
+                    rcfg.endpoint = restart_ep.clone();
+                    rcfg.model = "qwen4-35b-a3b".into();
+                    rcfg.mode = "external".into();
+                    let mgr_rst = LocalEngineManager::new_for_test(&rcfg, Some(16_384), None)
+                        .with_ipc_lock_path(lock_path.clone())
+                        .with_ram_available_override_mb(24_000);
+                    // Seed warm IPC timestamp before mid-turn restart to test R28 P2 #5 clearing!
+                    {
+                        let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                        ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                        let mut r = mgr_rst.residency_lock.write().await;
+                        r.active_lane = ActiveGpuLane::Magnitude;
+                        r.magnitude_confirmed_resident = true;
+                        r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                        r.last_magnitude_confirmed_at = Some(Instant::now());
+                        r.last_magnitude_instance_id = Some("mid-restart-1:2001".into());
+                        commit_ipc_sync(&mut r, &ipc);
+                    }
+                    let msgs = vec![json!({"role":"user","content":"hi"})];
+                    mgr_rst
+                        .chat_loopback_only(&rcfg, &msgs, None, 0.1, 16)
+                        .await
+                        .expect("turn itself succeeds on boot-1");
+                    assert!(
+                        !mgr_rst.residency_lock.read().await.magnitude_confirmed_resident,
+                        "Codex R27 P1 #1: mid-turn restart (boot-1 -> boot-2) MUST NOT confirm warm residency for cold boot-2!"
+                    );
+                    assert!(
+                        !mgr_b.is_magnitude_warm(600).await,
+                        "Codex R28 P2 #5: mid-turn restart MUST also clear previous IPC warm timestamp for sibling processes!"
+                    );
+                    restart_srv.abort();
+                }
+
+                // Codex R29 P1 #1/#2/#3 regressions:
+                // 1) Failed Magnitude stop MUST block transition to Ollama/Other/ManagedLlama fail-closed!
+                {
+                    let mgr_stop_fail = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+                        .with_ipc_lock_path(lock_path.clone())
+                        .with_test_magnitude_stop_override(false);
+                    {
+                        let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                        let mut r = mgr_stop_fail.residency_lock.write().await;
+                        r.active_lane = ActiveGpuLane::Magnitude;
+                        r.magnitude_confirmed_resident = true;
+                        commit_ipc_sync(&mut r, &ipc);
+                    }
+                    let err_stop = mgr_stop_fail
+                        .acquire_gpu_residency_guard(&mag_cfg, &format!("{origin}/v1"), ActiveGpuLane::Ollama, "qwen3.5:9b")
+                        .await;
+                    assert!(
+                        err_stop.is_err(),
+                        "Codex R29 P1 #1: failed Magnitude eviction MUST reject transition fail-closed!"
+                    );
+                    // Codex R30 P1 #1: After failed eviction, IPC lane MUST REMAIN `Magnitude`
+                    // (NOT `None`!) so a fresh sibling manager ALSO attempts & enforces eviction!
+                    let ipc_after_fail = CrossProcessGpuLock::acquire(Some(lock_path.clone()), false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        ipc_after_fail.observed_lane,
+                        ActiveGpuLane::Magnitude,
+                        "Codex R30 P1 #1: failed Magnitude eviction MUST retain IPC lane=Magnitude so sibling managers cannot skip eviction!"
+                    );
+                    drop(ipc_after_fail);
+                }
+                // 2) Switching Magnitude model A -> B (BOTH same-manager AND fresh cross-process sibling!)
+                //    MUST clear A's confirmation + IPC warm timestamp BEFORE chat_once!
+                {
+                    let mgr_sw = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), None)
+                        .with_ipc_lock_path(lock_path.clone());
+                    {
+                        let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                        ipc.set_last_magnitude_model(Some("model-a".into()));
+                        ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                        let mut r = mgr_sw.residency_lock.write().await;
+                        r.active_lane = ActiveGpuLane::Magnitude;
+                        r.magnitude_confirmed_resident = true;
+                        r.last_magnitude_model = Some("model-a".into());
+                        r.last_magnitude_confirmed_at = Some(Instant::now());
+                        r.last_magnitude_instance_id = Some("boot-2:1002".into());
+                        r.last_reconciled_at = Some(Instant::now());
+                        commit_ipc_sync(&mut r, &ipc);
+                    }
+                    // Codex R30 P2 #9: Fresh sibling manager B (with local last_magnitude_model=None)
+                    // requesting `model-b` MUST detect cross-process model switch & clear warm timestamp!
+                    let mgr_sib_sw = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), None)
+                        .with_ipc_lock_path(lock_path.clone());
+                    let (g_sb, ipc_sb, _, _) = mgr_sib_sw
+                        .acquire_gpu_residency_guard(&mag_cfg, &mag_ep, ActiveGpuLane::Magnitude, "model-b")
+                        .await
+                        .unwrap();
+                    drop(ipc_sb);
+                    drop(g_sb);
+                    assert!(
+                        !mgr_b.is_magnitude_warm(600).await,
+                        "Codex R30 P2 #9: fresh sibling switching Magnitude model A -> B MUST clear IPC warm timestamp!"
+                    );
+                }
+                // 3) Aborted Ollama load (`reconcile_ollama_post_lock_observation(ConfirmedAbsent)`) MUST persist
+                //    removed ownership to IPC so a fresh sibling manager does NOT adopt stale ownership!
+                {
+                    let mgr_o1 = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+                        .with_ipc_lock_path(lock_path.clone());
+                    let ep1 = mgr_o1.residency_lock.read().await.ownership_epoch;
+                    mgr_o1
+                        .record_ollama_load_succeeded(&origin, "aborted-m", PreloadCheckState::ConfirmedAbsent, ep1)
+                        .await
+                        .unwrap();
+                    let ep2 = mgr_o1.residency_lock.read().await.ownership_epoch;
+                    mgr_o1
+                        .reconcile_ollama_post_lock_observation(
+                            &origin,
+                            "aborted-m",
+                            PreloadCheckState::AlreadyOwned,
+                            PreloadCheckState::ConfirmedAbsent,
+                            ep2,
+                        )
+                        .await
+                        .unwrap();
+                    let ipc_check = CrossProcessGpuLock::acquire(Some(lock_path.clone()), false)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        !ipc_check
+                            .observed_owned_ollama_models
+                            .iter()
+                            .any(|(_, m)| m == "aborted-m"),
+                        "Codex R29 P1 #3: reconcile_ollama_post_lock_observation MUST persist removed ownership to IPC: {:?}",
+                        ipc_check.observed_owned_ollama_models
+                    );
+                }
+
+                // Codex R27 P1 #2: Failed transition to ActiveGpuLane::Other (external Ollama model
+                // blocks reconciliation after Magnitude stop) MUST STILL invalidate Magnitude residency!
+                {
+                    let mut other_cfg = crate::config::EquinoxConfig::default().local_engine;
+                    other_cfg.endpoint = format!("{origin}/v1");
+                    other_cfg.model = "some-other-model".into();
+                    other_cfg.mode = "external".into();
+                    let mgr_tr = LocalEngineManager::new_for_test(&mag_cfg, Some(16_384), Some(origin.clone()))
+                        .with_ipc_lock_path(lock_path.clone())
+                        .with_ram_available_override_mb(24_000);
+                    {
+                        let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                        ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                        let mut r = mgr_tr.residency_lock.write().await;
+                        r.active_lane = ActiveGpuLane::Magnitude;
+                        r.magnitude_confirmed_resident = true;
+                        r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                        r.last_magnitude_confirmed_at = Some(Instant::now());
+                        r.last_magnitude_instance_id = Some("boot-2:1002".into());
+                        commit_ipc_sync(&mut r, &ipc);
+                    }
+                    // Simulate externally owned Ollama model blocking transition to `Other`!
+                    ollama_resident.store(true, Ordering::SeqCst);
+                    let err_tr = mgr_tr
+                        .acquire_gpu_residency_guard(
+                            &other_cfg,
+                            "http://127.0.0.1:18080/v1",
+                            ActiveGpuLane::Other,
+                            "other-m",
+                        )
+                        .await;
+                    assert!(err_tr.is_err(), "external Ollama model must block transition to Other");
+                    assert!(
+                        !mgr_tr.residency_lock.read().await.magnitude_confirmed_resident,
+                        "Codex R27 P1 #2: failed transition after stopping Magnitude MUST clear confirmed residency!"
+                    );
+                    assert!(
+                        !mgr_tr.is_magnitude_warm(600).await,
+                        "Codex R27 P1 #2: failed transition after stopping Magnitude MUST clear IPC warm timestamp!"
+                    );
+                    ollama_resident.store(false, Ordering::SeqCst);
+                }
+            }
+            // Re-confirm on boot-2:1002, then stop service completely -> ConfirmedOffline invalidates!
+            mag_srv.abort();
+            {
+                let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                ipc.set_last_magnitude_origin(Some(mag_origin.clone()));
+                ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                let mut r = mgr_a.residency_lock.write().await;
+                r.active_lane = ActiveGpuLane::Magnitude;
+                r.magnitude_confirmed_resident = true;
+                r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                r.last_magnitude_origin = Some(mag_origin.clone());
+                r.last_magnitude_confirmed_at = Some(Instant::now());
+                r.last_magnitude_instance_id = Some("boot-2:1002".into());
+                commit_ipc_sync(&mut r, &ipc);
+            }
+            assert!(
+                !mgr_a
+                    .is_magnitude_confirmed_warm_for_endpoint(&mag_ep, "qwen4-35b-a3b", 600)
+                    .await,
+                "Codex R25 P2 #7: stopped Magnitude service MUST invalidate warm SLA!"
+            );
+            assert!(
+                !mgr_a.residency_lock.read().await.magnitude_confirmed_resident,
+                "Codex R25 P2 #7: residency must be cleared on ConfirmedOffline!"
+            );
+            // Restore IPC & mgr_a state for Part B below!
+            {
+                let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                ipc.set_last_magnitude_used_unix_secs(Some(now_unix));
+                ipc.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+                let mut r = mgr_a.residency_lock.write().await;
+                r.active_lane = ActiveGpuLane::Magnitude;
+                r.magnitude_confirmed_resident = true;
+                r.last_magnitude_model = Some("qwen4-35b-a3b".into());
+                r.last_magnitude_confirmed_at = Some(Instant::now());
+                commit_ipc_sync(&mut r, &ipc);
+            }
+        }
+
+        // Part B: Transitioning away from Magnitude to Ollama clears warm timestamp across ALL
+        // managers (including Manager A, whose in-memory `active_lane` and `last_used` are still
+        // locally stamped with recent Magnitude usage!) AND records sibling ownership of `granite4:tiny-h`.
+        {
+            let mut st_a = mgr_a.inner.write().await;
+            st_a.last_used = Some(Instant::now());
+        }
+        assert!(
+            mgr_a.is_magnitude_warm(LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS).await,
+            "Manager A must report Magnitude warm while IPC lane is Magnitude"
+        );
+        {
+            let mut ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            ipc.write_state(ActiveGpuLane::Ollama, None).unwrap();
+        }
+        assert!(
+            !mgr_b.is_magnitude_warm(600).await,
+            "transitioning to Ollama must clear cross-process Magnitude warm state on sibling"
+        );
+        assert!(
+            !mgr_a.is_magnitude_warm(LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS).await,
+            "Codex R5 P2 #5: Manager A with stale local Magnitude last_used MUST immediately consult IPC and clear warm state when a sibling switches to Ollama!"
+        );
+        // Codex R6 P2: An unrelated in-flight request (e.g. remote HTTPS inference) on Manager A
+        // MUST NOT spoof Magnitude warmth when IPC has transitioned to Ollama; ONLY active local
+        // `magnitude_in_flight` holds local warmth!
+        {
+            mgr_a.in_flight.fetch_add(1, Ordering::SeqCst);
+            let _unrelated_req = InFlightGuard(mgr_a.in_flight.clone());
+            assert!(
+                !mgr_a.is_magnitude_warm(LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS).await,
+                "unrelated in-flight request on Manager A must NOT preserve stale Magnitude warmth after sibling switches to Ollama!"
+            );
+            mgr_a.magnitude_in_flight.fetch_add(1, Ordering::SeqCst);
+            let _active_mag_req = InFlightGuard(mgr_a.magnitude_in_flight.clone());
+            assert!(
+                mgr_a.is_magnitude_warm(LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS).await,
+                "active local Magnitude inference turn must report Magnitude warm"
+            );
+        }
+
+        // Simulate Manager A previously knowing origin at gen=1, then sibling Manager B loading
+        // `granite4:tiny-h` at gen=2 -> Manager A MUST adopt sibling ownership and evict cleanly!
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let mut ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true).await.unwrap();
+            mgr_a
+                .evict_and_reconcile_owned_ollama_with_ipc(&mag_cfg, &mut wa, ipc_a.as_mut())
+                .await
+                .unwrap();
+        }
+        ollama_resident.store(true, Ordering::SeqCst);
+        let ep_b = mgr_b.residency_lock.read().await.ownership_epoch;
+        mgr_b
+            .record_ollama_load_succeeded(&origin, "granite4:tiny-h", PreloadCheckState::ConfirmedAbsent, ep_b)
+            .await
+            .unwrap();
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let mut ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true).await.unwrap();
+            let evicted = mgr_a
+                .evict_and_reconcile_owned_ollama_with_ipc(&mag_cfg, &mut wa, ipc_a.as_mut())
+                .await
+                .expect("Manager A must adopt sibling Equinox process ownership of granite4:tiny-h instead of false WDDM external block!");
+            assert_eq!(evicted, 1);
+        }
+        assert_eq!(keep_alive_zero_hits.load(Ordering::SeqCst), 1);
+
+        // Part C (Codex R2 P1 #5): Authoritative model-level ownership removal at unchanged origin
+        // generation MUST prune the removed model from sibling Manager A's local ownership!
+        {
+            let mut wb = mgr_b.residency_lock.write().await;
+            let mut ipc_b = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wb, &ipc_b);
+            wb.unresolved_ollama_origins.insert(origin.clone());
+            wb.owned_ollama_models.insert((origin.clone(), "model-a:7b".into()));
+            wb.owned_ollama_models.insert((origin.clone(), "model-b:7b".into()));
+            ipc_b.set_unresolved_ollama_origins(&wb.unresolved_ollama_origins);
+            ipc_b.set_owned_ollama_models(&wb.owned_ollama_models);
+            ipc_b.persist_current_state().unwrap();
+            commit_ipc_sync(&mut wb, &ipc_b);
+        }
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(wa.owned_ollama_models.contains(&(origin.clone(), "model-a:7b".into())));
+            assert!(wa.owned_ollama_models.contains(&(origin.clone(), "model-b:7b".into())));
+        }
+        // Manager B drops `model-a:7b` while keeping `origin` active at the SAME generation!
+        {
+            let mut wb = mgr_b.residency_lock.write().await;
+            let mut ipc_b = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wb, &ipc_b);
+            wb.owned_ollama_models.remove(&(origin.clone(), "model-a:7b".into()));
+            ipc_b.set_owned_ollama_models(&wb.owned_ollama_models);
+            ipc_b.persist_current_state().unwrap();
+            commit_ipc_sync(&mut wb, &ipc_b);
+        }
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(
+                !wa.owned_ollama_models.contains(&(origin.clone(), "model-a:7b".into())),
+                "model-level removal by sibling MUST prune obsolete local ownership even at same origin generation"
+            );
+            assert!(wa.owned_ollama_models.contains(&(origin.clone(), "model-b:7b".into())));
+        }
+
+        // Part D (Codex P1 C12-M04 regression): Ensure Manager B's ownership IS genuinely persisted
+        // on disk, then shut down mock Ollama so Manager A's eviction fails closed mid-eviction,
+        // and independently read the JSON state file from disk to prove persisted ownership was
+        // atomically cleared BEFORE the failed eviction!
+        ollama_resident.store(true, Ordering::SeqCst);
+        let ep_b2 = {
+            let mut wb = mgr_b.residency_lock.write().await;
+            let ipc_b = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wb, &ipc_b);
+            wb.ownership_epoch
+        };
+        mgr_b
+            .record_ollama_load_succeeded(&origin, "granite4:tiny-h", PreloadCheckState::ConfirmedAbsent, ep_b2)
+            .await
+            .unwrap();
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+        let pre_fail_disk: GpuIpcStateRecord =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert!(
+            pre_fail_disk
+                .owned_ollama_models
+                .iter()
+                .any(|(o, m)| o == &origin && m == "granite4:tiny-h"),
+            "setup must confirm granite4:tiny-h ownership is persisted on disk before testing failed eviction"
+        );
+        // Shut down the mock Ollama server so eviction fails closed mid-eviction!
+        srv.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let mut ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true).await.unwrap();
+            let res = mgr_a
+                .evict_and_reconcile_owned_ollama_with_ipc(&mag_cfg, &mut wa, ipc_a.as_mut())
+                .await;
+            assert!(res.is_err(), "offline previously active origin must fail closed");
+        }
+        // Independently reopen state file from disk (not in-memory lock field) to prove durable clearing!
+        let post_fail_disk: GpuIpcStateRecord =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert!(
+            post_fail_disk.owned_ollama_models.is_empty(),
+            "persisted owned_ollama_models on disk MUST be atomically cleared BEFORE eviction attempt!"
+        );
+
+        // Part E (Codex R3/R4 P1 #6 rollback high-water mark regression):
+        // Sequence: rev=N (synced) -> rev=N-2 (rollback) -> rev=N-1 (still below high-water mark N!).
+        // NEITHER N-2 NOR N-1 may re-import historical `owned_ollama_models`!
+        let high_rev = post_fail_disk.state_revision.max(3);
+        let rolled_back_low = GpuIpcStateRecord {
+            version: 2,
+            lane: "ollama".into(),
+            managed_pid: None,
+            startup_pending_owner_pid: None,
+            startup_pending_bin_name: None,
+            unresolved_ollama_origins: vec![origin.clone()],
+            state_revision: high_rev.saturating_sub(2),
+            ollama_origin_generations: post_fail_disk.ollama_origin_generations.clone(),
+            owned_ollama_models: vec![(origin.clone(), "rolled-back-ghost-1:7b".into())],
+            state_nonce: Some("older-restored-snapshot-nonce-1".into()),
+            state_chain_id: post_fail_disk.state_chain_id.clone(),
+            last_magnitude_used_unix_secs: None,
+            last_magnitude_origin: None,
+            last_magnitude_model: None,
+            unresolved_magnitude_origins: vec![],
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back_low).unwrap()).unwrap();
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(
+                wa.owned_ollama_models.is_empty(),
+                "decreasing same-chain rollback (N -> N-2) MUST NOT resurrect rolled-back ownership!"
+            );
+        }
+        let rolled_back_mid = GpuIpcStateRecord {
+            state_revision: high_rev.saturating_sub(1),
+            owned_ollama_models: vec![(origin.clone(), "rolled-back-ghost-2:7b".into())],
+            state_nonce: Some("older-restored-snapshot-nonce-2".into()),
+            ..rolled_back_low.clone()
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back_mid).unwrap()).unwrap();
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(
+                wa.owned_ollama_models.is_empty(),
+                "re-ascending below high-water mark (N -> N-2 -> N-1) MUST STILL refuse historical ownership!"
+            );
+        }
+
+        // Part F (Codex R5 P1 #2 four-state regression):
+        // Chain A rev=N (observed) -> state file disappears -> restored Chain A rev=N-2 -> Chain A rev=N-1.
+        // Per-chain high-water mark MUST survive state-file disappearance so rev=N-1 STILL cannot resurrect ownership!
+        let _ = std::fs::remove_file(&state_file);
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!ipc_a.observed_has_state_file);
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(wa.owned_ollama_models.is_empty());
+            assert!(wa.ipc_state_lost);
+        }
+        // State 3: Restore Chain A at rev = N-2
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back_low).unwrap()).unwrap();
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(
+                wa.owned_ollama_models.is_empty(),
+                "restoring older Chain A snapshot after missing file MUST remain blocked"
+            );
+        }
+        // State 4: Advance restored Chain A to rev = N-1 (still <= original Chain A high-water mark N!)
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back_mid).unwrap()).unwrap();
+        {
+            let mut wa = mgr_a.residency_lock.write().await;
+            let ipc_a = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut wa, &ipc_a);
+            assert!(
+                wa.owned_ollama_models.is_empty(),
+                "Codex R5 P1 #2: advancing restored Chain A below its pre-disappearance high-water mark (N -> missing -> N-2 -> N-1) MUST STILL refuse historical ownership!"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    async fn spawn_empty_ollama_mock() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"models":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    async fn codex_r31_magnitude_origin_switch_and_unknown_model_fast_path_rejected() {
+        let mock_ol = spawn_empty_ollama_mock().await;
+        let lock_dir = std::env::temp_dir().join(format!(
+            "equinox_r31_mag_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&lock_dir);
+        let lock_path = lock_dir.join("gpu.lock");
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+
+        // 1. Codex R31 P1 #3: Switching Magnitude origin (:10101 -> :10100) on <=16GB GPU MUST evict
+        // the previous origin BEFORE replacing `last_magnitude_origin`; if eviction fails, IPC MUST
+        // preserve `lane = "magnitude"` AND `last_magnitude_origin = "http://127.0.0.1:10101"`!
+        let mut cfg_10101 = crate::config::EquinoxConfig::default().local_engine;
+        cfg_10101.endpoint = "http://127.0.0.1:10101/inference/v1".into();
+        cfg_10101.model = "model-a".into();
+        let mgr_a = LocalEngineManager::new_for_test(&cfg_10101, Some(16_384), Some(mock_ol.clone()))
+            .with_ipc_lock_path(lock_path.clone())
+            .with_ram_available_override_mb(65_536);
+        {
+            let (_g, _ipc, _, _) = mgr_a
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-a",
+                )
+                .await
+                .unwrap();
+        }
+        // Stamp warm model-a in IPC so we also exercise P2 #10 below.
+        {
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            lk.set_last_magnitude_used_unix_secs(Some(1_900_000_000));
+            lk.set_last_magnitude_model(Some("model-a".into()));
+            lk.persist_current_state().unwrap();
+        }
+
+        // Sibling manager trying to switch to :10100 while stop fails -> MUST fail closed AND keep :10101!
+        let mut cfg_10100 = crate::config::EquinoxConfig::default().local_engine;
+        cfg_10100.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+        cfg_10100.model = "model-b".into();
+        let mgr_b_fail = LocalEngineManager::new_for_test(&cfg_10100, Some(16_384), Some(mock_ol.clone()))
+            .with_ipc_lock_path(lock_path.clone())
+            .with_ram_available_override_mb(65_536)
+            .with_test_magnitude_stop_override(false);
+        let switch_err = mgr_b_fail
+            .acquire_gpu_residency_guard(
+                &cfg_10100,
+                "http://127.0.0.1:10100/inference/v1",
+                ActiveGpuLane::Magnitude,
+                "model-b",
+            )
+            .await;
+        assert!(
+            switch_err.is_err(),
+            "Codex R31 P1 #3: Magnitude origin switch MUST fail closed when previous origin eviction fails!"
+        );
+        let rec_after_fail: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(rec_after_fail.lane, "magnitude");
+        assert_eq!(
+            rec_after_fail.last_magnitude_origin.as_deref(),
+            Some("http://127.0.0.1:10101"),
+            "Codex R31 P1 #3: failed origin eviction MUST preserve previous Magnitude origin in IPC!"
+        );
+
+        // 2. Codex R31 P2 #10: Fresh sibling manager acquires guard for model-a (local last_magnitude_model == None),
+        // then before confirmation a request for model-b arrives -> MUST NOT take fast path; MUST clear IPC warm!
+        {
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            lk.set_last_magnitude_used_unix_secs(Some(1_900_000_000));
+            lk.set_last_magnitude_model(Some("model-a".into()));
+            lk.persist_current_state().unwrap();
+        }
+        let mgr_sib = LocalEngineManager::new_for_test(&cfg_10101, Some(16_384), Some(mock_ol.clone()))
+            .with_ipc_lock_path(lock_path.clone())
+            .with_ram_available_override_mb(65_536);
+        {
+            let (_g_a, _ipc_a, _, _) = mgr_sib
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-a",
+                )
+                .await
+                .unwrap();
+        }
+        // Local `last_magnitude_model` is still `None` (no post-turn confirm yet), while IPC holds warm `model-a`.
+        {
+            let (_g_b, _ipc_b, _, _) = mgr_sib
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-b",
+                )
+                .await
+                .unwrap();
+        }
+        let rec_after_b: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(
+            rec_after_b.last_magnitude_used_unix_secs, None,
+            "Codex R31 P2 #10: unconfirmed local model MUST NOT take fast path when switching to model-b!"
+        );
+        assert_eq!(rec_after_b.last_magnitude_model, None);
+
+        // 3. Codex R32 P1 #1: Deleting the IPC state file while manager A still holds a locally
+        // known custom Magnitude origin (:10101) MUST NOT forget :10101 when switching to :10100!
+        let _ = std::fs::remove_file(&state_file);
+        let mgr_loss = LocalEngineManager::new_for_test(&cfg_10101, Some(16_384), Some(mock_ol.clone()))
+            .with_ipc_lock_path(lock_path.clone())
+            .with_ram_available_override_mb(65_536)
+            .with_test_magnitude_stop_override(false);
+        {
+            let (_g, _ipc, _, _) = mgr_loss
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-a",
+                )
+                .await
+                .unwrap();
+        }
+        // Delete the IPC state file while `mgr_loss` stays alive with :10101 resident!
+        let _ = std::fs::remove_file(&state_file);
+        let switch_after_loss = mgr_loss
+            .acquire_gpu_residency_guard(
+                &cfg_10100,
+                "http://127.0.0.1:10100/inference/v1",
+                ActiveGpuLane::Magnitude,
+                "model-b",
+            )
+            .await;
+        assert!(
+            switch_after_loss.is_err(),
+            "Codex R32 P1 #1: IPC file loss MUST preserve custom :10101 origin and force eviction before switching to :10100!"
+        );
+        let rec_reanchored: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(rec_reanchored.lane, "magnitude");
+        assert_eq!(
+            rec_reanchored.last_magnitude_origin.as_deref(),
+            Some("http://127.0.0.1:10101"),
+            "Codex R32 P1 #1: retained custom origin must be re-anchored in IPC on failed eviction!"
+        );
+
+        // 4. Codex R33 P1 #3: Once peer B evicts Magnitude and publishes authoritative Ollama IPC,
+        // manager A's stale local `ActiveGpuLane::Magnitude` MUST be cleared on sync so A can
+        // transition to Ollama cleanly WITHOUT attempting another spurious Magnitude stop!
+        {
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            lk.set_last_magnitude_origin(None);
+            lk.set_last_magnitude_model(None);
+            lk.set_last_magnitude_used_unix_secs(None);
+            lk.set_unresolved_magnitude_origins(&std::collections::BTreeSet::new());
+            lk.write_state(ActiveGpuLane::Ollama, None).unwrap();
+        }
+        let mut cfg_ol = crate::config::EquinoxConfig::default().local_engine;
+        cfg_ol.endpoint = format!("{mock_ol}/v1");
+        cfg_ol.model = "qwen3.5:9b".into();
+        let ol_ok = mgr_loss
+            .acquire_gpu_residency_guard(
+                &cfg_ol,
+                &format!("{mock_ol}/v1"),
+                ActiveGpuLane::Ollama,
+                "qwen3.5:9b",
+            )
+            .await;
+        assert!(
+            ol_ok.is_ok(),
+            "Codex R33 P1 #3: authoritative Ollama IPC MUST clear stale local Magnitude lane without spurious stop! err={:?}",
+            ol_ok.err()
+        );
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn codex_r34_ipc_rollback_preserves_magnitude_origin_and_pending_model_bumps_epoch() {
+        let mock_ol = spawn_empty_ollama_mock().await;
+        let lock_dir = std::env::temp_dir().join(format!(
+            "equinox_r34_mag_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&lock_dir);
+        let lock_path = lock_dir.join("gpu.lock");
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+
+        // Part A (Codex R34 P1 #1): Manager A activates Magnitude at custom :10101 (advancing to
+        // revision >= 3 on Chain A), then an older same-chain snapshot (`rev = N - 2`, `lane=ollama`)
+        // is restored on disk. Manager A MUST NOT clear its retained :10101 origin or let Ollama
+        // proceed without evicting :10101, AND MUST re-anchor Magnitude above the high-water mark!
+        let mut cfg_10101 = crate::config::EquinoxConfig::default().local_engine;
+        cfg_10101.endpoint = "http://127.0.0.1:10101/inference/v1".into();
+        cfg_10101.model = "model-a".into();
+        let mgr_a = LocalEngineManager::new_for_test(
+            &cfg_10101,
+            Some(16_384),
+            Some(mock_ol.clone()),
+        )
+        .with_ipc_lock_path(lock_path.clone())
+        .with_ram_available_override_mb(65_536)
+        .with_test_magnitude_stop_override(false);
+        // Advance Chain A across 3 revisions so we can roll back strictly inside the same chain.
+        for _ in 0..3 {
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            lk.set_last_magnitude_origin(Some("http://127.0.0.1:10101".into()));
+            lk.write_state(ActiveGpuLane::Magnitude, None).unwrap();
+        }
+        let (epoch_a, rev_a, nonce_a) = {
+            let (g_a, _ipc_a, _, ep_a) = mgr_a
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-a",
+                )
+                .await
+                .unwrap();
+            (ep_a, g_a.last_synced_ipc_revision, g_a.last_synced_ipc_nonce.clone())
+        };
+        let high_rec: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(high_rec.state_revision >= 3);
+
+        // Restore older same-chain snapshot (`rev = high_rev - 2`, `lane = ollama`, ghost owned model).
+        let rolled_back = GpuIpcStateRecord {
+            lane: "ollama".into(),
+            state_revision: high_rec.state_revision.saturating_sub(2),
+            state_nonce: Some("older-chain-a-nonce".into()),
+            last_magnitude_origin: None,
+            last_magnitude_model: None,
+            last_magnitude_used_unix_secs: None,
+            unresolved_ollama_origins: vec![mock_ol.clone()],
+            owned_ollama_models: vec![(mock_ol.clone(), "ghost:7b".into())],
+            ..high_rec.clone()
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back).unwrap()).unwrap();
+
+        let mut cfg_ol = crate::config::EquinoxConfig::default().local_engine;
+        cfg_ol.endpoint = format!("{mock_ol}/v1");
+        cfg_ol.model = "qwen3.5:9b".into();
+        let ol_after_rb = mgr_a
+            .acquire_gpu_residency_guard(
+                &cfg_ol,
+                &format!("{mock_ol}/v1"),
+                ActiveGpuLane::Ollama,
+                "qwen3.5:9b",
+            )
+            .await;
+        assert!(
+            ol_after_rb.is_err(),
+            "Codex R34 P1 #1: same-chain IPC rollback to `lane=ollama` MUST NOT skip evicting live :10101 Magnitude!"
+        );
+        let reanchored: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(reanchored.lane, "magnitude");
+        assert_eq!(
+            reanchored.last_magnitude_origin.as_deref(),
+            Some("http://127.0.0.1:10101"),
+            "Codex R34 P1 #1: retained Magnitude origin must be re-anchored on disk after rollback!"
+        );
+        assert!(
+            reanchored.state_revision > high_rec.state_revision,
+            "re-anchored revision ({}) must strictly exceed pre-rollback high-water mark ({})!",
+            reanchored.state_revision,
+            high_rec.state_revision
+        );
+        assert!(
+            reanchored.owned_ollama_models.is_empty(),
+            "rolled-back ghost Ollama ownership must NEVER be re-certified during re-anchor!"
+        );
+
+        // Part B (Codex R34 P1 #2): Unconfirmed Request A for `model-a` is followed by Request B
+        // for `model-b` while `last_magnitude_model` and IPC warm timestamp are still None ->
+        // Request B MUST bump `ownership_epoch`, advance IPC revision/nonce, and update
+        // `last_magnitude_pending_model` so Request A's stale `(epoch_a, rev_a, nonce_a)` is rejected!
+        let lock_path_b = lock_dir.join("gpu_part_b.lock");
+        let mgr_b_ep = LocalEngineManager::new_for_test(
+            &cfg_10101,
+            Some(16_384),
+            Some(mock_ol.clone()),
+        )
+        .with_ipc_lock_path(lock_path_b)
+        .with_ram_available_override_mb(65_536)
+        .with_test_magnitude_stop_override(false);
+        let (epoch_a2, rev_a2, nonce_a2) = {
+            let (g_a2, _ipc_a2, _, ep_a2) = mgr_b_ep
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-a",
+                )
+                .await
+                .unwrap();
+            assert_eq!(g_a2.last_magnitude_model, None);
+            assert_eq!(g_a2.last_magnitude_pending_model.as_deref(), Some("model-a"));
+            (ep_a2, g_a2.last_synced_ipc_revision, g_a2.last_synced_ipc_nonce.clone())
+        };
+        let (epoch_b, rev_b, nonce_b) = {
+            let (g_b, _ipc_b, _, ep_b) = mgr_b_ep
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-b",
+                )
+                .await
+                .unwrap();
+            assert_eq!(g_b.last_magnitude_pending_model.as_deref(), Some("model-b"));
+            (ep_b, g_b.last_synced_ipc_revision, g_b.last_synced_ipc_nonce.clone())
+        };
+        assert_ne!(
+            epoch_b, epoch_a2,
+            "Codex R34 P1 #2: switching unconfirmed Magnitude model (A -> B) MUST bump ownership_epoch!"
+        );
+        assert!(rev_b > rev_a2 && nonce_b != nonce_a2 && (epoch_a != epoch_b || rev_a != rev_b || nonce_a != nonce_b));
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn codex_r35_chain_reset_preserves_both_magnitude_origins_and_rollback_retains_ollama() {
+        let mock_ol = spawn_empty_ollama_mock().await;
+        let lock_dir = std::env::temp_dir().join(format!(
+            "equinox_r35_gpu_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&lock_dir);
+        let lock_path = lock_dir.join("gpu.lock");
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+
+        // Part A (Codex R35 P1 #1): Manager A remembers Magnitude at :10101. IPC file disappears,
+        // Manager B creates a brand-new chain and activates Magnitude at :10100. Manager A tries
+        // to switch to Ollama -> MUST preserve BOTH :10101 AND :10100 in `unresolved_magnitude_origins`
+        // (never overwriting :10100 with :10101!) and fail closed until BOTH are evicted!
+        let mut cfg_10101 = crate::config::EquinoxConfig::default().local_engine;
+        cfg_10101.endpoint = "http://127.0.0.1:10101/inference/v1".into();
+        cfg_10101.model = "model-a".into();
+        let mgr_a = LocalEngineManager::new_for_test(
+            &cfg_10101,
+            Some(16_384),
+            Some(mock_ol.clone()),
+        )
+        .with_ipc_lock_path(lock_path.clone())
+        .with_ram_available_override_mb(65_536)
+        .with_test_magnitude_stop_override(false);
+        {
+            let (_g, _ipc, _, _) = mgr_a
+                .acquire_gpu_residency_guard(
+                    &cfg_10101,
+                    "http://127.0.0.1:10101/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-a",
+                )
+                .await
+                .unwrap();
+        }
+        // Delete IPC file -> Manager B starts a fresh chain with Magnitude at :10100!
+        let _ = std::fs::remove_file(&state_file);
+        let mut cfg_10100 = crate::config::EquinoxConfig::default().local_engine;
+        cfg_10100.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+        cfg_10100.model = "model-b".into();
+        let mgr_b = LocalEngineManager::new_for_test(
+            &cfg_10100,
+            Some(16_384),
+            Some(mock_ol.clone()),
+        )
+        .with_ipc_lock_path(lock_path.clone())
+        .with_ram_available_override_mb(65_536);
+        {
+            let (_g, _ipc, _, _) = mgr_b
+                .acquire_gpu_residency_guard(
+                    &cfg_10100,
+                    "http://127.0.0.1:10100/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "model-b",
+                )
+                .await
+                .unwrap();
+        }
+        let mut cfg_ol = crate::config::EquinoxConfig::default().local_engine;
+        cfg_ol.endpoint = format!("{mock_ol}/v1");
+        cfg_ol.model = "qwen3.5:9b".into();
+        let res_ol = mgr_a
+            .acquire_gpu_residency_guard(
+                &cfg_ol,
+                &format!("{mock_ol}/v1"),
+                ActiveGpuLane::Ollama,
+                "qwen3.5:9b",
+            )
+            .await;
+        assert!(res_ol.is_err(), "P1 #1: transition must fail closed while stop is blocked");
+        let rec_union: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(
+            rec_union
+                .unresolved_magnitude_origins
+                .iter()
+                .any(|o| o == "http://127.0.0.1:10100")
+                && rec_union
+                    .unresolved_magnitude_origins
+                    .iter()
+                    .any(|o| o == "http://127.0.0.1:10101"),
+            "Codex R35 P1 #1: re-anchoring after chain_reset MUST preserve BOTH :10100 and :10101! got={:?}",
+            rec_union.unresolved_magnitude_origins
+        );
+
+        // Part B (Codex R35 P1 #2): Same-chain IPC rollback MUST retain unresolved custom Ollama
+        // origin `:11435` (while invalidating owned model cache) and persist the union on disk!
+        let _ = std::fs::remove_file(&state_file);
+        let mgr_o = LocalEngineManager::new_for_test(
+            &cfg_ol,
+            Some(16_384),
+            Some(mock_ol.clone()),
+        )
+        .with_ipc_lock_path(lock_path.clone())
+        .with_ram_available_override_mb(65_536);
+        let mut high_rec_opt = None;
+        for _ in 0..3 {
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut set = std::collections::HashSet::new();
+            set.insert("http://127.0.0.1:11435".to_string());
+            lk.set_unresolved_ollama_origins(&set);
+            lk.write_state(ActiveGpuLane::Ollama, None).unwrap();
+            let mut w = mgr_o.residency_lock.write().await;
+            w.active_lane = ActiveGpuLane::Ollama;
+            w.last_known_ollama_origin = Some("http://127.0.0.1:11435".into());
+            w.unresolved_ollama_origins = set;
+            w.owned_ollama_models
+                .insert(("http://127.0.0.1:11435".into(), "qwen:9b".into()));
+            commit_ipc_sync(&mut w, &lk);
+            high_rec_opt = Some(
+                serde_json::from_slice::<GpuIpcStateRecord>(&std::fs::read(&state_file).unwrap())
+                    .unwrap(),
+            );
+        }
+        let high_rec = high_rec_opt.unwrap();
+        let rolled_back_ollama = GpuIpcStateRecord {
+            state_revision: high_rec.state_revision.saturating_sub(2),
+            state_nonce: Some("older-ollama-nonce".into()),
+            unresolved_ollama_origins: vec![],
+            owned_ollama_models: vec![],
+            ..high_rec.clone()
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back_ollama).unwrap()).unwrap();
+        {
+            let mut w = mgr_o.residency_lock.write().await;
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_residency_from_authoritative_ipc(&mut w, &lk);
+            assert!(
+                w.owned_ollama_models.is_empty(),
+                "rollback must still invalidate cached owned_ollama_models"
+            );
+            assert!(
+                w.unresolved_ollama_origins.contains("http://127.0.0.1:11435"),
+                "Codex R35 P1 #2: same-chain rollback MUST retain unresolved custom Ollama origin :11435!"
+            );
+            assert_eq!(
+                w.last_known_ollama_origin.as_deref(),
+                Some("http://127.0.0.1:11435")
+            );
+            LocalEngineManager::reanchor_retained_magnitude_origin_if_ipc_lost(
+                &mut w,
+                Some(&mut lk),
+            )
+            .unwrap();
+        }
+        let persisted_after_rb: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(
+            persisted_after_rb
+                .unresolved_ollama_origins
+                .iter()
+                .any(|o| o == "http://127.0.0.1:11435"),
+            "Codex R35 P1 #2: re-anchoring must persist retained :11435 to IPC!"
+        );
+        assert!(persisted_after_rb.state_revision > high_rec.state_revision);
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn codex_r36_unchanged_magnitude_ipc_preserves_warm_state_and_ollama_reanchors_on_epoch_mismatch() {
+        let mock_ol = spawn_empty_ollama_mock().await;
+        let lock_dir = std::env::temp_dir().join(format!(
+            "equinox_r36_gpu_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&lock_dir);
+        let lock_path = lock_dir.join("gpu.lock");
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+
+        // Part A (Codex R36 P2 #10): Warm Magnitude state re-entering slow path after 5s fast-path
+        // expiry with UNCHANGED IPC identity MUST preserve warm `last_magnitude_model` and
+        // `last_magnitude_used_at` AND keep `unresolved_magnitude_origins` empty!
+        let mut cfg_mag = crate::config::EquinoxConfig::default().local_engine;
+        cfg_mag.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+        cfg_mag.model = "qwen4-35b-a3b".into();
+        let mgr = LocalEngineManager::new_for_test(
+            &cfg_mag,
+            Some(16_384),
+            Some(mock_ol.clone()),
+        )
+        .with_ipc_lock_path(lock_path.clone())
+        .with_ram_available_override_mb(65_536);
+        {
+            let (_g, _ipc, _, _) = mgr
+                .acquire_gpu_residency_guard(
+                    &cfg_mag,
+                    "http://127.0.0.1:10100/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "qwen4-35b-a3b",
+                )
+                .await
+                .unwrap();
+        }
+        // Simulate completed Magnitude turn certifying warm model + timestamp in both memory & IPC.
+        let warm_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        {
+            let mut w = mgr.residency_lock.write().await;
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            w.last_magnitude_model = Some("qwen4-35b-a3b".into());
+            w.last_magnitude_pending_model = None;
+            w.magnitude_confirmed_resident = true;
+            w.last_magnitude_confirmed_at = Some(std::time::Instant::now());
+            // Expire the 5s fast-path window so the next acquire enters the exclusive slow path!
+            w.last_reconciled_at = std::time::Instant::now().checked_sub(Duration::from_secs(10));
+            lk.set_last_magnitude_model(Some("qwen4-35b-a3b".into()));
+            lk.set_last_magnitude_used_unix_secs(Some(warm_unix));
+            lk.persist_current_state().unwrap();
+            commit_ipc_sync(&mut w, &lk);
+        }
+        {
+            let (g_after, _ipc_after, _, _) = mgr
+                .acquire_gpu_residency_guard(
+                    &cfg_mag,
+                    "http://127.0.0.1:10100/inference/v1",
+                    ActiveGpuLane::Magnitude,
+                    "qwen4-35b-a3b",
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                g_after.last_magnitude_model.as_deref(),
+                Some("qwen4-35b-a3b"),
+                "Codex R36 P2 #10: unchanged Magnitude IPC state must preserve warm model across slow-path sync!"
+            );
+            assert!(
+                g_after.magnitude_confirmed_resident && g_after.last_magnitude_confirmed_at.is_some(),
+                "Codex R36 P2 #10: unchanged Magnitude IPC state must preserve warm confirmation timestamp!"
+            );
+            assert!(
+                g_after.unresolved_magnitude_origins.is_empty(),
+                "Codex R36 P2 #10: unchanged Magnitude IPC state must NOT pollute unresolved_magnitude_origins!"
+            );
+        }
+
+        // Part B (Codex R36 P1 #1): Delete the IPC state file and invoke `record_ollama_load_succeeded`
+        // with a STALE `expected_epoch`. Even though it returns early on epoch mismatch, it MUST
+        // re-anchor the retained Magnitude origin `:10100` to disk before releasing the exclusive lock!
+        let _ = std::fs::remove_file(&state_file);
+        mgr.record_ollama_load_succeeded(
+            "http://127.0.0.1:11434",
+            "qwen3.5:9b",
+            PreloadCheckState::ConfirmedAbsent,
+            999_999,
+        )
+        .await
+        .unwrap();
+        let reanchored: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(
+            reanchored.last_magnitude_origin.as_deref(),
+            Some("http://127.0.0.1:10100"),
+            "Codex R36 P1 #1: record_ollama_load_succeeded MUST re-anchor lost Magnitude origin even on epoch mismatch!"
+        );
+        assert!(
+            reanchored
+                .unresolved_magnitude_origins
+                .iter()
+                .any(|o| o == "http://127.0.0.1:10100"),
+            "Codex R36 P1 #1: unresolved_magnitude_origins must retain :10100 on disk!"
+        );
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn codex_r37_ipc_rollback_preserves_live_foreign_managed_pid_and_blocks_magnitude() {
+        let mock_ol = spawn_empty_ollama_mock().await;
+        let lock_dir = std::env::temp_dir().join(format!(
+            "equinox_r37_managed_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&lock_dir);
+        let lock_path = lock_dir.join("gpu.lock");
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+
+        // Use our own alive OS PID to represent a foreign process's live `llama-server`
+        // (mgr has `inner.managed == None`, so `local_live_managed_pid == None != foreign_pid`!).
+        let live_foreign_pid = std::process::id();
+        let mut cfg_mag = crate::config::EquinoxConfig::default().local_engine;
+        cfg_mag.endpoint = "http://127.0.0.1:10100/inference/v1".into();
+        cfg_mag.model = "qwen4-35b-a3b".into();
+        let mgr = LocalEngineManager::new_for_test(&cfg_mag, Some(16_384), Some(mock_ol.clone()))
+            .with_ipc_lock_path(lock_path.clone())
+            .with_ram_available_override_mb(65_536);
+
+        // Advance IPC chain across 3 revisions with live `managed_pid = Some(live_foreign_pid)`!
+        let mut high_rec_opt = None;
+        for _ in 0..3 {
+            let mut lk = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+                .await
+                .unwrap()
+                .unwrap();
+            lk.write_state(ActiveGpuLane::ManagedLlama, Some(live_foreign_pid))
+                .unwrap();
+            let mut w = mgr.residency_lock.write().await;
+            sync_residency_from_authoritative_ipc(&mut w, &lk);
+            commit_ipc_sync(&mut w, &lk);
+            high_rec_opt = Some(
+                serde_json::from_slice::<GpuIpcStateRecord>(&std::fs::read(&state_file).unwrap())
+                    .unwrap(),
+            );
+        }
+        let high_rec = high_rec_opt.unwrap();
+        assert_eq!(high_rec.managed_pid, Some(live_foreign_pid));
+
+        // Roll back the IPC file to an earlier same-chain revision BEFORE llama-server started (`managed_pid: None`).
+        let rolled_back = GpuIpcStateRecord {
+            lane: "none".into(),
+            managed_pid: None,
+            state_revision: high_rec.state_revision.saturating_sub(2),
+            state_nonce: Some("older-pre-llama-nonce".into()),
+            ..high_rec.clone()
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back).unwrap()).unwrap();
+
+        // Attempting to acquire Magnitude MUST fail closed against the retained live foreign PID
+        // AND re-anchor `managed_pid` on disk above the high-water mark!
+        let mag_res = mgr
+            .acquire_gpu_residency_guard(
+                &cfg_mag,
+                "http://127.0.0.1:10100/inference/v1",
+                ActiveGpuLane::Magnitude,
+                "qwen4-35b-a3b",
+            )
+            .await;
+        assert!(
+            mag_res.is_err(),
+            "Codex R37 P1 #2: IPC rollback MUST NOT allow Magnitude alongside a previously observed live foreign llama-server!"
+        );
+        let reanchored: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(
+            reanchored.managed_pid,
+            Some(live_foreign_pid),
+            "Codex R37 P1 #2: live foreign managed_pid must be re-anchored on disk after rollback!"
+        );
+        assert!(reanchored.state_revision > high_rec.state_revision);
+
+        // Part B (Codex R38 P1 #2): Roll back to a DIFFERENT, DEAD managed PID (not just `None`!)
+        // -> MUST NOT overwrite the previously observed live PID with the dead PID!
+        let rolled_back_dead = GpuIpcStateRecord {
+            lane: "managed_llama".into(),
+            managed_pid: Some(999_999_991),
+            state_revision: high_rec.state_revision.saturating_sub(1),
+            state_nonce: Some("older-dead-llama-nonce".into()),
+            ..high_rec.clone()
+        };
+        std::fs::write(&state_file, serde_json::to_vec(&rolled_back_dead).unwrap()).unwrap();
+        let mag_res_dead = mgr
+            .acquire_gpu_residency_guard(
+                &cfg_mag,
+                "http://127.0.0.1:10100/inference/v1",
+                ActiveGpuLane::Magnitude,
+                "qwen4-35b-a3b",
+            )
+            .await;
+        assert!(
+            mag_res_dead.is_err(),
+            "Codex R38 P1 #2: IPC rollback containing a DIFFERENT dead PID MUST NOT discard the live foreign PID!"
+        );
+        let reanchored_dead: GpuIpcStateRecord =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert_eq!(
+            reanchored_dead.managed_pid,
+            Some(live_foreign_pid),
+            "Codex R38 P1 #2: live foreign PID must overwrite rolled-back dead PID during re-anchor!"
+        );
+        assert!(reanchored_dead.state_revision > reanchored.state_revision);
+
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn codex_r45_ram_rejected_custom_magnitude_origin_is_not_published() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let lock_dir = std::env::temp_dir().join(format!(
+            "eqx_r45_mag_ram_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let lock_path = lock_dir.join("gpu.lock");
+        let state_file = CrossProcessGpuLock::state_path_for(&lock_path);
+        let ollama_base = spawn_empty_ollama_mock().await;
+
+        let mag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mag_port = mag_listener.local_addr().unwrap().port();
+        let mag_ep = format!("http://127.0.0.1:{mag_port}/inference/v1");
+        let mag_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = mag_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /inference/v1/models") {
+                        r#"{"data":[{"id":"qwen4-35b-a3b"}]}"#
+                    } else {
+                        r#"{"service":"magnitude-acn","id":"boot-r45","pid":4501,"state":{"_tag":"Ready"}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg_mag = crate::config::EquinoxConfig::default().local_engine;
+        cfg_mag.mode = "external".into();
+        cfg_mag.endpoint = mag_ep.clone();
+        cfg_mag.model = "qwen4-35b-a3b".into();
+
+        let mgr = LocalEngineManager::new_for_test(&cfg_mag, Some(16_384), Some(ollama_base.clone()))
+            .with_ipc_lock_path(lock_path.clone())
+            .with_ram_available_override_mb(1024);
+
+        // Codex R46 P2 #5: Exercise the EXACT under-lock slow-path RAM rejection (as if preflight
+        // passed and RAM dropped while waiting for the GPU residency lock!), proving NEITHER
+        // `active_lane = Magnitude` NOR `last_magnitude_origin` NOR `last_reconciled_at` is
+        // published on rejection!
+        let err = mgr
+            .acquire_gpu_residency_guard_inner(
+                &cfg_mag,
+                &mag_ep,
+                ActiveGpuLane::Magnitude,
+                "qwen4-35b-a3b",
+                true,
+            )
+            .await
+            .err()
+            .expect("expected low-RAM rejection")
+            .to_string();
+        assert!(
+            err.contains("Proteção anti-crash"),
+            "Under-lock low-RAM custom Magnitude cold load must be rejected, got: {err}"
+        );
+        {
+            let r = mgr.residency_lock.read().await;
+            assert_eq!(
+                r.last_magnitude_origin, None,
+                "Codex R45/R46 P2 #5/#8: RAM-rejected custom Magnitude origin MUST NOT be published in memory!"
+            );
+            assert_eq!(
+                r.active_lane,
+                ActiveGpuLane::None,
+                "Codex R46 P2 #5: under-lock RAM rejection MUST NOT publish active_lane=Magnitude!"
+            );
+            assert_eq!(
+                r.last_reconciled_at, None,
+                "Codex R46 P2 #5: under-lock RAM rejection MUST NOT stamp last_reconciled_at!"
+            );
+            assert!(r.unresolved_magnitude_origins.is_empty());
+        }
+        if let Ok(raw) = std::fs::read(&state_file) {
+            let rec: GpuIpcStateRecord = serde_json::from_slice(&raw).unwrap();
+            assert_ne!(rec.lane, "magnitude");
+            assert_eq!(
+                rec.last_magnitude_origin, None,
+                "Codex R45 P2 #8: RAM-rejected custom Magnitude origin MUST NOT be persisted to IPC!"
+            );
+        }
+        // Subsequent transition to Ollama MUST succeed cleanly (no false manual-stop error OR
+        // synthesized default `:10100` eviction!).
+        let mut cfg_ol = cfg_mag.clone();
+        cfg_ol.endpoint = format!("{ollama_base}/v1");
+        cfg_ol.model = "qwen3.5:9b".into();
+        let ol_res = mgr
+            .acquire_gpu_residency_guard(&cfg_ol, &cfg_ol.endpoint, ActiveGpuLane::Ollama, "qwen3.5:9b")
+            .await;
+        assert!(
+            ol_res.is_ok(),
+            "Codex R45/R46 P2 #5/#8: subsequent Ollama transition must NOT be blocked by an unadmitted custom Magnitude origin: {:?}",
+            ol_res.err()
+        );
+
+        // Codex R46 P2 #6: Also verify single-lock exact-epoch rollback rejects a stale epoch!
+        drop(ol_res);
+        let (g_ok, ipc_ok, _, ep_ok, newly_pub) = mgr
+            .acquire_gpu_residency_guard_inner(
+                &cfg_mag,
+                &mag_ep,
+                ActiveGpuLane::Magnitude,
+                "qwen4-35b-a3b",
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(newly_pub);
+        let rev_ok = g_ok.last_synced_ipc_revision;
+        let nonce_ok = g_ok.last_synced_ipc_nonce.clone();
+        let chain_ok = g_ok.last_synced_ipc_chain_id.clone();
+        drop(ipc_ok);
+        drop(g_ok);
+        // Stale epoch, empty model, wrong model, wrong IPC nonce, AND IPC timeout MUST ALL leave
+        // state, pending model, AND ownership_epoch completely unchanged (Codex R46/R47 P2 #6)!
+        let orig_mag = LocalEngineManager::magnitude_origin_from_endpoint(&mag_ep);
+        let assert_unchanged = |r: &ResidencyState, label: &str| {
+            assert_eq!(r.active_lane, ActiveGpuLane::Magnitude, "{label}: lane mutated");
+            assert_eq!(r.ownership_epoch, ep_ok, "{label}: epoch advanced");
+            assert_eq!(
+                r.last_magnitude_pending_model.as_deref(),
+                Some("qwen4-35b-a3b"),
+                "{label}: pending model cleared"
+            );
+            assert_eq!(r.last_magnitude_origin, orig_mag, "{label}: origin cleared");
+        };
+        mgr.rollback_provisional_magnitude_origin_bounded(
+            ep_ok.wrapping_sub(1),
+            rev_ok,
+            nonce_ok.clone(),
+            chain_ok.clone(),
+            "qwen4-35b-a3b",
+            orig_mag.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_unchanged(&*mgr.residency_lock.read().await, "stale epoch");
+
+        mgr.rollback_provisional_magnitude_origin_bounded(
+            ep_ok,
+            rev_ok,
+            nonce_ok.clone(),
+            chain_ok.clone(),
+            "",
+            orig_mag.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_unchanged(&*mgr.residency_lock.read().await, "empty model");
+
+        mgr.rollback_provisional_magnitude_origin_bounded(
+            ep_ok,
+            rev_ok,
+            nonce_ok.clone(),
+            chain_ok.clone(),
+            "wrong-model-70b",
+            orig_mag.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_unchanged(&*mgr.residency_lock.read().await, "wrong model");
+
+        mgr.rollback_provisional_magnitude_origin_bounded(
+            ep_ok,
+            rev_ok,
+            Some("wrong-nonce".to_string()),
+            chain_ok.clone(),
+            "qwen4-35b-a3b",
+            orig_mag.clone(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_unchanged(&*mgr.residency_lock.read().await, "wrong IPC nonce");
+
+        // Hold exclusive IPC lock so rollback hits IPC acquisition timeout -> must leave state intact!
+        let _held_ipc = CrossProcessGpuLock::acquire(Some(lock_path.clone()), true)
+            .await
+            .unwrap()
+            .unwrap();
+        mgr.rollback_provisional_magnitude_origin_bounded(
+            ep_ok,
+            rev_ok,
+            nonce_ok.clone(),
+            chain_ok.clone(),
+            "qwen4-35b-a3b",
+            orig_mag.clone(),
+            Duration::from_millis(60),
+        )
+        .await;
+        assert_unchanged(&*mgr.residency_lock.read().await, "IPC timeout");
+        drop(_held_ipc);
+
+        // Exact matching `(ep_ok, rev_ok, nonce_ok, chain_ok, model)` rolls back cleanly in ONE lock!
+        mgr.rollback_provisional_magnitude_origin_bounded(
+            ep_ok,
+            rev_ok,
+            nonce_ok,
+            chain_ok,
+            "qwen4-35b-a3b",
+            orig_mag,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(mgr.residency_lock.read().await.active_lane, ActiveGpuLane::None);
+        assert_eq!(mgr.residency_lock.read().await.last_magnitude_origin, None);
+
+        mag_srv.abort();
+        let _ = std::fs::remove_dir_all(&lock_dir);
     }
 }

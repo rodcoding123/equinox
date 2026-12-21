@@ -9,6 +9,160 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    db_path: Arc<std::path::PathBuf>,
+}
+
+static IN_PROCESS_WO_LEASES: std::sync::OnceLock<Mutex<std::collections::HashSet<std::path::PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn in_process_wo_leases() -> &'static Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    IN_PROCESS_WO_LEASES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Codex R31 P1 #2 + P2 #8: Cross-process, OS-kernel crash-safe non-blocking exclusive lease per
+/// `(db_path, work_order_id)`. Combines an in-process canonical-path lock set with a non-blocking
+/// OS file lock (`LockFileEx` on Windows / `flock` on Unix) so neither startup reaping, daemon
+/// orphan polling, escalation, nor concurrent Apply can stomp on a live standalone MCP/CLI worker
+/// or active Apply, and any crashed process releases its lease instantly via the OS kernel!
+pub struct WorkOrderExecutionLease {
+    lock_path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl WorkOrderExecutionLease {
+    /// Codex R31 P1 #2 + R32 P1 #4 + R33 P1 #4: Non-blocking cross-process + in-process exclusive
+    /// OS lease at an explicit canonical lock file path (used both for DB-scoped work-order leases
+    /// AND checkout-scoped `<git-dir>/equinox-apply.lock` independent of `EQUINOX_HOME`!).
+    pub fn try_acquire_at_path(lock_path: std::path::PathBuf) -> Result<Option<Self>> {
+        let lock_path = match lock_path.parent() {
+            Some(parent) => {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed creating lease dir {}", parent.display())
+                })?;
+                let canon_parent =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                match lock_path.file_name() {
+                    Some(name) => canon_parent.join(name),
+                    None => lock_path,
+                }
+            }
+            None => lock_path,
+        };
+        {
+            let mut set = in_process_wo_leases()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !set.insert(lock_path.clone()) {
+                return Ok(None);
+            }
+        }
+        struct InProcGuard {
+            path: std::path::PathBuf,
+            disarmed: bool,
+        }
+        impl Drop for InProcGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let mut set = in_process_wo_leases()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    set.remove(&self.path);
+                }
+            }
+        }
+        let mut in_proc = InProcGuard {
+            path: lock_path.clone(),
+            disarmed: false,
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Codex R34 P1 #4: Open with exclusive sharing (`share_mode(0)`) so the kernel lock
+            // binds to the open kernel file object (not only the parent's LockFileEx table),
+            // allowing an explicitly duplicated child handle (`Stdio::from`) to keep the checkout
+            // lease held across parent crash until the mutating child & descendants exit!
+            opts.share_mode(0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(err) => {
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33) {
+                    return Ok(None);
+                }
+                return Err(anyhow::anyhow!(
+                    "Failed opening lease {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                return Err(anyhow::anyhow!(
+                    "flock(LOCK_EX|LOCK_NB) failed on {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+
+        in_proc.disarmed = true;
+        Ok(Some(Self {
+            lock_path,
+            file: Some(file),
+        }))
+    }
+
+    /// Codex R34 P1 #4: Duplicate the underlying Windows exclusive-share (`share_mode(0)`) handle
+    /// so a mutating child (`git apply`) can inherit it as `Stdio::from(...)`, keeping the OS
+    /// kernel checkout lock held even if the parent Equinox process crashes mid-apply!
+    #[cfg(windows)]
+    pub fn try_clone_handle_for_child(&self) -> Result<std::fs::File> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| anyhow!("Execution lease file already released"))?
+            .try_clone()
+            .context("Failed duplicating Windows lease handle for child process")
+    }
+
+    /// Codex R34 P1 #4: Borrow the underlying Unix `flock(LOCK_EX)` fd so a `pre_exec` hook can
+    /// `dup()` it without `FD_CLOEXEC` into the mutating child (`git apply`), preventing the
+    /// kernel from releasing `flock` until both parent and child have exited!
+    #[cfg(unix)]
+    pub fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        self.file.as_ref().map(|f| f.as_raw_fd())
+    }
+}
+
+impl Drop for WorkOrderExecutionLease {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            // Codex R34 P1 #4: On Unix, intentionally close the fd WITHOUT calling `flock(LOCK_UN)`
+            // so any inherited child fd referencing the same open file description keeps `LOCK_EX`
+            // held until the child exits; when no child holds it, closing releases `flock` immediately!
+            // On Windows, `share_mode(0)` releases automatically when the last handle (parent + child) closes.
+            drop(file);
+        }
+        let mut set = in_process_wo_leases()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.lock_path);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -978,8 +1132,10 @@ impl Db {
                             Ok(unicode_casefold(&val))
                         },
                     )?;
+                    let canon_db = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                     let db = Self {
                         conn: Arc::new(Mutex::new(conn)),
+                        db_path: Arc::new(canon_db),
                     };
                     db.migrate()?;
                     Ok(db)
@@ -2784,7 +2940,7 @@ impl Db {
                   AND NOT EXISTS (
                     SELECT 1 FROM work_orders w
                     WHERE w.id = events.work_order_id
-                      AND w.status IN ('succeeded', 'applied')
+                      AND w.status IN ('succeeded', 'applied', 'applying', 'applying_pre', 'applying_post')
                       AND w.verify_passed = 1
                   )
                 )
@@ -2796,7 +2952,7 @@ impl Db {
                     OR title LIKE '%(cancelled)%'
                     OR NOT EXISTS (
                       SELECT 1 FROM work_orders w
-                      WHERE w.status IN ('succeeded', 'applied')
+                      WHERE w.status IN ('succeeded', 'applied', 'applying', 'applying_pre', 'applying_post')
                         AND w.verify_passed = 1
                         AND events.title IN (
                           'Work Order ' || w.title || ' (succeeded)',
@@ -2826,7 +2982,7 @@ impl Db {
                 OR EXISTS (
                   SELECT 1 FROM work_orders w
                   WHERE w.id = adaptive_trajectory.work_order_id
-                    AND (w.verify_passed IS NULL OR w.verify_passed != 1 OR w.status NOT IN ('succeeded', 'applied'))
+                    AND (w.verify_passed IS NULL OR w.verify_passed != 1 OR w.status NOT IN ('succeeded', 'applied', 'applying', 'applying_pre', 'applying_post'))
                 )
               );
 
@@ -3434,6 +3590,8 @@ impl Db {
         Ok(rows)
     }
 
+    /// Test-only unconditional WorkOrder fixture update; all production writers use narrow/CAS methods.
+    #[cfg(test)]
     pub fn update_work_order(&self, wo: &WorkOrder) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -3477,6 +3635,474 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Codex R26 P1 #1 + R30 P1 #4: Atomic ownership-conditioned update that modifies `work_orders`
+    /// ONLY while the row is still active (`status IN ('queued', 'running')`) AND still belongs to
+    /// the EXACT claimed execution `(expected_engine, expected_started_at)` — preventing a stale
+    /// standalone worker from ever overwriting a reaped+escalated run!
+    pub fn update_work_order_if_owned(
+        &self,
+        wo: &WorkOrder,
+        expected_engine: &str,
+        expected_started_at: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET
+                worktree_path = ?2, branch_name = ?3, assigned_engine = ?4, status = ?5,
+                steps_taken = ?6, local_tokens_in = ?7, local_tokens_out = ?8,
+                frontier_tokens_saved = ?9, verify_passed = ?10, verify_output = ?11,
+                git_diff = ?12, summary = ?13, error = ?14,
+                local_model = ?15, task_category = ?16, duration_ms = ?17,
+                diff_lines_added = ?18, diff_lines_removed = ?19, tool_errors = ?20,
+                quality_score = ?21, audit_report = ?22, verified_patch_sha256 = ?23,
+                failure_category = ?24, started_at = ?25, finished_at = ?26
+             WHERE id = ?1
+               AND status IN ('queued', 'running')
+               AND assigned_engine = ?27
+               AND (started_at IS ?28)",
+            params![
+                wo.id,
+                wo.worktree_path,
+                wo.branch_name,
+                wo.assigned_engine,
+                wo.status,
+                wo.steps_taken,
+                wo.local_tokens_in,
+                wo.local_tokens_out,
+                wo.frontier_tokens_saved,
+                wo.verify_passed.map(|b| if b { 1 } else { 0 }),
+                wo.verify_output,
+                wo.git_diff,
+                wo.summary,
+                wo.error,
+                wo.local_model,
+                wo.task_category,
+                wo.duration_ms,
+                wo.diff_lines_added,
+                wo.diff_lines_removed,
+                wo.tool_errors,
+                wo.quality_score,
+                wo.audit_report,
+                wo.verified_patch_sha256,
+                wo.failure_category.map(|c| c.as_str()),
+                wo.started_at,
+                wo.finished_at,
+                expected_engine,
+                expected_started_at
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R50 P1 #1: Ownership-conditioned post-cleanup update of `worktree_path`/`branch_name`
+    /// ONLY for the exact terminal `(id, status, assigned_engine, started_at)` execution!
+    pub fn update_work_order_worktree_path_if_owned(
+        &self,
+        wo_id: &str,
+        expected_status: &str,
+        expected_engine: &str,
+        expected_started_at: Option<&str>,
+        worktree_path: Option<&str>,
+        branch_name: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET worktree_path = ?5, branch_name = ?6
+             WHERE id = ?1
+               AND status = ?2
+               AND assigned_engine = ?3
+               AND (started_at IS ?4)",
+            params![
+                wo_id,
+                expected_status,
+                expected_engine,
+                expected_started_at,
+                worktree_path,
+                branch_name,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R30 P1 #4: Atomically claims a `queued` WorkOrder for execution (`status = 'running'`
+    /// with a fresh unique nanosecond `started_at`), rejecting already-running/reaped/escalated rows.
+    pub fn claim_queued_work_order_for_run(&self, wo: &WorkOrder) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET status = 'running', started_at = ?2
+             WHERE id = ?1 AND status = 'queued' AND assigned_engine = ?3 AND started_at IS NULL",
+            params![wo.id, wo.started_at, wo.assigned_engine],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R27 P2 #4 + R30 P1 #5: Compare-and-set failure/reaper update conditioned on BOTH the
+    /// exact observed `status` AND exact `started_at` (`IS` handles SQL NULL), updating ONLY
+    /// failure/terminal columns so stale snapshots can NEVER clobber concurrent runs/applies!
+    pub fn reap_work_order_if_unchanged(
+        &self,
+        wo: &WorkOrder,
+        expected_status: &str,
+        expected_started_at: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET
+                status = ?2, error = ?3, failure_category = ?4, finished_at = ?5,
+                verify_passed = ?6, verified_patch_sha256 = ?7
+             WHERE id = ?1
+               AND status = ?8
+               AND (started_at IS ?9)",
+            params![
+                wo.id,
+                wo.status,
+                wo.error,
+                wo.failure_category.map(|c| c.as_str()),
+                wo.finished_at,
+                wo.verify_passed.map(|b| if b { 1 } else { 0 }),
+                wo.verified_patch_sha256,
+                expected_status,
+                expected_started_at,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Deterministic cross-process OS lease file path scoped to this SQLite database file + `(namespace, key)`.
+    pub fn named_lease_path(&self, namespace: &str, key: &str) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
+        let parent = self
+            .db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let db_name = self
+            .db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("equinox.db");
+        let mut hasher = Sha256::new();
+        hasher.update(namespace.as_bytes());
+        hasher.update(b":");
+        hasher.update(key.as_bytes());
+        let hex = format!("{:x}", hasher.finalize());
+        parent
+            .join(format!(".{db_name}_wo_leases"))
+            .join(format!("{namespace}_{}.lock", &hex[..24]))
+    }
+
+    /// Codex R31 P1 #2 + R32 P1 #4: Non-blocking cross-process + in-process exclusive lease
+    /// acquisition scoped to this SQLite DB for `(namespace, key)`.
+    pub fn try_acquire_named_lease(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<WorkOrderExecutionLease>> {
+        WorkOrderExecutionLease::try_acquire_at_path(self.named_lease_path(namespace, key))
+    }
+
+    pub fn try_acquire_work_order_lease(
+        &self,
+        wo_id: &str,
+    ) -> Result<Option<WorkOrderExecutionLease>> {
+        self.try_acquire_named_lease("wo", wo_id)
+    }
+
+    /// Codex R32 P2 #7: Synchronous cancellation-safe CAS transition for an abandoned/cancelled
+    /// running execution or escalation (conditioned strictly on `(engine, started_at)`).
+    pub fn fail_abandoned_running_work_order(
+        &self,
+        wo_id: &str,
+        expected_engine: &str,
+        expected_started_at: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET
+                status = 'failed',
+                failure_category = 'infrastructure',
+                error = ?4,
+                finished_at = ?5
+             WHERE id = ?1
+               AND status = 'running'
+               AND assigned_engine = ?2
+               AND started_at = ?3",
+            params![wo_id, expected_engine, expected_started_at, reason, now],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R31 P1 #1 + R32 P2 #8: Narrow CAS metric update for historical backfill — NEVER touches
+    /// `status`, `worktree_path`, `verify_passed`, `verified_patch_sha256`, or execution timestamps,
+    /// AND conditions on unchanged `quality_score` so concurrent adaptive rework penalties are NEVER erased!
+    pub fn update_work_order_backfill_metrics(
+        &self,
+        wo: &WorkOrder,
+        expected_status: &str,
+        expected_engine: &str,
+        expected_started_at: Option<&str>,
+        expected_quality_score: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET
+                local_model = ?2, task_category = ?3, duration_ms = ?4,
+                diff_lines_added = ?5, diff_lines_removed = ?6, quality_score = ?7
+             WHERE id = ?1
+               AND status = ?8
+               AND assigned_engine = ?9
+               AND (started_at IS ?10)
+               AND quality_score = ?11",
+            params![
+                wo.id,
+                wo.local_model,
+                wo.task_category,
+                wo.duration_ms,
+                wo.diff_lines_added,
+                wo.diff_lines_removed,
+                wo.quality_score,
+                expected_status,
+                expected_engine,
+                expected_started_at,
+                expected_quality_score,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R33 P2 #8 + R34 P2 #5: Atomically claims the FIRST rework transition
+    /// (`rework_detected = 0 AND first_pass_ok = 1`) and applies the work-order quality-score penalty
+    /// inside ONE `BEGIN IMMEDIATE` SQLite transaction. If the backing `work_orders` row exists and
+    /// is currently in an active/applying lifecycle state (`queued`/`running`/`applying*`), ROLLS
+    /// BACK cleanly so the trajectory is NEVER burned without charging the penalty!
+    pub fn claim_first_rework_and_penalize_work_order(
+        &self,
+        trj: &AdaptiveTrajectoryRow,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing_wo_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM work_orders WHERE id = ?1",
+                params![trj.work_order_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref st) = existing_wo_status {
+            if matches!(
+                st.as_str(),
+                "queued" | "running" | "applying" | "applying_pre" | "applying_post"
+            ) {
+                drop(tx);
+                return Ok(false);
+            }
+        }
+        let claimed = tx.execute(
+            "UPDATE adaptive_trajectory
+             SET rework_detected = 1,
+                 first_pass_ok = 0,
+                 rework_cost_usd = ?2,
+                 net_roi_usd = ?3,
+                 rework_reason = ?4
+             WHERE work_order_id = ?1
+               AND rework_detected = 0
+               AND first_pass_ok = 1",
+            params![
+                trj.work_order_id,
+                trj.rework_cost_usd,
+                trj.net_roi_usd,
+                trj.rework_reason,
+            ],
+        )?;
+        if claimed == 0 {
+            drop(tx);
+            return Ok(false);
+        }
+        if existing_wo_status.is_some() {
+            // Apply single narrow quality_score penalty strictly on non-active/non-applying rows
+            // and require exactly 1 affected row before committing, THEN synchronize
+            // `adaptive_trajectory.quality_score` inside the SAME transaction (Codex R48 P2 #5)!
+            let wo_updated = tx.execute(
+                "UPDATE work_orders
+                 SET quality_score = MIN(MAX(quality_score - 28, 0), 55)
+                 WHERE id = ?1
+                   AND status NOT IN ('queued', 'running', 'applying', 'applying_pre', 'applying_post')",
+                params![trj.work_order_id],
+            )?;
+            if wo_updated != 1 {
+                drop(tx);
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE adaptive_trajectory
+                 SET quality_score = (SELECT quality_score FROM work_orders WHERE id = ?1)
+                 WHERE work_order_id = ?1",
+                params![trj.work_order_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE adaptive_trajectory
+                 SET quality_score = MIN(MAX(quality_score - 28, 0), 55)
+                 WHERE work_order_id = ?1",
+                params![trj.work_order_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Codex R31 P1 #1: Narrow CAS `quality_score` update (test helper; production rework uses
+    /// transactional `claim_first_rework_and_penalize_work_order`).
+    #[cfg(test)]
+    pub fn update_work_order_quality_score_if_unchanged(
+        &self,
+        id: &str,
+        quality_score: i64,
+        expected_status: &str,
+        expected_engine: &str,
+        expected_started_at: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET quality_score = ?2
+             WHERE id = ?1
+               AND status = ?3
+               AND assigned_engine = ?4
+               AND (started_at IS ?5)",
+            params![
+                id,
+                quality_score,
+                expected_status,
+                expected_engine,
+                expected_started_at,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R29 P1 #4 + R30 P1 #5 + R31 P2 #7: Atomically claims a non-active, non-applying,
+    /// non-applied WorkOrder for frontier escalation ONLY if the row STILL matches the exact
+    /// observed `(expected_status, expected_engine, expected_started_at)` snapshot!
+    pub fn claim_work_order_for_escalation(
+        &self,
+        wo: &WorkOrder,
+        expected_status: &str,
+        expected_engine: &str,
+        expected_started_at: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET
+                assigned_engine = ?2, status = 'running',
+                verified_patch_sha256 = NULL, verify_passed = NULL,
+                started_at = ?3, finished_at = NULL
+             WHERE id = ?1
+               AND status = ?4
+               AND assigned_engine = ?5
+               AND (started_at IS ?6)
+               AND status NOT IN ('queued', 'running', 'applying', 'applying_pre', 'applying_post', 'applied')",
+            params![
+                wo.id,
+                wo.assigned_engine,
+                wo.started_at,
+                expected_status,
+                expected_engine,
+                expected_started_at,
+            ],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R30 P1 #5 + R31 P2 #8: Phase-1 cross-process atomic claim for `apply_worktree_to_repo`
+    /// (`succeeded -> applying_pre`), strictly BEFORE any working-tree mutation.
+    pub fn claim_work_order_for_apply(&self, wo_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET status = 'applying_pre'
+             WHERE id = ?1 AND status = 'succeeded' AND verify_passed = 1",
+            params![wo_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R31 P2 #8: Phase-2 transition (`applying_pre -> applying_post`) persisted IMMEDIATELY
+    /// BEFORE spawning `git apply` so a process crash during/after `git apply` is unambiguously
+    /// distinguished from a safe pre-apply crash and NEVER blindly reapplied or permanently stranded!
+    pub fn mark_work_order_applying_post(&self, wo_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET status = 'applying_post'
+             WHERE id = ?1 AND status = 'applying_pre'",
+            params![wo_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Restores a claimed `applying_pre` (or explicitly non-zero-rejected `applying_post`)
+    /// WorkOrder back to `'succeeded'`, returning `Result<bool>` so callers NEVER silently ignore
+    /// SQLite write failures (Codex R48 P2 #3)!
+    pub fn release_applying_claim_to_succeeded(&self, wo_id: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("SQLite connection mutex poisoned"))?;
+        let rows = conn.execute(
+            "UPDATE work_orders SET status = 'succeeded'
+             WHERE id = ?1 AND status IN ('applying', 'applying_pre', 'applying_post')",
+            params![wo_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Finalizes a claimed `'applying_post'` WorkOrder to `'applied'` atomically.
+    pub fn finalize_applied_work_order(&self, wo: &WorkOrder) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE work_orders SET worktree_path = ?2, status = 'applied'
+             WHERE id = ?1 AND status IN ('applying_post', 'applying')",
+            params![wo.id, wo.worktree_path],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Codex R31 P2 #8: Reconciles an abandoned Apply phase ONLY while the caller holds the
+    /// exclusive `WorkOrderExecutionLease` (proving the prior Apply owner has exited/crashed!).
+    /// - `applying_pre` -> cleanly restored to `succeeded` (Git was never invoked).
+    /// - `applying_post` / legacy `applying` -> explicitly transitioned to `failed` (indeterminate
+    ///   post-Git state; invalidates verification certificate so patch is NEVER blindly reapplied!).
+    pub fn reconcile_abandoned_apply_under_lease(
+        &self,
+        wo_id: &str,
+        _lease: &WorkOrderExecutionLease,
+    ) -> Result<Option<&'static str>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let recovered_pre = conn.execute(
+            "UPDATE work_orders SET status = 'succeeded'
+             WHERE id = ?1 AND status = 'applying_pre'",
+            params![wo_id],
+        )?;
+        if recovered_pre > 0 {
+            return Ok(Some("succeeded"));
+        }
+        let reconciled_post = conn.execute(
+            "UPDATE work_orders SET
+                status = 'failed',
+                failure_category = 'infrastructure',
+                verify_passed = NULL,
+                verified_patch_sha256 = NULL,
+                error = 'Aplicação anterior foi interrompida durante/após `git apply` — verifique `git status` manualmente antes de reaplicar ou escalonar.',
+                finished_at = ?2
+             WHERE id = ?1 AND status IN ('applying_post', 'applying')",
+            params![wo_id, now],
+        )?;
+        if reconciled_post > 0 {
+            return Ok(Some("failed"));
+        }
+        Ok(None)
     }
 
     /// H12-05: Narrow atomic update for audit_report ONLY, conditioned on unchanged status & diff
@@ -4447,32 +5073,100 @@ impl Db {
         Ok(count.max(0) as usize)
     }
 
-    /// Called on daemon startup to clean up Work Orders left stuck in `running`/`queued`
-    /// by a previous Equinox process restart/crash so waiting sessions unblock immediately.
+    /// Called on daemon startup to clean up genuinely orphaned Work Orders left stuck in
+    /// `running`/`queued` or abandoned Apply phases by a previous crashed process — strictly skipping
+    /// any WorkOrder whose cross-process `WorkOrderExecutionLease` is actively held by a live
+    /// standalone MCP/CLI worker AND preserving brand-new `queued` rows (<15s old) still racing
+    /// executor startup (Codex R31 P1 #2 + P2 #8 + R32 P2 #5)!
     pub fn reap_orphaned_work_orders(&self) -> Result<usize> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
-            "UPDATE work_orders
-             SET status = 'failed',
-                 failure_category = COALESCE(failure_category, 'infrastructure'),
-                 error = COALESCE(error, 'Equinox daemon foi reiniciado enquanto este Work Order aguardava — reenvie ou continue direto.'),
-                 finished_at = ?1
-             WHERE status IN ('running', 'queued')",
-            [now],
-        )?;
+        let candidates: Vec<(String, String, String, Option<String>, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, status, assigned_engine, started_at, created_at
+                 FROM work_orders
+                 WHERE status IN ('running', 'queued', 'applying', 'applying_pre', 'applying_post')",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let mut changed = 0usize;
+        for (id, status, engine, started_at, created_at) in candidates {
+            // Codex R32 P2 #5: Never reap a freshly enqueued `queued` row (<15s old) inserted by a
+            // sibling MCP/CLI process moments before its spawned executor acquires the OS lease!
+            if status == "queued" {
+                let age_secs = chrono::DateTime::parse_from_rfc3339(&created_at)
+                    .map(|dt| (now_dt - dt.with_timezone(&Utc)).num_seconds())
+                    .unwrap_or(0);
+                if age_secs < 15 {
+                    continue;
+                }
+            }
+            // Acquire the cross-process OS lease BEFORE mutating the row: if a live standalone
+            // worker or active Apply holds the lease (or probing fails), skip fail-safe!
+            let Some(_lease) = self.try_acquire_work_order_lease(&id).ok().flatten() else {
+                continue;
+            };
+            let conn = self.conn.lock().unwrap();
+            let rows = match status.as_str() {
+                "running" | "queued" => conn.execute(
+                    "UPDATE work_orders
+                     SET status = 'failed',
+                         failure_category = COALESCE(failure_category, 'infrastructure'),
+                         error = COALESCE(error, 'Equinox daemon foi reiniciado enquanto este Work Order aguardava — reenvie ou continue direto.'),
+                         finished_at = ?1
+                     WHERE id = ?2
+                       AND status = ?3
+                       AND assigned_engine = ?4
+                       AND (started_at IS ?5)",
+                    params![now, id, status, engine, started_at],
+                )?,
+                "applying_pre" => conn.execute(
+                    "UPDATE work_orders
+                     SET status = 'succeeded'
+                     WHERE id = ?1
+                       AND status = 'applying_pre'
+                       AND assigned_engine = ?2
+                       AND (started_at IS ?3)",
+                    params![id, engine, started_at],
+                )?,
+                "applying_post" | "applying" => conn.execute(
+                    "UPDATE work_orders
+                     SET status = 'failed',
+                         failure_category = 'infrastructure',
+                         verify_passed = NULL,
+                         verified_patch_sha256 = NULL,
+                         error = 'Aplicação anterior foi interrompida durante/após `git apply` — verifique `git status` manualmente antes de reaplicar ou escalonar.',
+                         finished_at = ?1
+                     WHERE id = ?2
+                       AND status = ?3
+                       AND assigned_engine = ?4
+                       AND (started_at IS ?5)",
+                    params![now, id, status, engine, started_at],
+                )?,
+                _ => 0,
+            };
+            changed += rows;
+        }
         Ok(changed)
     }
 
-    /// Clears `use_worktree` / `worktree_path` on succeeded work orders whose BOTH
-    /// `repo_path` and `worktree_path` no longer exist on disk (e.g. deleted scratch smoke repos),
-    /// so Studio never leaves ghost "Ready to apply" badges indefinitely.
+    /// Clears `worktree_path` on succeeded isolated work orders whose BOTH `repo_path` and
+    /// `worktree_path` no longer exist on disk so Studio never leaves ghost "Ready to apply" badges,
+    /// while PRESERVING `use_worktree = 1` as immutable execution provenance (Codex R42 P2)!
     pub fn clear_orphaned_scratch_worktrees(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, repo_path, worktree_path
              FROM work_orders
-             WHERE status = 'succeeded' AND use_worktree = 1",
+             WHERE status = 'succeeded' AND use_worktree = 1 AND worktree_path IS NOT NULL",
         )?;
         let rows: Vec<(String, String, Option<String>)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -4489,7 +5183,7 @@ impl Db {
                 .unwrap_or(false);
             if !repo_exists && !wt_exists {
                 cleared += conn.execute(
-                    "UPDATE work_orders SET use_worktree = 0, worktree_path = NULL WHERE id = ?1",
+                    "UPDATE work_orders SET worktree_path = NULL WHERE id = ?1",
                     [id],
                 )?;
             }
@@ -10385,17 +11079,50 @@ impl Db {
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
              ON CONFLICT(work_order_id) DO UPDATE SET
                 level = excluded.level,
-                quality_score = excluded.quality_score,
+                quality_score = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.quality_score
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 1
+                        THEN MIN(adaptive_trajectory.quality_score, excluded.quality_score)
+                    ELSE excluded.quality_score
+                END,
                 verify_passed = excluded.verify_passed,
-                applied = excluded.applied,
-                first_pass_ok = excluded.first_pass_ok,
-                rework_detected = excluded.rework_detected,
-                rework_reason = excluded.rework_reason,
-                gross_saved_usd = excluded.gross_saved_usd,
-                spec_review_cost_usd = excluded.spec_review_cost_usd,
-                rework_cost_usd = excluded.rework_cost_usd,
-                energy_cost_usd = excluded.energy_cost_usd,
-                net_roi_usd = excluded.net_roi_usd",
+                applied = MAX(adaptive_trajectory.applied, excluded.applied),
+                first_pass_ok = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 THEN 0
+                    ELSE excluded.first_pass_ok
+                END,
+                rework_detected = MAX(adaptive_trajectory.rework_detected, excluded.rework_detected),
+                rework_reason = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.rework_reason
+                    ELSE COALESCE(excluded.rework_reason, adaptive_trajectory.rework_reason)
+                END,
+                gross_saved_usd = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.gross_saved_usd
+                    ELSE excluded.gross_saved_usd
+                END,
+                spec_review_cost_usd = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.spec_review_cost_usd
+                    ELSE excluded.spec_review_cost_usd
+                END,
+                rework_cost_usd = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.rework_cost_usd
+                    ELSE excluded.rework_cost_usd
+                END,
+                energy_cost_usd = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.energy_cost_usd
+                    ELSE excluded.energy_cost_usd
+                END,
+                net_roi_usd = CASE
+                    WHEN adaptive_trajectory.rework_detected = 1 AND excluded.rework_detected = 0
+                        THEN adaptive_trajectory.net_roi_usd
+                    ELSE excluded.net_roi_usd
+                END",
             params![
                 row.id,
                 row.work_order_id,

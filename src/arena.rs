@@ -3653,16 +3653,17 @@ pub async fn start_arena_run_with_config(
                                     "Falha ao persistir estado de coordenação da GPU após aquecimento: {pe}"
                                 ));
                             }
-                        } else {
-                            engine
-                                .reconcile_ollama_post_lock_observation(
-                                    target_ollama_base,
-                                    &model,
-                                    preload_st,
-                                    preload_st,
-                                    epoch,
-                                )
-                                .await;
+                        } else if let Err(re) = engine
+                            .reconcile_ollama_post_lock_observation(
+                                target_ollama_base,
+                                &model,
+                                preload_st,
+                                preload_st,
+                                epoch,
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = %re, "Falha ao reconciliar ownership IPC após aquecimento abortado na Arena");
                         }
                     }
                     Err(e) => {
@@ -3814,7 +3815,7 @@ pub async fn start_arena_run_with_config(
                                     }
                                 }
                                 Err(e) => {
-                                    engine
+                                    if let Err(re) = engine
                                         .reconcile_ollama_post_lock_observation(
                                             target_ollama_base,
                                             &model,
@@ -3822,7 +3823,10 @@ pub async fn start_arena_run_with_config(
                                             preload_st,
                                             epoch,
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        tracing::warn!(error = %re, "Falha ao reconciliar ownership IPC após falha na Arena");
+                                    }
                                     Err(e)
                                 }
                             }

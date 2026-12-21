@@ -917,10 +917,27 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
     let verified_ok =
         matches!(wo.status.as_str(), "succeeded" | "applied") && wo.verify_passed == Some(true);
     let applied = wo.status == "applied" || (wo.status == "succeeded" && !wo.use_worktree);
-    let first_pass_ok = verified_ok && (wo.quality_score == 0 || wo.quality_score >= 70);
-
     let existing = db.get_adaptive_trajectory_by_wo(&wo.id).ok().flatten();
+    // Codex R49 P2 #4: Reload the authoritative `work_orders` row so a stale in-memory `wo`
+    // snapshot (loaded before a concurrent rework penalty!) can NEVER resurrect a pre-penalty
+    // `quality_score` during `record_work_order_outcome`!
+    let live_wo = db.get_work_order(&wo.id).ok().flatten();
     let already_rework = existing.as_ref().map(|e| e.rework_detected).unwrap_or(false);
+    let mut effective_quality_score = if already_rework {
+        match live_wo.as_ref() {
+            Some(live) => live.quality_score,
+            None => wo.quality_score,
+        }
+    } else {
+        wo.quality_score
+    };
+    if already_rework {
+        if let Some(ex) = existing.as_ref() {
+            effective_quality_score = effective_quality_score.min(ex.quality_score);
+        }
+    }
+    let first_pass_ok =
+        verified_ok && (effective_quality_score == 0 || effective_quality_score >= 70);
     let rework_reason = existing.as_ref().and_then(|e| e.rework_reason.clone());
     let is_neutral_unverified = is_unverified_succeeded_wo(wo) && !already_rework;
 
@@ -965,7 +982,7 @@ pub fn record_work_order_outcome(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
         files_count,
         spec_chars: wo.spec.len(),
         duration_ms: wo.duration_ms,
-        quality_score: wo.quality_score,
+        quality_score: effective_quality_score,
         verify_passed: wo.verify_passed,
         applied,
         first_pass_ok: first_pass_ok && !already_rework,
@@ -1007,8 +1024,9 @@ pub fn record_work_order_applied(db: &Db, cfg: &EquinoxConfig, wo: &WorkOrder) {
 }
 
 /// Automatic Rework Detector called in <1ms from `hooks::handle_pre_tool` whenever a frontier AI
-/// directly edits a file. If a local Work Order touched the same file within `REWORK_WINDOW_SECS`
-/// for the same provider, we record the honest review/rework cost and feed it back into the Auto-Dialer!
+/// directly edits a file. If a local Work Order in the SAME repository touched the same file within
+/// `REWORK_WINDOW_SECS` for the same provider, we record the honest review/rework cost into Auto-Dialer!
+#[cfg(test)]
 pub fn record_possible_rework(
     db: &Db,
     cfg: &EquinoxConfig,
@@ -1016,7 +1034,249 @@ pub fn record_possible_rework(
     target_paths: &[String],
     changed_lines: usize,
 ) -> usize {
-    if target_paths.is_empty() || changed_lines < 4 {
+    record_possible_rework_in_repo(db, cfg, provider_raw, None, target_paths, changed_lines)
+}
+
+/// Codex R36 P2 #11: Canonicalize a path (or its deepest existing ancestor + relative suffix) into
+/// forward-slash normalized form (lowercased on Windows, stripping `\\?\` verbatim prefix) so
+/// repository-scoped rework matching NEVER collides across different repos sharing `src/lib.rs`!
+fn normalize_canonical_abs_path(p: &std::path::Path) -> String {
+    let resolved = if let Ok(c) = std::fs::canonicalize(p) {
+        c
+    } else {
+        // Walk up to deepest existing ancestor so non-existent/renamed targets still resolve symlinks & drive casing.
+        let mut cur = p.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(c) = std::fs::canonicalize(&cur) {
+                let mut rebuilt = c;
+                for seg in tail.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                break rebuilt;
+            }
+            let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                break p.to_path_buf();
+            };
+            tail.push(name);
+            if !cur.pop() {
+                break p.to_path_buf();
+            }
+        }
+    };
+    lexically_normalize_slashes(&resolved.to_string_lossy())
+}
+
+fn normalize_rel_path_for_rework(raw: &str) -> String {
+    // Codex R40 P2 #5: Preserve verbatim leading/trailing whitespace so distinct Unix filenames
+    // like `"src/a.rs"` and `"src/a.rs "` are NEVER conflated!
+    lexically_normalize_slashes(raw)
+}
+
+fn is_absolute_path_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    std::path::Path::new(raw).is_absolute()
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\'))
+}
+
+fn lexically_normalize_slashes(raw: &str) -> String {
+    // Codex R39 P2: Restrict `\` -> `/` separator conversion strictly to Windows so distinct
+    // POSIX filenames like `src/a\b.rs` vs `src/a/b.rs` can NEVER collide!
+    #[cfg(windows)]
+    let s_owned = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let s_owned = raw.to_string();
+    let s = s_owned.strip_prefix("//?/").unwrap_or(&s_owned);
+    let (prefix, rest) = if let Some(after) = s.strip_prefix("//") {
+        ("//", after)
+    } else if s.as_bytes().len() >= 2
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+    {
+        (&s[..2], s[2..].trim_start_matches('/'))
+    } else if let Some(after) = s.strip_prefix('/') {
+        ("/", after)
+    } else {
+        ("", s)
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !stack.is_empty() && stack.last() != Some(&"..") {
+                    stack.pop();
+                } else if prefix.is_empty() {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    let out = if prefix == "/" {
+        if joined.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{joined}")
+        }
+    } else if prefix == "//" {
+        format!("//{joined}")
+    } else if !prefix.is_empty() {
+        if joined.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/{joined}")
+        }
+    } else {
+        joined
+    };
+    let trimmed = out.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// Resolves whether a hook target matches a trajectory's file list STRICTLY within the trajectory's
+/// canonical repository boundary (preventing cross-repository false penalties or duplicate suppression!).
+fn trajectory_overlaps_targets(
+    trj_repo_path: &str,
+    trj_files: &[String],
+    hook_cwd: Option<&std::path::Path>,
+    raw_targets: &[String],
+) -> bool {
+    // Codex R40 P2 #5: Do NOT strip leading/trailing whitespace from paths so POSIX filenames or
+    // repo roots containing spaces (e.g. `"src/a.rs "` vs `"src/a.rs"`) NEVER alias each other!
+    let trj_repo_norm = (!trj_repo_path.is_empty())
+        .then(|| normalize_canonical_abs_path(std::path::Path::new(trj_repo_path)));
+
+    let trj_rel_files: Vec<String> = trj_files
+        .iter()
+        .filter_map(|f| {
+            if f.is_empty() {
+                return None;
+            }
+            if is_absolute_path_str(f) {
+                let f_abs = normalize_canonical_abs_path(std::path::Path::new(f));
+                if let Some(ref repo_norm) = trj_repo_norm {
+                    let pref = format!("{repo_norm}/");
+                    if let Some(rel) = f_abs.strip_prefix(&pref) {
+                        return Some(normalize_rel_path_for_rework(rel));
+                    }
+                }
+                Some(f_abs)
+            } else {
+                Some(normalize_rel_path_for_rework(f))
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if trj_rel_files.is_empty() {
+        return false;
+    }
+
+    for raw_t in raw_targets {
+        if raw_t.is_empty() {
+            continue;
+        }
+        let tp = std::path::Path::new(raw_t);
+        let target_abs: Option<String> = if is_absolute_path_str(raw_t) {
+            Some(normalize_canonical_abs_path(tp))
+        } else {
+            hook_cwd
+                .filter(|cwd| !cwd.as_os_str().is_empty())
+                .map(|cwd| normalize_canonical_abs_path(&cwd.join(tp)))
+        };
+
+        match (trj_repo_norm.as_deref(), target_abs.as_deref()) {
+            (Some(repo_norm), Some(abs_t)) => {
+                // Both repo and target have canonical absolute paths: target MUST reside inside
+                // `repo_norm` and match the exact repository-relative path!
+                let pref = format!("{repo_norm}/");
+                let Some(rel_t_raw) = abs_t.strip_prefix(&pref) else {
+                    continue;
+                };
+                let rel_t = normalize_rel_path_for_rework(rel_t_raw);
+                if !rel_t.is_empty() && trj_rel_files.iter().any(|f| f == &rel_t) {
+                    return true;
+                }
+            }
+            (Some(_), None) => {
+                // Unanchored relative target without `hook_cwd` — fail closed to prevent
+                // cross-repository false penalties or duplicate suppression.
+                continue;
+            }
+            (None, _) => {
+                let rel_t = normalize_rel_path_for_rework(raw_t);
+                if !rel_t.is_empty() && trj_rel_files.iter().any(|f| f == &rel_t) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+pub fn record_possible_rework_in_repo(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    provider_raw: &str,
+    hook_cwd: Option<&std::path::Path>,
+    target_paths: &[String],
+    changed_lines: usize,
+) -> usize {
+    record_possible_rework_in_repo_with_edits(
+        db,
+        cfg,
+        provider_raw,
+        hook_cwd,
+        &[],
+        target_paths,
+        changed_lines,
+    )
+}
+
+/// Codex R45 P2 #9 + R46 P2 #9: Repo-scoped rework detector that consumes logical per-file edits
+/// (`TargetFileEdit`) individually so multi-file patches charge each Work Order strictly for the
+/// files it owns, rename/move aliases (`*** Move to:`) are counted ONCE (never doubled!), and
+/// exact Unix filenames (including trailing whitespace) are NEVER aliased!
+pub fn record_possible_rework_in_repo_with_edits(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    provider_raw: &str,
+    hook_cwd: Option<&std::path::Path>,
+    target_file_edits: &[crate::hooks::TargetFileEdit],
+    fallback_target_paths: &[String],
+    fallback_changed_lines: usize,
+) -> usize {
+    let mut remaining_edits: Vec<crate::hooks::TargetFileEdit> = if !target_file_edits.is_empty() {
+        target_file_edits.to_vec()
+    } else {
+        if fallback_changed_lines < 4 {
+            return 0;
+        }
+        fallback_target_paths
+            .iter()
+            .map(|p| crate::hooks::TargetFileEdit {
+                aliases: vec![p.clone()],
+                changed_lines: fallback_changed_lines,
+            })
+            .collect()
+    };
+    if remaining_edits.is_empty() {
+        return 0;
+    }
+    let total_lines: usize = remaining_edits.iter().map(|e| e.changed_lines).sum();
+    if total_lines < 4 {
         return 0;
     }
     let provider = normalize_provider(provider_raw);
@@ -1025,18 +1285,30 @@ pub fn record_possible_rework(
         Err(_) => return 0,
     };
     let now = Utc::now();
-    let targets_norm: Vec<String> = target_paths
-        .iter()
-        .map(|p| normalize_path_tail(p))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if targets_norm.is_empty() {
-        return 0;
-    }
 
     let mut caught = 0usize;
     for mut trj in recent {
-        if trj.provider != provider || trj.rework_detected || !trj.first_pass_ok {
+        if remaining_edits.is_empty() {
+            break;
+        }
+        if trj.provider != provider {
+            continue;
+        }
+        // Only consider trajectories that succeeded on first pass (either still eligible OR already
+        // claimed for rework) AND actually landed in the user's checkout (applied isolated worktree
+        // OR in-place succeeded WO — Codex R37 P2 #10: NEVER penalize an unapplied isolated worktree
+        // whose patch has not reached the user's checkout!).
+        if !trj.first_pass_ok && !trj.rework_detected {
+            continue;
+        }
+        let landed_in_checkout = trj.applied
+            || db
+                .get_work_order(&trj.work_order_id)
+                .ok()
+                .flatten()
+                .map(|wo| wo.status == "applied" || (wo.status == "succeeded" && !wo.use_worktree))
+                .unwrap_or(false);
+        if !landed_in_checkout {
             continue;
         }
         let age_secs = chrono::DateTime::parse_from_rfc3339(&trj.created_at)
@@ -1045,20 +1317,32 @@ pub fn record_possible_rework(
         if age_secs < 0 || age_secs > REWORK_WINDOW_SECS {
             continue;
         }
-        let overlaps = trj.files.iter().any(|f| {
-            let fn_norm = normalize_path_tail(f);
-            targets_norm.iter().any(|t| {
-                !fn_norm.is_empty()
-                    && (fn_norm == *t || fn_norm.ends_with(t) || t.ends_with(&fn_norm))
-            })
-        });
-        if !overlaps {
+        let mut matched_any = false;
+        let mut matched_lines = 0usize;
+        let mut still_unmatched = Vec::with_capacity(remaining_edits.len());
+        for edit in remaining_edits {
+            if trajectory_overlaps_targets(&trj.repo_path, &trj.files, hook_cwd, &edit.aliases) {
+                matched_any = true;
+                matched_lines = matched_lines.saturating_add(edit.changed_lines);
+            } else {
+                still_unmatched.push(edit);
+            }
+        }
+        remaining_edits = still_unmatched;
+        if !matched_any {
+            continue;
+        }
+        // Codex R34 P2 #7 + R44 P2 #8: This trajectory is the newest owner for the edit(s) just
+        // removed from `remaining_edits`. If it was ALREADY claimed for rework (or if the edit to
+        // its consumed files is a tiny <4-line surgical tweak), do NOT charge it (nor fall through).
+        if trj.rework_detected || matched_lines < 4 {
             continue;
         }
 
         // Recompute honest economics with the ONE canonical rework formula + integer u4 arithmetic!
         let pe = provider_economics(provider);
-        let fix_tokens = canonical_rework_tokens(changed_lines);
+        let trj_changed_lines = matched_lines;
+        let fix_tokens = canonical_rework_tokens(trj_changed_lines);
         let rework_cost = round4((fix_tokens / 1_000_000.0) * pe.review_usd_per_1m);
         trj.rework_detected = true;
         trj.first_pass_ok = false;
@@ -1069,16 +1353,33 @@ pub fn record_possible_rework(
         let en_u4 = to_u4(trj.energy_cost_usd);
         trj.net_roi_usd = from_u4(g_u4 - rev_u4 - rew_u4 - en_u4);
         trj.rework_reason = Some(format!(
-            "{} reeditou o mesmo arquivo ({changed_lines} linhas) {}s após o worker local.",
+            "{} reeditou o mesmo arquivo ({trj_changed_lines} linhas) {}s após o worker local.",
             pe.label, age_secs
         ));
 
-        let _ = db.upsert_adaptive_trajectory(&trj);
-
-        // Sync rework penalty straight back to the Work Order's quality_score so every screen speaks 1 truth!
-        if let Ok(Some(mut wo)) = db.get_work_order(&trj.work_order_id) {
-            wo.quality_score = wo.quality_score.saturating_sub(28).min(55);
-            let _ = db.update_work_order(&wo);
+        // Codex R33 P2 #8 + R34 P2 #5/#7 + R44 P2 #8: Atomically claim the first rework transition
+        // (`rework_detected=0 AND first_pass_ok=1`) AND apply the quality-score penalty inside ONE
+        // SQLite transaction. Matched file(s) were ALREADY consumed from `remaining_targets` so
+        // lost/applying/errored claims NEVER fall through for those files, while other files still resolve!
+        match db.claim_first_rework_and_penalize_work_order(&trj) {
+            Ok(true) => {
+                // Codex R48 P2 #5: Synchronize in-memory trajectory quality_score with the
+                // penalized DB row before feeding `recompute_profile_after_event`.
+                if let Ok(Some(fresh_trj)) = db.get_adaptive_trajectory_by_wo(&trj.work_order_id) {
+                    trj.quality_score = fresh_trj.quality_score;
+                } else {
+                    trj.quality_score = (trj.quality_score - 28).clamp(0, 55);
+                }
+            }
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    work_order_id = %trj.work_order_id,
+                    error = %e,
+                    "Falha de banco ao registrar retrabalho; preservando Work Orders anteriores para os arquivos atingidos"
+                );
+                continue;
+            }
         }
 
         let mut profile = db
@@ -1102,23 +1403,11 @@ pub fn record_possible_rework(
             0,
         );
         caught += 1;
-        break;
     }
     if caught > 0 {
         crate::warm_cache::mark_stale_prefix("adaptive");
     }
     caught
-}
-
-fn normalize_path_tail(p: &str) -> String {
-    let s = p.replace('\\', "/").to_ascii_lowercase();
-    let trimmed = s.trim().trim_start_matches("./");
-    let parts: Vec<&str> = trimmed.split('/').filter(|x| !x.is_empty()).collect();
-    if parts.len() >= 2 {
-        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        parts.last().copied().unwrap_or("").to_string()
-    }
 }
 
 /// Normalizes historical adaptive trajectory rows against the authoritative verified-only
@@ -1142,8 +1431,27 @@ fn normalize_trajectory_rows(
     }
     for t in rows.iter_mut() {
         if let Some(wo) = wo_lookup.get(&t.work_order_id) {
+            // Codex R35 P2 #7: Never normalize/overwrite trajectories belonging to transient
+            // in-flight execution or Apply states (`queued`/`running`/`applying*`); wait until
+            // the row settles (or orphan recovery restores `applying_pre -> succeeded`)!
+            if matches!(
+                wo.status.as_str(),
+                "queued" | "running" | "applying" | "applying_pre" | "applying_post"
+            ) {
+                continue;
+            }
+            // Codex R37 P2 #11: Derive monotonic `applied` from the authoritative `work_orders`
+            // row so a daemon crash between `finalize_applied_work_order` and `record_work_order_applied`
+            // heals cleanly on startup reconciliation instead of leaving `applied=false` permanently!
+            if wo.status == "applied" || (wo.status == "succeeded" && !wo.use_worktree) {
+                t.applied = true;
+            }
             if is_unverified_succeeded_wo(wo) && !t.rework_detected {
                 t.verify_passed = None;
+                // Codex R49 P2 #5: Always synchronize quality_score from the authoritative
+                // `work_orders` row even for neutral unverified deliveries so stale trajectory
+                // scores never skew dashboard quality averages!
+                t.quality_score = wo.quality_score;
                 t.first_pass_ok = false;
                 t.gross_saved_usd = 0.0;
                 t.spec_review_cost_usd = 0.0;
@@ -1176,6 +1484,9 @@ fn normalize_trajectory_rows(
                     cfg.economics.electricity_kwh_usd,
                 );
                 t.verify_passed = wo.verify_passed;
+                // Codex R48 P2 #5: Synchronize historical trajectory quality_score from the
+                // authoritative `work_orders` row so rework penalties never leave stale scores!
+                t.quality_score = wo.quality_score;
                 t.first_pass_ok = verified_ok
                     && !t.rework_detected
                     && (wo.quality_score == 0 || wo.quality_score >= 70);
@@ -1224,6 +1535,8 @@ pub fn reconcile_adaptive_trajectories_in_db(db: &Db, cfg: &EquinoxConfig) -> us
     let mut updated = 0usize;
     for (before, after) in orig.iter().zip(normalized.iter()) {
         let changed = before.verify_passed != after.verify_passed
+            || before.applied != after.applied
+            || before.quality_score != after.quality_score
             || before.first_pass_ok != after.first_pass_ok
             || to_u4(before.gross_saved_usd) != to_u4(after.gross_saved_usd)
             || to_u4(before.spec_review_cost_usd) != to_u4(after.spec_review_cost_usd)
@@ -3097,6 +3410,676 @@ mod tests {
         m.manual_override_level = Some(0);
         db.upsert_adaptive_profile(&m).unwrap();
         assert!(!maybe_open_idle_recovery_probe(&db, &cfg, "claude", 15));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_r34_rework_rollback_monotonic_upsert_and_no_older_wo_fallthrough() {
+        let dir = std::env::temp_dir().join(format!("eq_r34_rew_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+
+        // Insert two overlapping succeeded WOs (`wo_old` then `wo_new`) touching `src/dup.rs`.
+        let mut wo_old = sample_wo(
+            "wo_r34_old",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            12_000,
+            600,
+            vec!["src/dup.rs"],
+        );
+        wo_old.quality_score = 90;
+        wo_old.created_at = (Utc::now() - ChronoDuration::seconds(90)).to_rfc3339();
+        wo_old.finished_at = Some((Utc::now() - ChronoDuration::seconds(85)).to_rfc3339());
+        db.insert_work_order(&wo_old).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_old);
+
+        let mut wo_new = sample_wo(
+            "wo_r34_new",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            12_000,
+            600,
+            vec!["src/dup.rs"],
+        );
+        wo_new.quality_score = 90;
+        wo_new.created_at = (Utc::now() - ChronoDuration::seconds(20)).to_rfc3339();
+        wo_new.finished_at = Some((Utc::now() - ChronoDuration::seconds(15)).to_rfc3339());
+        db.insert_work_order(&wo_new).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_new);
+
+        // Part A (Codex R34 P2 #5 + P2 #7): Move `wo_new` into `applying_pre`.
+        // Rework hook MUST roll back without burning `wo_new`'s trajectory AND MUST NOT fall
+        // through to penalize `wo_old`!
+        assert!(db.claim_work_order_for_apply(&wo_new.id).unwrap());
+        let caught_during_apply =
+            record_possible_rework(&db, &cfg, "codex", &["D:/repo/src/dup.rs".into()], 20);
+        assert_eq!(caught_during_apply, 0);
+        let trj_new_mid = db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap();
+        assert!(!trj_new_mid.rework_detected, "P2 #5: failed WO penalty MUST roll back trajectory claim!");
+        assert!(trj_new_mid.first_pass_ok);
+        let wo_old_mid = db.get_work_order(&wo_old.id).unwrap().unwrap();
+        assert_eq!(wo_old_mid.quality_score, 90, "P2 #7: lost/applying claim on newest WO MUST NOT fall through to older WO!");
+
+        // Release `wo_new` back to `succeeded`, then charge rework once -> succeeds cleanly (`90 -> 55`).
+        assert!(db.release_applying_claim_to_succeeded(&wo_new.id).unwrap());
+        let caught_once =
+            record_possible_rework(&db, &cfg, "codex", &["D:/repo/src/dup.rs".into()], 20);
+        assert_eq!(caught_once, 1);
+        let wo_new_after = db.get_work_order(&wo_new.id).unwrap().unwrap();
+        assert_eq!(wo_new_after.quality_score, 55);
+        let trj_new_after = db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap();
+        assert!(trj_new_after.rework_detected);
+        assert!(!trj_new_after.first_pass_ok);
+        assert_eq!(
+            trj_new_after.quality_score, 55,
+            "Codex R48 P2 #5: adaptive_trajectory.quality_score MUST synchronize with penalized work_orders.quality_score (55)!"
+        );
+
+        // Part B (Codex R34 P2 #6 + R48 P2 #5): Stale `upsert_adaptive_trajectory` (with
+        // `rework_detected=false, first_pass_ok=true, quality_score=90, applied=true`) MUST
+        // preserve `rework_detected=true, first_pass_ok=false, quality_score=55` while advancing `applied=true`!
+        let mut stale_trj = trj_new_mid.clone();
+        stale_trj.applied = true;
+        stale_trj.rework_detected = false;
+        stale_trj.first_pass_ok = true;
+        stale_trj.quality_score = 90;
+        stale_trj.rework_cost_usd = 0.0;
+        db.upsert_adaptive_trajectory(&stale_trj).unwrap();
+        let trj_monotonic = db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap();
+        assert!(trj_monotonic.applied, "applied must still advance monotonically to true");
+        assert!(trj_monotonic.rework_detected, "P2 #6: stale upsert MUST NOT clear rework_detected!");
+        assert!(!trj_monotonic.first_pass_ok, "P2 #6: stale upsert MUST NOT restore first_pass_ok!");
+        assert_eq!(
+            trj_monotonic.quality_score, 55,
+            "Codex R48 P2 #5: stale upsert MUST preserve penalized quality_score=55!"
+        );
+        assert!(trj_monotonic.rework_cost_usd > 0.0, "P2 #6: stale upsert MUST preserve rework_cost_usd!");
+
+        // Codex R49 P2 #4: Calling `record_work_order_outcome` with the STALE `wo_new` (loaded
+        // earlier with quality_score=90!) OR calling `upsert_adaptive_trajectory` with
+        // `rework_detected=true, quality_score=90` MUST NEVER resurrect quality_score above 55!
+        record_work_order_outcome(&db, &cfg, &wo_new);
+        assert_eq!(
+            db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap().quality_score,
+            55,
+            "Codex R49 P2 #4: stale record_work_order_outcome MUST NOT resurrect quality_score=90 over penalized 55!"
+        );
+        {
+            let mut drift = trj_monotonic.clone();
+            drift.quality_score = 90;
+            db.upsert_adaptive_trajectory(&drift).unwrap();
+            assert_eq!(
+                db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap().quality_score,
+                55,
+                "Codex R49 P2 #4: UPSERT with rework_detected=true MUST monotonically preserve MIN(55, 90)!"
+            );
+            // Simulate pre-upgrade historical SQLite drift directly, then verify startup reconciliation heals it!
+            let raw_conn = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+            raw_conn
+                .execute(
+                    "UPDATE adaptive_trajectory SET quality_score = 90 WHERE work_order_id = ?1",
+                    rusqlite::params![&wo_new.id],
+                )
+                .unwrap();
+            assert_eq!(
+                db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap().quality_score,
+                90
+            );
+            let healed = reconcile_adaptive_trajectories_in_db(&db, &cfg);
+            assert!(healed >= 1);
+            assert_eq!(
+                db.get_adaptive_trajectory_by_wo(&wo_new.id).unwrap().unwrap().quality_score,
+                55,
+                "Codex R48 P2 #5: startup reconciliation MUST heal stale adaptive_trajectory.quality_score back to 55!"
+            );
+
+            // Codex R49 P2 #5: Unverified `succeeded` work order (`verify_passed=None`,
+            // `rework_detected=false`, authoritative quality=65, stale trajectory quality=94)
+            // MUST ALSO have its quality_score synchronized during reconciliation!
+            let mut wo_unv = sample_wo(
+                "wo_r49_unv_score",
+                "codex",
+                "qwen4-test",
+                "succeeded",
+                8_000,
+                500,
+                vec!["src/unv.rs"],
+            );
+            wo_unv.verify_passed = None;
+            wo_unv.quality_score = 65;
+            db.insert_work_order(&wo_unv).unwrap();
+            record_work_order_outcome(&db, &cfg, &wo_unv);
+            raw_conn
+                .execute(
+                    "UPDATE adaptive_trajectory SET quality_score = 94 WHERE work_order_id = ?1",
+                    rusqlite::params![&wo_unv.id],
+                )
+                .unwrap();
+            drop(raw_conn);
+            assert_eq!(
+                db.get_adaptive_trajectory_by_wo(&wo_unv.id).unwrap().unwrap().quality_score,
+                94
+            );
+            let healed_unv = reconcile_adaptive_trajectories_in_db(&db, &cfg);
+            assert!(healed_unv >= 1);
+            assert_eq!(
+                db.get_adaptive_trajectory_by_wo(&wo_unv.id).unwrap().unwrap().quality_score,
+                65,
+                "Codex R49 P2 #5: reconciliation MUST sync unverified succeeded quality_score (94 -> 65)!"
+            );
+        }
+
+        // Part C (Codex R34 P2 #6 + #7): Duplicate hook after rework MUST NOT double-charge
+        // `wo_new` (90 -> 55 -> 27) AND MUST NOT fall through to penalize `wo_old`!
+        let caught_dup =
+            record_possible_rework(&db, &cfg, "codex", &["D:/repo/src/dup.rs".into()], 20);
+        assert_eq!(caught_dup, 0);
+        assert_eq!(db.get_work_order(&wo_new.id).unwrap().unwrap().quality_score, 55);
+        assert_eq!(db.get_work_order(&wo_old.id).unwrap().unwrap().quality_score, 90);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_r35_reconcile_skips_applying_pre_and_preserves_first_pass_ok() {
+        let dir = std::env::temp_dir().join(format!("eq_r35_rec_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+
+        let mut wo = sample_wo(
+            "wo_r35_apply_pre",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            15_000,
+            700,
+            vec!["src/apply.rs"],
+        );
+        wo.quality_score = 90;
+        db.insert_work_order(&wo).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo);
+        let trj_before = db.get_adaptive_trajectory_by_wo(&wo.id).unwrap().unwrap();
+        assert!(trj_before.first_pass_ok);
+        assert!(trj_before.gross_saved_usd > 0.0);
+
+        // Simulate daemon crash mid-`applying_pre`: startup reconciliation MUST skip transient
+        // `applying_pre` status so it NEVER corrupts `first_pass_ok=1` / `gross_saved_usd > 0`!
+        assert!(db.claim_work_order_for_apply(&wo.id).unwrap());
+        let _ = reconcile_adaptive_trajectories_in_db(&db, &cfg);
+        let trj_mid = db.get_adaptive_trajectory_by_wo(&wo.id).unwrap().unwrap();
+        assert!(
+            trj_mid.first_pass_ok,
+            "Codex R35 P2 #7: reconcile MUST NOT corrupt applying_pre first_pass_ok to false!"
+        );
+        assert!(
+            trj_mid.gross_saved_usd > 0.0,
+            "Codex R35 P2 #7: reconcile MUST NOT zero applying_pre gross_saved_usd!"
+        );
+
+        // Recover abandoned `applying_pre -> succeeded` and verify trajectory stays intact!
+        let reaped = db.reap_orphaned_work_orders().unwrap();
+        assert!(reaped >= 1);
+        assert_eq!(db.get_work_order(&wo.id).unwrap().unwrap().status, "succeeded");
+        let _ = reconcile_adaptive_trajectories_in_db(&db, &cfg);
+        let trj_after = db.get_adaptive_trajectory_by_wo(&wo.id).unwrap().unwrap();
+        assert_eq!(trj_after.first_pass_ok, true);
+        assert!(trj_after.gross_saved_usd > 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_r36_rework_isolates_same_relative_path_across_distinct_repos() {
+        let dir = std::env::temp_dir().join(format!("eq_r36_repo_{}", uuid::Uuid::new_v4().simple()));
+        let repo_a = dir.join("repo_a");
+        let repo_b = dir.join("repo_b");
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::create_dir_all(repo_b.join("src")).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+
+        // Older WO in `repo_a/src/lib.rs`, newer WO in `repo_b/src/lib.rs` (same 2-segment tail!).
+        let mut wo_a = sample_wo(
+            "wo_r36_a",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            12_000,
+            600,
+            vec!["src/lib.rs"],
+        );
+        wo_a.repo_path = repo_a.to_string_lossy().to_string();
+        wo_a.quality_score = 90;
+        wo_a.created_at = (Utc::now() - ChronoDuration::seconds(90)).to_rfc3339();
+        wo_a.finished_at = Some((Utc::now() - ChronoDuration::seconds(85)).to_rfc3339());
+        db.insert_work_order(&wo_a).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_a);
+
+        let mut wo_b = sample_wo(
+            "wo_r36_b",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            12_000,
+            600,
+            vec!["src/lib.rs"],
+        );
+        wo_b.repo_path = repo_b.to_string_lossy().to_string();
+        wo_b.quality_score = 90;
+        wo_b.created_at = (Utc::now() - ChronoDuration::seconds(20)).to_rfc3339();
+        wo_b.finished_at = Some((Utc::now() - ChronoDuration::seconds(15)).to_rfc3339());
+        db.insert_work_order(&wo_b).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_b);
+
+        // 1. Editing `repo_a/src/lib.rs` MUST penalize `wo_a` and leave `wo_b` completely untouched
+        // (even though `wo_b` is newer and shares the exact same `src/lib.rs` tail!).
+        let caught_a = record_possible_rework_in_repo(
+            &db,
+            &cfg,
+            "codex",
+            Some(&repo_a.join("src")),
+            &["lib.rs".into()],
+            25,
+        );
+        assert_eq!(caught_a, 1);
+        assert_eq!(db.get_work_order("wo_r36_a").unwrap().unwrap().quality_score, 55);
+        assert_eq!(db.get_work_order("wo_r36_b").unwrap().unwrap().quality_score, 90);
+
+        // 2. Editing `repo_c/src/lib.rs` (unrelated repo) MUST NOT penalize `wo_b`!
+        let repo_c = dir.join("repo_c");
+        std::fs::create_dir_all(repo_c.join("src")).unwrap();
+        let caught_c = record_possible_rework_in_repo(
+            &db,
+            &cfg,
+            "codex",
+            Some(&repo_c),
+            &["src/lib.rs".into()],
+            25,
+        );
+        assert_eq!(caught_c, 0);
+        assert_eq!(db.get_work_order("wo_r36_b").unwrap().unwrap().quality_score, 90);
+
+        // 3. Editing `repo_b/src/lib.rs` directly via absolute path penalizes `wo_b` cleanly.
+        let caught_b = record_possible_rework_in_repo(
+            &db,
+            &cfg,
+            "codex",
+            None,
+            &[repo_b.join("src").join("lib.rs").to_string_lossy().to_string()],
+            25,
+        );
+        assert_eq!(caught_b, 1);
+        assert_eq!(db.get_work_order("wo_r36_b").unwrap().unwrap().quality_score, 55);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_r37_rework_skips_unapplied_worktree_and_reconcile_heals_applied_flag() {
+        let dir = std::env::temp_dir().join(format!("eq_r37_wt_{}", uuid::Uuid::new_v4().simple()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+
+        // 1. Isolated worktree WO (`use_worktree=true`, `status="succeeded"` -> `applied=false`):
+        // frontier editing `repo/src/lib.rs` MUST NOT penalize an unapplied isolated worktree!
+        let mut wo_iso = sample_wo(
+            "wo_r37_iso",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            12_000,
+            600,
+            vec!["src/lib.rs"],
+        );
+        wo_iso.repo_path = repo.to_string_lossy().to_string();
+        wo_iso.use_worktree = true;
+        wo_iso.quality_score = 92;
+        db.insert_work_order(&wo_iso).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_iso);
+        assert!(!db.get_adaptive_trajectory_by_wo("wo_r37_iso").unwrap().unwrap().applied);
+
+        let caught_before_apply = record_possible_rework_in_repo(
+            &db,
+            &cfg,
+            "codex",
+            Some(&repo),
+            &["src/lib.rs".into()],
+            25,
+        );
+        assert_eq!(
+            caught_before_apply, 0,
+            "Codex R37 P2 #10: unapplied isolated worktree MUST NOT be penalized as rework!"
+        );
+        assert_eq!(db.get_work_order("wo_r37_iso").unwrap().unwrap().quality_score, 92);
+
+        // 2. Crash recovery (`finalize_applied_work_order` succeeded, daemon died before
+        // `record_work_order_applied`): startup `reconcile_adaptive_trajectories_in_db` MUST
+        // heal `applied = true` in SQLite!
+        assert!(db.claim_work_order_for_apply("wo_r37_iso").unwrap());
+        assert!(db.mark_work_order_applying_post("wo_r37_iso").unwrap());
+        let mut wo_applied = db.get_work_order("wo_r37_iso").unwrap().unwrap();
+        wo_applied.status = "applied".into();
+        wo_applied.worktree_path = None;
+        assert!(db.finalize_applied_work_order(&wo_applied).unwrap());
+        assert!(!db.get_adaptive_trajectory_by_wo("wo_r37_iso").unwrap().unwrap().applied);
+
+        let healed = reconcile_adaptive_trajectories_in_db(&db, &cfg);
+        assert!(healed >= 1, "Codex R37 P2 #11: startup reconciliation MUST heal stale applied=false!");
+        assert!(db.get_adaptive_trajectory_by_wo("wo_r37_iso").unwrap().unwrap().applied);
+
+        // Now that it IS applied to checkout, frontier rework IS detected cleanly.
+        let caught_after_apply = record_possible_rework_in_repo(
+            &db,
+            &cfg,
+            "codex",
+            Some(&repo),
+            &["src/lib.rs".into()],
+            25,
+        );
+        assert_eq!(caught_after_apply, 1);
+
+        // 3. Codex R42 P2: Cleaning an orphaned scratch worktree MUST clear `worktree_path` while
+        // preserving `use_worktree = true`, so startup reconciliation NEVER marks it `applied=true`!
+        let mut wo_scratch = sample_wo(
+            "wo_r42_scratch",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            12_000,
+            600,
+            vec!["src/scratch.rs"],
+        );
+        wo_scratch.repo_path = dir.join("gone_repo").to_string_lossy().to_string();
+        wo_scratch.use_worktree = true;
+        wo_scratch.worktree_path = Some(dir.join("gone_wt").to_string_lossy().to_string());
+        db.insert_work_order(&wo_scratch).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_scratch);
+        assert_eq!(db.clear_orphaned_scratch_worktrees().unwrap(), 1);
+        let wo_scratch_after = db.get_work_order("wo_r42_scratch").unwrap().unwrap();
+        assert!(wo_scratch_after.use_worktree, "Codex R42 P2: use_worktree provenance must stay true!");
+        assert!(wo_scratch_after.worktree_path.is_none());
+        let _ = reconcile_adaptive_trajectories_in_db(&db, &cfg);
+        assert!(
+            !db.get_adaptive_trajectory_by_wo("wo_r42_scratch").unwrap().unwrap().applied,
+            "Codex R42 P2: unapplied isolated scratch WO MUST NOT become applied=true after directory cleanup!"
+        );
+
+        // 4. Codex R44 P2 #5: Re-opening a second `Db::open(...)` while a verified WO is in
+        // `applying_pre` MUST NOT zero `events.tokens_saved` or `adaptive_trajectory` savings!
+        let mut wo_ap = sample_wo(
+            "wo_r44_ap",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            14_000,
+            600,
+            vec!["src/ap.rs"],
+        );
+        wo_ap.repo_path = repo.to_string_lossy().to_string();
+        db.insert_work_order(&wo_ap).unwrap();
+        let _ = db.log_event_with_wo("offload", "codex", "Work Order Task wo_r44_ap (succeeded)", "ok", 500, 14_000, Some("wo_r44_ap"));
+        record_work_order_outcome(&db, &cfg, &wo_ap);
+        assert!(db.claim_work_order_for_apply("wo_r44_ap").unwrap());
+        let db2 = Db::open(&dir.join("test.db")).unwrap();
+        let trj_ap = db2.get_adaptive_trajectory_by_wo("wo_r44_ap").unwrap().unwrap();
+        assert!(trj_ap.first_pass_ok && trj_ap.gross_saved_usd > 0.0, "Codex R44 P2 #5: Db::open during applying_pre MUST NOT zero trajectory savings!");
+        let evs = db2.list_events(20).unwrap();
+        assert!(
+            evs.iter().any(|e| e.title.contains("wo_r44_ap") && e.tokens_saved == 14_000),
+            "Codex R44 P2 #5: Db::open during applying_pre MUST NOT zero offload event tokens_saved!"
+        );
+        drop(db2);
+
+        // 5. Codex R44 P2 #8: Multi-file patch touching [a.rs, b.rs] where newer WO(a.rs) was
+        // already claimed for rework MUST STILL charge legitimate rework on older WO(b.rs)!
+        let mut wo_b = sample_wo("wo_r44_b", "codex", "qwen4-test", "succeeded", 10_000, 500, vec!["src/b.rs"]);
+        wo_b.repo_path = repo.to_string_lossy().to_string();
+        wo_b.created_at = (Utc::now() - ChronoDuration::seconds(60)).to_rfc3339();
+        wo_b.finished_at = Some((Utc::now() - ChronoDuration::seconds(55)).to_rfc3339());
+        db.insert_work_order(&wo_b).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_b);
+
+        let mut wo_a = sample_wo("wo_r44_a", "codex", "qwen4-test", "succeeded", 10_000, 500, vec!["src/a.rs"]);
+        wo_a.repo_path = repo.to_string_lossy().to_string();
+        wo_a.created_at = (Utc::now() - ChronoDuration::seconds(20)).to_rfc3339();
+        wo_a.finished_at = Some((Utc::now() - ChronoDuration::seconds(15)).to_rfc3339());
+        db.insert_work_order(&wo_a).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_a);
+
+        // Claim rework on `a.rs` first, then send a multi-file patch touching BOTH `a.rs` and `b.rs`!
+        assert_eq!(record_possible_rework_in_repo(&db, &cfg, "codex", Some(&repo), &["src/a.rs".into()], 20), 1);
+        assert_eq!(
+            record_possible_rework_in_repo(&db, &cfg, "codex", Some(&repo), &["src/a.rs".into(), "src/b.rs".into()], 20),
+            1,
+            "Codex R44 P2 #8: already-claimed a.rs MUST NOT suppress rework accounting for b.rs!"
+        );
+        assert!(db.get_adaptive_trajectory_by_wo("wo_r44_b").unwrap().unwrap().rework_detected);
+
+        // 6. Codex R45 P2 #9: Multi-file `apply_patch` changing 100 lines in `big.rs` and 5 lines
+        // in `small.rs` MUST charge each previously unclaimed trajectory ONLY for its own file!
+        let mut wo_big = sample_wo("wo_r45_big", "codex", "qwen4-test", "succeeded", 10_000, 500, vec!["src/big.rs"]);
+        wo_big.repo_path = repo.to_string_lossy().to_string();
+        wo_big.created_at = (Utc::now() - ChronoDuration::seconds(30)).to_rfc3339();
+        wo_big.finished_at = Some((Utc::now() - ChronoDuration::seconds(25)).to_rfc3339());
+        db.insert_work_order(&wo_big).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_big);
+
+        let mut wo_small = sample_wo("wo_r45_small", "codex", "qwen4-test", "succeeded", 10_000, 500, vec!["src/small.rs"]);
+        wo_small.repo_path = repo.to_string_lossy().to_string();
+        wo_small.created_at = (Utc::now() - ChronoDuration::seconds(10)).to_rfc3339();
+        wo_small.finished_at = Some((Utc::now() - ChronoDuration::seconds(5)).to_rfc3339());
+        db.insert_work_order(&wo_small).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_small);
+
+        let mut patch = String::from("*** Begin Patch\n*** Update File: src/big.rs\n@@\n");
+        for i in 0..100 {
+            patch.push_str(&format!("+let big_{i} = {i};\n"));
+        }
+        patch.push_str("*** Update File: src/small.rs\n@@\n");
+        for i in 0..5 {
+            patch.push_str(&format!("+let small_{i} = {i};\n"));
+        }
+        patch.push_str("*** End Patch\n");
+        let payload = serde_json::json!({
+            "cwd": repo.to_string_lossy().to_string(),
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": patch }
+        });
+        let insp = crate::hooks::parse_tool_inspection(&crate::hooks::HookProvider::Codex, &payload);
+        assert_eq!(insp.changed_lines, 105);
+        assert_eq!(
+            insp.target_file_edits,
+            vec![
+                crate::hooks::TargetFileEdit {
+                    aliases: vec!["src/big.rs".to_string()],
+                    changed_lines: 100
+                },
+                crate::hooks::TargetFileEdit {
+                    aliases: vec!["src/small.rs".to_string()],
+                    changed_lines: 5
+                }
+            ]
+        );
+        let caught_multi = record_possible_rework_in_repo_with_edits(
+            &db,
+            &cfg,
+            "codex",
+            Some(&repo),
+            &insp.target_file_edits,
+            &insp.target_paths,
+            insp.changed_lines,
+        );
+        assert_eq!(caught_multi, 2);
+        let pe = provider_economics("codex");
+        let expected_big = round4((canonical_rework_tokens(100) / 1_000_000.0) * pe.review_usd_per_1m);
+        let expected_small = round4((canonical_rework_tokens(5) / 1_000_000.0) * pe.review_usd_per_1m);
+        let trj_big = db.get_adaptive_trajectory_by_wo("wo_r45_big").unwrap().unwrap();
+        let trj_small = db.get_adaptive_trajectory_by_wo("wo_r45_small").unwrap().unwrap();
+        assert!(
+            (trj_big.rework_cost_usd - expected_big).abs() < 1e-6,
+            "Codex R45 P2 #9: big.rs trajectory must be charged for 100 lines ({expected_big}), got {}",
+            trj_big.rework_cost_usd
+        );
+        assert!(
+            (trj_small.rework_cost_usd - expected_small).abs() < 1e-6,
+            "Codex R45 P2 #9: small.rs trajectory must be charged for 5 lines ({expected_small}), got {}",
+            trj_small.rework_cost_usd
+        );
+        assert!(trj_big.rework_reason.as_deref().unwrap_or("").contains("(100 linhas)"));
+        assert!(trj_small.rework_reason.as_deref().unwrap_or("").contains("(5 linhas)"));
+
+        // 7. Codex R46 P2 #9 (Rename / Move + Trailing Whitespace):
+        // (a) `*** Move to:` MUST count the moved hunk ONCE (100 lines, NEVER 200!) even when the
+        //     matched trajectory touched both source and destination paths!
+        let mut wo_mv = sample_wo(
+            "wo_r46_mv",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            10_000,
+            500,
+            vec!["src/mv_old.rs", "src/mv_new.rs"],
+        );
+        wo_mv.repo_path = repo.to_string_lossy().to_string();
+        wo_mv.created_at = (Utc::now() - ChronoDuration::seconds(8)).to_rfc3339();
+        wo_mv.finished_at = Some((Utc::now() - ChronoDuration::seconds(4)).to_rfc3339());
+        db.insert_work_order(&wo_mv).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_mv);
+        let mut mv_patch = String::from("*** Begin Patch\n*** Update File: src/mv_old.rs\n*** Move to: src/mv_new.rs\n@@\n");
+        for i in 0..100 {
+            mv_patch.push_str(&format!("+let mv_{i} = {i};\n"));
+        }
+        mv_patch.push_str("*** End Patch\n");
+        let mv_insp = crate::hooks::parse_tool_inspection(
+            &crate::hooks::HookProvider::Codex,
+            &serde_json::json!({
+                "cwd": repo.to_string_lossy().to_string(),
+                "tool_name": "apply_patch",
+                "tool_input": { "patch": mv_patch }
+            }),
+        );
+        assert_eq!(mv_insp.target_file_edits.len(), 1);
+        assert_eq!(mv_insp.target_file_edits[0].changed_lines, 100);
+        assert_eq!(
+            record_possible_rework_in_repo_with_edits(
+                &db,
+                &cfg,
+                "codex",
+                Some(&repo),
+                &mv_insp.target_file_edits,
+                &mv_insp.target_paths,
+                mv_insp.changed_lines,
+            ),
+            1
+        );
+        let trj_mv = db.get_adaptive_trajectory_by_wo("wo_r46_mv").unwrap().unwrap();
+        assert!(
+            (trj_mv.rework_cost_usd - expected_big).abs() < 1e-6,
+            "Codex R46 P2 #9: moved file MUST be charged ONCE (100 lines = {expected_big}), got {}",
+            trj_mv.rework_cost_usd
+        );
+        assert!(trj_mv.rework_reason.as_deref().unwrap_or("").contains("(100 linhas)"));
+
+        // (b) Structured edit targeting `"src/exact.rs "` (trailing space) MUST preserve the exact
+        //     filename verbatim (NEVER trimming to alias `"src/exact.rs"`!).
+        let mut wo_exact = sample_wo(
+            "wo_r46_exact",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            10_000,
+            500,
+            vec!["src/exact.rs"],
+        );
+        wo_exact.repo_path = repo.to_string_lossy().to_string();
+        wo_exact.created_at = (Utc::now() - ChronoDuration::seconds(6)).to_rfc3339();
+        wo_exact.finished_at = Some((Utc::now() - ChronoDuration::seconds(3)).to_rfc3339());
+        db.insert_work_order(&wo_exact).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_exact);
+        let ws_insp = crate::hooks::parse_tool_inspection(
+            &crate::hooks::HookProvider::Claude,
+            &serde_json::json!({
+                "cwd": repo.to_string_lossy().to_string(),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "src/exact.rs ",
+                    "old_string": "a\nb\nc\nd\ne\n",
+                    "new_string": "1\n2\n3\n4\n5\n6\n"
+                }
+            }),
+        );
+        assert_eq!(
+            ws_insp.target_file_edits[0].aliases,
+            vec!["src/exact.rs ".to_string()],
+            "Codex R46 P2 #9: structured filename MUST preserve trailing whitespace verbatim!"
+        );
+        let caught_ws = record_possible_rework_in_repo_with_edits(
+            &db,
+            &cfg,
+            "codex",
+            Some(&repo),
+            &ws_insp.target_file_edits,
+            &ws_insp.target_paths,
+            ws_insp.changed_lines,
+        );
+        assert_eq!(
+            caught_ws, 0,
+            "Codex R46 P2 #9: edit to `src/exact.rs ` MUST NOT penalize owner of `src/exact.rs`!"
+        );
+
+        // 8. Codex R47 P2 #8: Inside a structured `*** Update File:` section, removing 4 SQL
+        // comment lines beginning with `--` produces 4 lines starting with `---`, which MUST be
+        // counted as 4 real changed lines (NOT skipped as unified-diff headers!).
+        let mut wo_sql = sample_wo(
+            "wo_r47_sql",
+            "codex",
+            "qwen4-test",
+            "succeeded",
+            10_000,
+            500,
+            vec!["sql/query.sql"],
+        );
+        wo_sql.repo_path = repo.to_string_lossy().to_string();
+        wo_sql.created_at = (Utc::now() - ChronoDuration::seconds(5)).to_rfc3339();
+        wo_sql.finished_at = Some((Utc::now() - ChronoDuration::seconds(2)).to_rfc3339());
+        db.insert_work_order(&wo_sql).unwrap();
+        record_work_order_outcome(&db, &cfg, &wo_sql);
+        let sql_patch = "*** Begin Patch\n*** Update File: sql/query.sql\n@@\n--- comment 1\n--- comment 2\n--- comment 3\n--- comment 4\n*** End Patch\n";
+        let sql_insp = crate::hooks::parse_tool_inspection(
+            &crate::hooks::HookProvider::Codex,
+            &serde_json::json!({
+                "cwd": repo.to_string_lossy().to_string(),
+                "tool_name": "apply_patch",
+                "tool_input": { "patch": sql_patch }
+            }),
+        );
+        assert_eq!(sql_insp.changed_lines, 4);
+        assert_eq!(sql_insp.target_file_edits.len(), 1);
+        assert_eq!(sql_insp.target_file_edits[0].changed_lines, 4);
+        assert_eq!(
+            record_possible_rework_in_repo_with_edits(
+                &db,
+                &cfg,
+                "codex",
+                Some(&repo),
+                &sql_insp.target_file_edits,
+                &sql_insp.target_paths,
+                sql_insp.changed_lines,
+            ),
+            1,
+            "Codex R47 P2 #8: structured patch removing 4 `--` SQL comment lines MUST count as 4 changed lines!"
+        );
+        let trj_sql = db.get_adaptive_trajectory_by_wo("wo_r47_sql").unwrap().unwrap();
+        assert!(trj_sql.rework_detected);
+        assert!(trj_sql.rework_reason.as_deref().unwrap_or("").contains("(4 linhas)"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

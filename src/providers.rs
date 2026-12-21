@@ -145,12 +145,23 @@ fn build_subscription_cli_args(
     }
 }
 
-pub async fn run_subscription_cli(
+/// Codex R36 P1 #4: Prepared subscription CLI invocation metadata so workspace-mutating peer and
+/// escalation executors can run the exact same CLI through the supervised process engine (Windows
+/// atomic Job Object / Linux `PR_SET_CHILD_SUBREAPER` + unbounded reaper holding `exec_lease`)!
+pub struct PreparedSubscriptionCli {
+    pub bin_path: std::path::PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub stdin_payload: String,
+    pub is_agy: bool,
+}
+
+pub fn prepare_subscription_cli(
     cfg: &EquinoxConfig,
     provider: &str,
     prompt: &str,
     cwd: Option<&str>,
-) -> Result<String> {
+) -> Result<PreparedSubscriptionCli> {
     let (bin_path, is_agy) = match provider {
         "claude" => (
             which_binary(&cfg.providers.claude_bin).ok_or_else(|| {
@@ -179,12 +190,13 @@ pub async fn run_subscription_cli(
         other => return Err(anyhow!("Unsupported subscription CLI provider: {other}")),
     };
 
-    let args_owned = build_subscription_cli_args(provider, is_agy, cwd)?;
-    let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-    let mut cmd = build_os_command(&bin_path, &arg_refs);
+    let raw_args = build_subscription_cli_args(provider, is_agy, cwd)?;
+    // Codex R37 P2 #7: Apply exact Windows extensionless-shim + `.ps1` wrapper resolution so
+    // supervised peer/escalation execution preserves full parity with `build_os_command`!
+    let (bin_path, args) = resolve_windows_cli_invocation(&bin_path, &raw_args);
     // H21-01: Preserve verbatim `cwd` without trimming whitespace so a validated checkout
     // whose name contains leading/trailing spaces can NEVER execute inside a sibling directory!
-    if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+    let canonical_cwd = if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
         let p = std::path::Path::new(dir);
         if !p.is_dir() {
             return Err(anyhow!(
@@ -194,25 +206,63 @@ pub async fn run_subscription_cli(
         let canon = std::fs::canonicalize(p).map_err(|e| {
             anyhow!("Falha ao canonicalizar diretório de trabalho `{dir}` para `{provider}`: {e}")
         })?;
-        cmd.current_dir(canon);
-    }
+        Some(canon)
+    } else {
+        None
+    };
 
-    let input = is_agy.then(|| agy_input(prompt));
-    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, input.as_deref().unwrap_or(prompt), 360)
-        .await
-        .map_err(|e| anyhow!("Provider `{provider}` falhou: {e}"))?;
+    let stdin_payload = if is_agy {
+        agy_input(prompt)
+    } else {
+        prompt.to_string()
+    };
 
+    Ok(PreparedSubscriptionCli {
+        bin_path,
+        args,
+        cwd: canonical_cwd,
+        stdin_payload,
+        is_agy,
+    })
+}
+
+pub fn parse_subscription_cli_output(
+    provider: &str,
+    is_agy: bool,
+    ok: bool,
+    stdout: String,
+    stderr: String,
+) -> Result<String> {
     if !ok {
         return Err(anyhow!(
             "Provider `{provider}` exited with error: {}",
             if !stderr.is_empty() { stderr } else { stdout }
         ));
     }
-
     if is_agy {
         return agy_response(&stdout);
     }
     Ok(if !stdout.is_empty() { stdout } else { stderr })
+}
+
+pub async fn run_subscription_cli(
+    cfg: &EquinoxConfig,
+    provider: &str,
+    prompt: &str,
+    cwd: Option<&str>,
+) -> Result<String> {
+    let prep = prepare_subscription_cli(cfg, provider, prompt, cwd)?;
+    let arg_refs: Vec<&str> = prep.args.iter().map(String::as_str).collect();
+    let mut cmd = build_os_command(&prep.bin_path, &arg_refs);
+    if let Some(canon) = prep.cwd.as_ref() {
+        cmd.current_dir(canon);
+    }
+
+    let (ok, stdout, stderr) = spawn_and_pipe_stdin(cmd, &prep.stdin_payload, 360)
+        .await
+        .map_err(|e| anyhow!("Provider `{provider}` falhou: {e}"))?;
+
+    parse_subscription_cli_output(provider, prep.is_agy, ok, stdout, stderr)
 }
 
 struct TempSandboxGuard(std::path::PathBuf);
@@ -404,16 +454,24 @@ pub async fn ask_peer(
     }
 }
 
-fn build_os_command(bin: &PathBuf, args: &[&str]) -> Command {
-    // On Windows, if caller passed an extensionless npm POSIX shim, resolve its real .exe/.cmd/.ps1 sibling!
-    let resolved = if cfg!(windows) && bin.extension().is_none() {
+/// Codex R37 P2 #7: Resolves Windows extensionless npm shims (`.exe`/`.cmd`/`.bat`/`.ps1`) AND
+/// `.ps1` wrappers (preferring sibling `.cmd`, else `powershell -NoProfile -ExecutionPolicy Bypass -File`)
+/// identically across both `build_os_command` and supervised `prepare_subscription_cli`!
+pub fn resolve_windows_cli_invocation(
+    bin: &std::path::Path,
+    args: &[String],
+) -> (PathBuf, Vec<String>) {
+    if !cfg!(windows) {
+        return (bin.to_path_buf(), args.to_vec());
+    }
+    let resolved = if bin.extension().is_none() {
         [".exe", ".cmd", ".bat", ".ps1"]
             .iter()
             .map(|e| PathBuf::from(format!("{}{e}", bin.to_string_lossy())))
             .find(|p| p.is_file())
-            .unwrap_or_else(|| bin.clone())
+            .unwrap_or_else(|| bin.to_path_buf())
     } else {
-        bin.clone()
+        bin.to_path_buf()
     };
 
     let ext = resolved
@@ -422,28 +480,43 @@ fn build_os_command(bin: &PathBuf, args: &[&str]) -> Command {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if cfg!(windows) && ext == "ps1" {
-        // Prefer sibling .cmd over .ps1 so piped stdin reaches Node CLIs without PowerShell pipe issues
+    if ext == "ps1" {
         let cmd_sibling = resolved.with_extension("cmd");
         if cmd_sibling.is_file() {
-            let mut c = Command::new("cmd");
-            c.arg("/C").arg(&cmd_sibling);
-            c.args(args);
-            return c;
+            return (cmd_sibling, args.to_vec());
         }
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
-        c.arg(&resolved);
-        c.args(args);
-        c
-    } else if cfg!(windows) && (ext == "cmd" || ext == "bat") {
+        let ps_bin = which_binary("powershell").unwrap_or_else(|| PathBuf::from("powershell.exe"));
+        let mut ps_args = vec![
+            "-NoProfile".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-File".to_string(),
+            resolved.to_string_lossy().to_string(),
+        ];
+        ps_args.extend(args.iter().cloned());
+        return (ps_bin, ps_args);
+    }
+
+    (resolved, args.to_vec())
+}
+
+fn build_os_command(bin: &PathBuf, args: &[&str]) -> Command {
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let (resolved, final_args) = resolve_windows_cli_invocation(bin, &owned_args);
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if cfg!(windows) && (ext == "cmd" || ext == "bat") {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(&resolved);
-        c.args(args);
+        c.args(&final_args);
         c
     } else {
         let mut c = Command::new(&resolved);
-        c.args(args);
+        c.args(&final_args);
         c
     }
 }

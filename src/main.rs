@@ -366,14 +366,17 @@ async fn main() -> Result<()> {
 
             let db = Db::open(&EquinoxConfig::db_path())?;
             brain::seed_defaults_if_empty(&db)?;
-            let reconciled = adaptive::reconcile_adaptive_trajectories_in_db(&db, &cfg);
-            if reconciled > 0 {
-                tracing::info!("Reconciled {reconciled} historical adaptive_trajectory row(s) to canonical accounting.");
-            }
+            // Codex R35 P2 #7: Recover orphaned/abandoned Work Orders (e.g. `applying_pre -> succeeded`)
+            // BEFORE reconciling adaptive trajectories so startup reconciliation never downgrades a
+            // crashed `applying_pre` order to `first_pass_ok=0, gross_saved_usd=0`!
             if let Ok(reaped) = db.reap_orphaned_work_orders() {
                 if reaped > 0 {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
                 }
+            }
+            let reconciled = adaptive::reconcile_adaptive_trajectories_in_db(&db, &cfg);
+            if reconciled > 0 {
+                tracing::info!("Reconciled {reconciled} historical adaptive_trajectory row(s) to canonical accounting.");
             }
             if let Ok(cleared_wt) = db.clear_orphaned_scratch_worktrees() {
                 if cleared_wt > 0 {

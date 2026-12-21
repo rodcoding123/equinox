@@ -386,30 +386,106 @@ async fn dispatch_tool_call(
                 .map_err(|e| (-32000, e.to_string()))?
                 .ok_or((-32000, format!("Work order `{id}` not found")))?;
             if existing.worktree_path.is_none() {
+                if existing.status == "applied" {
+                    return Ok(tool_text_ok(&format!(
+                        "Work Order `{id}` was already applied to `{}` (status: applied). No further apply step is required.",
+                        existing.repo_path
+                    )));
+                }
                 if existing.status == "failed" {
                     return Err((
                         -32000,
                         format!(
-                            "Work Order `{id}` failed ({}) — cannot apply failed in-place work order.",
+                            "Work Order `{id}` failed ({}) — cannot apply failed work order.",
                             worker::authoritative_work_order_outcome(&existing)
                         ),
                     ));
                 }
-                return Ok(tool_text_ok(&format!(
-                    "Work Order `{id}` already executed in-place inside `{}` (status: {}). Its edits are already on disk — no separate apply step is required.",
-                    existing.repo_path, existing.status
-                )));
+                if matches!(
+                    existing.status.as_str(),
+                    "queued" | "running" | "applying" | "applying_pre" | "applying_post"
+                ) {
+                    return Err((
+                        -32000,
+                        format!(
+                            "Work Order `{id}` is still in progress (status: {}) — wait for completion before applying.",
+                            existing.status
+                        ),
+                    ));
+                }
+                // Codex R45 P2 #7: NEVER misclassify an isolated scratch worktree whose directory
+                // disappeared (`use_worktree == true` + `worktree_path == None`) as in-place!
+                if existing.use_worktree {
+                    return Err((
+                        -32000,
+                        format!(
+                            "Work Order `{id}` ran in an isolated worktree (`use_worktree=true`), but its worktree path is no longer available on disk (status: {}). Cannot apply missing isolated worktree.",
+                            existing.status
+                        ),
+                    ));
+                }
+                if existing.status == "succeeded" {
+                    return Ok(tool_text_ok(&format!(
+                        "Work Order `{id}` already executed in-place inside `{}` (status: succeeded, outcome: {}). Its edits are already on disk — no separate apply step is required.",
+                        existing.repo_path,
+                        worker::authoritative_work_order_outcome(&existing)
+                    )));
+                }
+                return Err((
+                    -32000,
+                    format!(
+                        "Work Order `{id}` has no worktree to apply (status: {}).",
+                        existing.status
+                    ),
+                ));
             }
-            let applied = worker::apply_worktree_to_repo(db, id)
+            let report = worker::apply_worktree_to_repo_detailed(db, id)
                 .map_err(|e| (-32000, e.to_string()))?;
+            let applied = report.work_order;
             let _ = tx.send(
                 json!({"type": "work_order_updated", "data": {"id": applied.id, "status": applied.status}})
                     .to_string(),
             );
-            Ok(tool_text_ok(&format!(
-                "Applied Work Order `{}` cleanly to `{}` and removed its temporary worktree/branch.",
-                applied.id, applied.repo_path
-            )))
+            let msg = match report.cleanup {
+                worker::WorktreeCleanupOutcome::Cleaned => format!(
+                    "Applied Work Order `{}` cleanly to `{}` and removed its temporary worktree and administrative directory.",
+                    applied.id, applied.repo_path
+                ),
+                worker::WorktreeCleanupOutcome::PreservedAt { path, reason } => format!(
+                    "Applied Work Order `{}` cleanly to `{}`. Its worktree/branch was preserved intact at `{}` ({reason}).",
+                    applied.id,
+                    applied.repo_path,
+                    path.display()
+                ),
+                worker::WorktreeCleanupOutcome::Incomplete {
+                    remaining_worktree,
+                    remaining_admin_dir,
+                    remaining_branch,
+                    reason,
+                } => {
+                    let mut leftovers: Vec<String> = Vec::new();
+                    if let Some(wt) = remaining_worktree {
+                        leftovers.push(format!("worktree=`{}`", wt.display()));
+                    }
+                    if let Some(adm) = remaining_admin_dir {
+                        leftovers.push(format!("admin_dir=`{}`", adm.display()));
+                    }
+                    if let Some(br) = remaining_branch {
+                        leftovers.push(format!("branch=`{br}`"));
+                    }
+                    format!(
+                        "Applied Work Order `{}` cleanly to `{}`, but cleanup was incomplete ({reason}). Remaining artifact(s): {}.",
+                        applied.id,
+                        applied.repo_path,
+                        if leftovers.is_empty() {
+                            "none".to_string()
+                        } else {
+                            leftovers.join(", ")
+                        }
+                    )
+                }
+            };
+            Ok(tool_text_ok(&msg))
         }
         "equinox_ask_peer" => {
             let target = args
@@ -1922,6 +1998,10 @@ fn format_completed_work_order_report(completed: &crate::db::WorkOrder) -> Strin
             "\n- **Next step:** Worktree edits are not eligible for `equinox_apply_work_order` (requires `status=succeeded` and `verify_passed=true`; current: `{}`, verify={:?}). Review manually.",
             completed.status, completed.verify_passed
         )
+    } else if completed.use_worktree && completed.status == "applied" {
+        "\n- **Mode:** Isolated worktree patch has already been applied to your workspace.".to_string()
+    } else if completed.use_worktree {
+        "\n- **Mode:** Isolated worktree (`use_worktree=true`), but worktree path is unavailable on disk — edits are NOT applied in-place.".to_string()
     } else {
         "\n- **Mode:** Applied directly in-place inside your workspace (no extra apply step needed).".to_string()
     };
@@ -1962,6 +2042,18 @@ fn format_completed_work_order_report(completed: &crate::db::WorkOrder) -> Strin
         )
     };
 
+    let worktree_display = match completed.worktree_path.as_deref() {
+        Some(p) => p,
+        None if completed.use_worktree && completed.status == "applied" => "applied (cleaned)",
+        None if completed.use_worktree => "isolated worktree (unavailable)",
+        None => "in-place",
+    };
+    let branch_display = match completed.branch_name.as_deref() {
+        Some(b) => b,
+        None if completed.use_worktree => "detached",
+        None => "none",
+    };
+
     format!(
         "Work Order `{}` finished with status: **{}**\n- Engine: {}\n- Steps: {}/{}\n- Worktree: {} (branch: {})\n- Verify passed: {:?}{}\n- Local tokens used: {} | Realized frontier tokens saved: {}{}\n\n{}\n\n### Verification Output\n{}\n\n### Unified Diff\n```diff\n{}\n```",
         completed.id,
@@ -1969,8 +2061,8 @@ fn format_completed_work_order_report(completed: &crate::db::WorkOrder) -> Strin
         completed.assigned_engine,
         completed.steps_taken,
         completed.max_steps,
-        completed.worktree_path.as_deref().unwrap_or("in-place"),
-        completed.branch_name.as_deref().unwrap_or("none"),
+        worktree_display,
+        branch_display,
         completed.verify_passed,
         failure_cat_line,
         completed.local_tokens_in + completed.local_tokens_out,
@@ -2306,5 +2398,97 @@ mod tests {
             "H4-B: Standalone MCP reload MUST enforce newly persisted 12 GiB RAM reserve on chat! got: {err}"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_r45_apply_work_order_distinguishes_missing_isolated_worktrees() {
+        let dir = std::env::temp_dir().join(format!("eqx_r45_mcp_apply_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        let cfg = EquinoxConfig::default();
+        let cfg_lock = Arc::new(RwLock::new(cfg.clone()));
+        let engine = LocalEngineManager::new(&cfg.local_engine);
+        let (tx, _rx) = broadcast::channel::<String>(16);
+
+        let mk_wo = |id: &str, status: &str, use_worktree: bool| crate::db::WorkOrder {
+            id: id.into(),
+            title: id.into(),
+            spec: "test".into(),
+            repo_path: dir.to_string_lossy().to_string(),
+            files_hint: vec!["a.rs".into()],
+            verify_cmd: None,
+            use_worktree,
+            worktree_path: None,
+            branch_name: if use_worktree { Some("equinox/test".into()) } else { None },
+            requested_by: "codex".into(),
+            assigned_engine: "local".into(),
+            escalate_to: None,
+            status: status.into(),
+            max_steps: 6,
+            steps_taken: 2,
+            local_tokens_in: 100,
+            local_tokens_out: 50,
+            frontier_tokens_saved: 5000,
+            verify_passed: Some(true),
+            verify_output: None,
+            git_diff: None,
+            summary: None,
+            error: None,
+            local_model: "qwen4".into(),
+            local_model_label: None,
+            task_category: "tests".into(),
+            duration_ms: 500,
+            diff_lines_added: 1,
+            diff_lines_removed: 0,
+            tool_errors: 0,
+            quality_score: 90,
+            audit_report: None,
+            verified_patch_sha256: None,
+            failure_category: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            started_at: Some(chrono::Utc::now().to_rfc3339()),
+            finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        };
+
+        db.insert_work_order(&mk_wo("wo_missing_iso", "succeeded", true)).unwrap();
+        db.insert_work_order(&mk_wo("wo_running_iso", "running", true)).unwrap();
+        db.insert_work_order(&mk_wo("wo_already_applied", "applied", true)).unwrap();
+        db.insert_work_order(&mk_wo("wo_inplace_ok", "succeeded", false)).unwrap();
+
+        let call_apply = |wo_id: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "equinox_apply_work_order", "arguments": { "work_order_id": wo_id } }
+            })
+        };
+
+        // 1) Missing isolated worktree (`use_worktree=true`, `worktree_path=None`) MUST error (NEVER claim in-place!)
+        let r_iso = handle_rpc(call_apply("wo_missing_iso"), &db, &cfg_lock, &engine, &tx).await.unwrap();
+        assert!(
+            r_iso.get("error").is_some(),
+            "Codex R45 P2 #7: missing isolated worktree MUST return error, got: {r_iso}"
+        );
+        assert!(
+            r_iso["error"]["message"].as_str().unwrap_or("").contains("isolated worktree"),
+            "Expected isolated worktree error message, got: {r_iso}"
+        );
+
+        // 2) Running work order MUST error (in progress)
+        let r_run = handle_rpc(call_apply("wo_running_iso"), &db, &cfg_lock, &engine, &tx).await.unwrap();
+        assert!(r_run.get("error").is_some());
+        assert!(r_run["error"]["message"].as_str().unwrap_or("").contains("still in progress"));
+
+        // 3) Already applied work order returns clear already-applied message
+        let r_app = handle_rpc(call_apply("wo_already_applied"), &db, &cfg_lock, &engine, &tx).await.unwrap();
+        let app_txt = r_app["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(app_txt.contains("already applied"));
+
+        // 4) Explicit in-place succeeded work order (`use_worktree=false`) returns in-place message
+        let r_inp = handle_rpc(call_apply("wo_inplace_ok"), &db, &cfg_lock, &engine, &tx).await.unwrap();
+        let inp_txt = r_inp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(inp_txt.contains("already executed in-place"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

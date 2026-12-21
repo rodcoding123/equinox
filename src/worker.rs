@@ -60,9 +60,307 @@ fn queue_state() -> &'static Arc<LocalQueueState> {
     })
 }
 
-fn verify_gate() -> &'static AsyncMutex<()> {
-    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| AsyncMutex::new(()))
+fn verify_gate() -> &'static Arc<AsyncMutex<()>> {
+    static LOCK: OnceLock<Arc<AsyncMutex<()>>> = OnceLock::new();
+    LOCK.get_or_init(|| Arc::new(AsyncMutex::new(())))
+}
+
+/// Codex R34 P1 #3 & P2 #9 + R35 P2 #10: Holds ALL work-order + global in-process + cross-process
+/// verification serialization leases together as one `Clone + Send + 'static` bundle that is shared
+/// with `spawn_blocking` AND transferred to the unbounded process reaper until termination is confirmed!
+#[derive(Clone)]
+struct VerifyHoldHandles {
+    _exec_lease: Arc<crate::db::WorkOrderExecutionLease>,
+    _local_gate: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    _global_verify_lease: Arc<crate::db::WorkOrderExecutionLease>,
+    _checkout_verify_lease: Option<Arc<crate::db::WorkOrderExecutionLease>>,
+}
+
+#[cfg(unix)]
+impl VerifyHoldHandles {
+    /// Codex R37 P1 #4: Expose the active `flock` file descriptors so the Linux subreaper
+    /// supervisor retains them across daemon `SIGKILL` until every descendant exits (`ECHILD`)!
+    fn raw_fds(&self) -> Vec<libc::c_int> {
+        let mut fds = Vec::with_capacity(3);
+        if let Some(fd) = self._exec_lease.raw_fd() {
+            fds.push(fd);
+        }
+        if let Some(fd) = self._global_verify_lease.raw_fd() {
+            fds.push(fd);
+        }
+        if let Some(ref co) = self._checkout_verify_lease {
+            if let Some(fd) = co.raw_fd() {
+                fds.push(fd);
+            }
+        }
+        fds
+    }
+}
+
+/// Codex R37 P2 #8 + R38 P1 #1: Captures up to `cap` bytes from any `Read` child pipe (`File`,
+/// `ChildStderr`, etc.) while continuing to drain remaining output to EOF so verbose verifiers/CLIs
+/// NEVER receive `EPIPE`/`SIGPIPE`!
+fn read_pipe_capped_and_drain<R: std::io::Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+/// Codex R35 P2 #10 + R36 P2 #8: Acquires BOTH the in-process `verify_gate()` AND cross-process OS
+/// verification leases (DB-scoped global `verify` lease + `<git-dir>/equinox-verify.lock` when
+/// inside a Git checkout, independent of `EQUINOX_HOME`!) in strict canonical order within `deadline`.
+/// Fails closed if Git directory resolution errors on a Git checkout (NEVER failing open via `.ok()`!).
+async fn acquire_verify_holds_bounded(
+    db: &Db,
+    checkout_scope: &Path,
+    is_git_checkout: bool,
+    exec_lease: &Arc<crate::db::WorkOrderExecutionLease>,
+    deadline: Instant,
+) -> Result<Option<VerifyHoldHandles>> {
+    let rem_local = deadline.saturating_duration_since(Instant::now());
+    if rem_local.is_zero() {
+        return Ok(None);
+    }
+    let Ok(local_gate_owned) =
+        tokio::time::timeout(rem_local, verify_gate().clone().lock_owned()).await
+    else {
+        return Ok(None);
+    };
+    let local_gate = Arc::new(local_gate_owned);
+
+    let global_lease = loop {
+        match db.try_acquire_named_lease("verify", "global")? {
+            Some(l) => break Arc::new(l),
+            None => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Ok(None);
+                }
+                tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+            }
+        }
+    };
+
+    let checkout_lock_path = if is_git_checkout {
+        let gd = git_dir_canonical(checkout_scope).with_context(|| {
+            format!(
+                "Falha ao resolver diretório Git canônico para lock de verificação em `{}`",
+                checkout_scope.display()
+            )
+        })?;
+        Some(gd.join("equinox-verify.lock"))
+    } else {
+        match detect_git_toplevel(checkout_scope)? {
+            GitRepoState::GitRoot(root) => {
+                let gd = git_dir_canonical(&root).with_context(|| {
+                    format!(
+                        "Falha ao resolver diretório Git canônico para lock de verificação em `{}`",
+                        root.display()
+                    )
+                })?;
+                Some(gd.join("equinox-verify.lock"))
+            }
+            GitRepoState::NotAGitRepo => None,
+        }
+    };
+    let checkout_lease = if let Some(lock_p) = checkout_lock_path {
+        loop {
+            match crate::db::WorkOrderExecutionLease::try_acquire_at_path(lock_p.clone())? {
+                Some(l) => break Some(Arc::new(l)),
+                None => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(None);
+                    }
+                    tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(Some(VerifyHoldHandles {
+        _exec_lease: Arc::clone(exec_lease),
+        _local_gate: local_gate,
+        _global_verify_lease: global_lease,
+        _checkout_verify_lease: checkout_lease,
+    }))
+}
+
+/// Codex R36 P1 #4: Runs workspace-mutating peer/escalation subscription CLIs (`claude`, `codex`,
+/// `gemini`/`agy`) through our supervised process engine (Windows atomic `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+/// Job Object / Linux `PR_SET_CHILD_SUBREAPER` + `ECHILD` ack / Unix process group), retaining
+/// `exec_lease` inside `spawn_blocking` AND transferring it to the persistent unbounded reaper if
+/// cancellation or timeout leaves any descendant alive!
+async fn run_supervised_subscription_cli(
+    cfg: &EquinoxConfig,
+    provider: &str,
+    prompt: &str,
+    cwd: Option<&str>,
+    timeout_secs: u64,
+    exec_lease: Arc<crate::db::WorkOrderExecutionLease>,
+) -> Result<String> {
+    let prep = providers::prepare_subscription_cli(cfg, provider, prompt, cwd)?;
+    let provider_owned = provider.to_string();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelSignalGuard(Arc::clone(&cancel_flag));
+    let cancel_b = Arc::clone(&cancel_flag);
+    let lease_hold = Arc::clone(&exec_lease);
+
+    let (ok, stdout, stderr) = tokio::task::spawn_blocking(move || -> Result<(bool, String, String)> {
+        use std::io::Write;
+        let bin_s = prep.bin_path.to_string_lossy().to_string();
+        let arg_refs: Vec<&str> = prep.args.iter().map(String::as_str).collect();
+        let spawn_res = {
+            #[cfg(windows)]
+            {
+                spawn_windows_process_in_job(
+                    &bin_s,
+                    &arg_refs,
+                    prep.cwd.as_deref(),
+                    &[],
+                    None,
+                    true,
+                    None,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let lease_fds: Vec<libc::c_int> = lease_hold.raw_fd().into_iter().collect();
+                spawn_supervised_process_with_stdin(
+                    &bin_s,
+                    &arg_refs,
+                    prep.cwd.as_deref(),
+                    &[],
+                    true,
+                    &lease_fds,
+                )
+            }
+        };
+        let mut proc = spawn_res.map_err(|e| {
+            anyhow!("Falha ao iniciar CLI supervisionado de `{provider_owned}`: {e}")
+        })?;
+
+        let stdin_pipe = proc.take_stdin();
+        let stdout_pipe = proc.take_stdout();
+        let stderr_pipe = proc.take_stderr();
+        let payload_bytes = prep.stdin_payload.into_bytes();
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let spawn_io_err = spawn_supervised_io_thread("eqx-cli-stdin", move || {
+            if let Some(mut w) = stdin_pipe {
+                let _ = w.write_all(&payload_bytes);
+                let _ = w.flush();
+            }
+        })
+        .err()
+        .or_else(|| {
+            spawn_supervised_io_thread("eqx-cli-stdout", move || {
+                let buf = stdout_pipe
+                    .map(|r| read_pipe_capped_and_drain(r, 2 * 1024 * 1024))
+                    .unwrap_or_default();
+                let _ = out_tx.send(buf);
+            })
+            .err()
+        })
+        .or_else(|| {
+            spawn_supervised_io_thread("eqx-cli-stderr", move || {
+                let buf = stderr_pipe
+                    .map(|r| read_pipe_capped_and_drain(r, 1024 * 1024))
+                    .unwrap_or_default();
+                let _ = err_tx.send(buf);
+            })
+            .err()
+        });
+        if let Some(io_err) = spawn_io_err {
+            if !proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true) {
+                handoff_to_process_reaper(proc, Some(Box::new(lease_hold)));
+            }
+            return Err(anyhow!(
+                "Falha ao criar thread leitora de I/O para CLI supervisionado `{provider_owned}`: {io_err}"
+            ));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let exit_code_res: Result<i32, String> = loop {
+            if cancel_b.load(AtomicOrdering::SeqCst) {
+                cancelled = true;
+                break Err(format!(
+                    "Execução do provedor `{provider_owned}` cancelada e árvore de processos encerrada."
+                ));
+            }
+            match proc.try_wait_child() {
+                Ok(Some(code)) => {
+                    if cancel_b.load(AtomicOrdering::SeqCst) {
+                        cancelled = true;
+                        break Err(format!(
+                            "Execução do provedor `{provider_owned}` cancelada e árvore de processos encerrada."
+                        ));
+                    }
+                    break Ok(code);
+                }
+                Ok(None) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        timed_out = true;
+                        break Err(format!(
+                            "Timeout após {timeout_secs}s na chamada do provedor `{provider_owned}` (árvore de processos encerrada)."
+                        ));
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(40)));
+                }
+                Err(e) => {
+                    break Err(format!("Falha aguardando saída do CLI `{provider_owned}`: {e}"));
+                }
+            }
+        };
+
+        let cleanup_dl = Instant::now() + Duration::from_millis(600);
+        let force_kill = cancelled || timed_out || exit_code_res.is_err();
+        if !proc.confirm_empty_or_terminate(cleanup_dl, force_kill) {
+            handoff_to_process_reaper(proc, Some(Box::new(lease_hold)));
+            let msg = exit_code_res.err().unwrap_or_else(|| {
+                format!(
+                    "CLI de `{provider_owned}` deixou descendente(s) ativo(s); reaper mantendo execution lease até encerramento completo."
+                )
+            });
+            return Err(anyhow!(msg));
+        }
+
+        let code = match exit_code_res {
+            Ok(c) => c,
+            Err(msg) => return Err(anyhow!(msg)),
+        };
+        let stdout_bytes = out_rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default();
+        let stderr_bytes = err_rx
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        Ok((code == 0, stdout, stderr))
+    })
+    .await
+    .map_err(|e| anyhow!("Task supervisionada do provedor `{provider}` falhou: {e}"))??;
+
+    providers::parse_subscription_cli_output(provider, prep.is_agy, ok, stdout, stderr)
 }
 
 pub fn notify_queue_changed() {
@@ -157,19 +455,97 @@ pub fn is_worktree_apply_eligible(wo: &WorkOrder) -> bool {
 /// (or a standard local job below 240s), and never mistakes a live `equinox serve` job for an orphan
 /// when polled from an `equinox mcp` stdio bridge process.
 pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
-    if (wo.status != "queued" && wo.status != "running") || wo.assigned_engine != "local" {
+    if wo.status != "queued" && wo.status != "running" {
         return false;
     }
     let ref_ts = wo.started_at.as_deref().unwrap_or(&wo.created_at);
     let age_secs = chrono::DateTime::parse_from_rfc3339(ref_ts)
         .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
         .unwrap_or(0);
+    // Codex R32 P2 #7 + R33 P2 #6: Recover genuinely abandoned non-local peer executions /
+    // frontier escalations left in EITHER `queued` OR `running` once older than the 15s grace
+    // window AND we acquire the cross-process OS execution lease (proving NO live worker/escalation
+    // holds it!).
+    if wo.assigned_engine != "local" {
+        if age_secs < 15 {
+            return false;
+        }
+        let Some(_reap_lease) = db.try_acquire_work_order_lease(&wo.id).ok().flatten() else {
+            return false;
+        };
+        let expected_status = wo.status.clone();
+        let expected_started_at = wo.started_at.clone();
+        let mut candidate = wo.clone();
+        mark_work_order_failed(
+            &mut candidate,
+            WorkOrderFailureCategory::Infrastructure,
+            "Execução peer/escalonamento órfã ou cancelada antes de concluir (lease liberado) — reenvie ou continue direto.".to_string(),
+        );
+        candidate.finished_at = Some(Utc::now().to_rfc3339());
+        return match db.reap_work_order_if_unchanged(
+            &candidate,
+            &expected_status,
+            expected_started_at.as_deref(),
+        ) {
+            Ok(true) => {
+                *wo = candidate;
+                true
+            }
+            Ok(false) => {
+                if let Ok(Some(fresh)) = db.get_work_order(&wo.id) {
+                    *wo = fresh;
+                }
+                false
+            }
+            Err(_) => false,
+        };
+    }
     let tracked = is_tracked_in_queue(&wo.id);
     let model_trimmed = wo.local_model.trim();
-    let is_magnitude_wo = model_trimmed.starts_with("hf:")
-        || model_trimmed.starts_with("local:")
+    let model_lower = model_trimmed.to_ascii_lowercase();
+    let mut is_magnitude_wo = model_lower.starts_with("hf:")
+        || model_lower.starts_with("local:")
+        || model_lower.contains('/')
+        || model_lower.contains(".gguf")
         || wo.local_model_label.is_some();
-    let max_tracked_secs = if is_magnitude_wo { 480 } else { 240 };
+    // Durable reload-safe check: Magnitude jobs may use arbitrary model names (e.g. `qwen4-35b-a3b`)
+    // or fall back to Ollama at runtime after a 360s cold-load step. Consult the durable
+    // `work_order_steps` table for `magnitude_lane` / `magnitude_runtime_fallback` BEFORE reaping
+    // at the shorter 260s threshold — and if SQLite is transiently unavailable, fail SAFE (do not reap)!
+    if !is_magnitude_wo && age_secs >= 260 {
+        match db.list_work_order_steps(&wo.id) {
+            Ok(steps) => {
+                if steps.iter().any(|s| {
+                    matches!(
+                        s.tool_name.as_deref(),
+                        Some("magnitude_lane") | Some("magnitude_runtime_fallback")
+                    )
+                }) {
+                    is_magnitude_wo = true;
+                }
+            }
+            Err(_) => {
+                // Transient DB read error: never reap a live run at the shorter 260s threshold.
+                return false;
+            }
+        }
+    }
+    // Cold Magnitude SLA is 540s + bounded fallback ceiling (720s) + 20s verify grace = 740s max;
+    // keep the durable reaper ceiling strictly above max execution + grace (780s) so a live
+    // fallback run can NEVER be reaped while still inside its own hard deadline (Codex R25 P2 #8)!
+    // Codex R15/R16 P2: Protect any `queued` job (whose `age_secs` is measured from `created_at`
+    // before `started_at` is set!) for the full 780s window while tracked in the daemon queue —
+    // including the drop-to-wakeup slot handoff window when `running_ids` momentarily empties and
+    // the pre-`running` RAM admission check — or when polled from a sibling process (`equinox mcp`).
+    // Dead/orphaned `queued` jobs in the daemon (`!tracked && daemon_owns_queue()`) are still reaped
+    // promptly by `is_orphan` at `daemon_orphan_secs` (120s/180s).
+    const MAGNITUDE_REAPER_HARD_CAP_SECS: i64 = 780;
+    let protected_queued_wait = wo.status == "queued" && (tracked || !daemon_owns_queue());
+    let max_tracked_secs = if is_magnitude_wo || protected_queued_wait {
+        MAGNITUDE_REAPER_HARD_CAP_SECS
+    } else {
+        260
+    };
     let daemon_orphan_secs = if is_magnitude_wo { 180 } else { 120 };
     let is_orphan = !tracked && daemon_owns_queue() && age_secs >= daemon_orphan_secs;
     let exceeded_hard_cap = age_secs >= max_tracked_secs;
@@ -181,12 +557,125 @@ pub fn fail_if_stale_orphan(db: &Db, wo: &mut WorkOrder) -> bool {
                 "SLA local excedido ({age_secs}s > {max_tracked_secs}s) — interrompido para não travar a sessão; conclua direto no frontier sem reenviar."
             )
         };
-        mark_work_order_failed(wo, WorkOrderFailureCategory::Infrastructure, msg);
-        wo.finished_at = Some(Utc::now().to_rfc3339());
-        let _ = db.update_work_order(wo);
-        return true;
+        // Codex R26 P1 #1 + R27 P2 #4 + R31 P1 #2: Acquire the cross-process execution lease
+        // BEFORE executing the SQLite CAS reaper update so a genuinely running standalone MCP/CLI
+        // worker holding the OS lease can NEVER be reaped by daemon polling!
+        let Some(_reap_lease) = db.try_acquire_work_order_lease(&wo.id).ok().flatten() else {
+            return false;
+        };
+        let expected_status = wo.status.clone();
+        let expected_started_at = wo.started_at.clone();
+        let mut candidate = wo.clone();
+        mark_work_order_failed(&mut candidate, WorkOrderFailureCategory::Infrastructure, msg);
+        candidate.finished_at = Some(Utc::now().to_rfc3339());
+        match db.reap_work_order_if_unchanged(
+            &candidate,
+            &expected_status,
+            expected_started_at.as_deref(),
+        ) {
+            Ok(true) => {
+                *wo = candidate;
+                return true;
+            }
+            Ok(false) => {
+                if let Ok(Some(fresh)) = db.get_work_order(&wo.id) {
+                    *wo = fresh;
+                }
+                return false;
+            }
+            Err(_) => return false,
+        }
     }
     false
+}
+
+/// Codex R30 P1 #4: Mints a nanosecond-resolution UTC RFC3339 `started_at` execution token
+/// guaranteed strictly distinct from `prev` (even within the same OS timer tick) so each claimed
+/// run or frontier escalation has a unique `(assigned_engine, started_at)` ownership pair.
+fn next_unique_started_at(prev: Option<&str>) -> String {
+    let mut now = Utc::now();
+    let mut ts = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    if prev == Some(ts.as_str()) {
+        now += chrono::Duration::nanoseconds(1);
+        ts = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    }
+    ts
+}
+
+/// Codex R32 P2 #7: Cancellation-safe RAII guard that transitions a claimed `running` peer run or
+/// escalation to `failed` via ownership-conditioned SQLite CAS if the async future is cancelled or
+/// dropped before persisting a terminal status (runs BEFORE `exec_lease` drops!).
+struct ActiveRunAbortGuard<'a> {
+    db: &'a Db,
+    wo_id: String,
+    engine: String,
+    started_at: String,
+    reason: &'static str,
+    disarmed: bool,
+}
+
+impl Drop for ActiveRunAbortGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.db.fail_abandoned_running_work_order(
+                &self.wo_id,
+                &self.engine,
+                &self.started_at,
+                self.reason,
+            );
+        }
+    }
+}
+
+/// Codex R32 P2 #9: Canonical helper rewriting and revalidating a worktree `verify_cmd` against
+/// BOTH `(repo, workspace_dir)` and `(git_root, wt_root)` so a symlink/junction introduced during
+/// peer or local execution can NEVER redirect `--path` back into the original checkout!
+fn revalidate_worktree_verify_cmd(
+    raw: &str,
+    repo: &Path,
+    workspace_dir: &Path,
+    git_root: Option<&Path>,
+    wt_root: Option<&Path>,
+) -> Result<String> {
+    rewrite_worktree_verify_cmd(raw, repo, workspace_dir).and_then(|rew| {
+        if let (Some(root), Some(wt_r)) = (git_root, wt_root) {
+            if root != repo {
+                return rewrite_worktree_verify_cmd(&rew, root, wt_r);
+            }
+        }
+        Ok(rew)
+    })
+}
+
+/// Codex R33 P1 #5: RAII signal guard that flips an `Arc<AtomicBool>` when an awaiting async task
+/// is cancelled or dropped, instructing any in-flight `spawn_blocking` verification thread (which
+/// still holds a cloned `Arc<WorkOrderExecutionLease>`!) to terminate and reap its process tree
+/// promptly BEFORE releasing the OS execution lease!
+struct CancelSignalGuard(Arc<AtomicBool>);
+
+impl Drop for CancelSignalGuard {
+    fn drop(&mut self) {
+        self.0.store(true, AtomicOrdering::SeqCst);
+    }
+}
+
+/// Codex R26 P1 #1 + R30 P1 #4: Atomically persists an active (`queued`/`running`) WorkOrder
+/// update ONLY while the row still belongs to `(expected_engine, expected_started_at)` via SQLite
+/// CAS. Returns `Ok(None)` if applied, or `Ok(Some(authoritative_wo))` if another writer already
+/// reaped, cancelled, finished, or escalated the row.
+fn persist_work_order_if_owned(
+    db: &Db,
+    wo: &WorkOrder,
+    expected_engine: &str,
+    expected_started_at: Option<&str>,
+) -> Result<Option<WorkOrder>> {
+    if db.update_work_order_if_owned(wo, expected_engine, expected_started_at)? {
+        return Ok(None);
+    }
+    if let Ok(Some(fresh)) = db.get_work_order(&wo.id) {
+        return Ok(Some(fresh));
+    }
+    Ok(Some(wo.clone()))
 }
 
 struct QueueSlotGuard {
@@ -399,21 +888,22 @@ pub(crate) fn rank_ollama_coder_fallbacks(models: &[String]) -> Vec<String> {
         let is_huge = ["70b", "72b", "32b", "35b"]
             .iter()
             .any(|tok| lower.contains(&format!(":{tok}")) || lower.contains(&format!("-{tok}")));
-        let tier = if lower.contains("rnj-1") {
-            0
-        } else if lower.contains("qwen3-coder")
-            || lower.contains("qwen2.5-coder")
+        let tier = if lower.contains("qwen2.5-coder:14b")
+            || lower.contains("qwen3-coder")
             || lower.contains("qwen3.5:9b")
-            || lower.contains("qwen3:8b")
+            || lower.contains("qwen2.5-coder:7b")
             || lower.contains("qwen3:14b")
+            || lower.contains("qwen3:8b")
         {
-            1
-        } else if lower.contains("devstral")
+            0
+        } else if lower.contains("cogito:14b")
+            || lower.contains("devstral")
             || lower.contains("deepseek-coder")
             || lower.contains("codellama")
-            || lower.contains("cogito:14b")
             || lower.contains("starcoder")
         {
+            1
+        } else if lower.contains("rnj-1") {
             2
         } else if is_huge {
             4
@@ -428,9 +918,12 @@ pub(crate) fn rank_ollama_coder_fallbacks(models: &[String]) -> Vec<String> {
 
 /// Attempts to pick a fitting loopback Ollama coding model when Magnitude MoE is offline
 /// or blocked by the cold-load RAM guard.
+/// Codex R27 P2 #7: Fetches `/api/ps` resident inventory ONCE (O(1) HTTP calls instead of N!)
+/// and enforces a strict aggregate deadline bounded by any caller execution ceiling!
 async fn try_resolve_magnitude_ollama_fallback(
     cfg: &EquinoxConfig,
     engine: &LocalEngineManager,
+    max_deadline: Option<Instant>,
 ) -> Option<(crate::config::LocalEngineConfig, String)> {
     let coder_cfg = cfg.local_engine.for_coder_role();
     if !crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint) {
@@ -445,13 +938,56 @@ async fn try_resolve_magnitude_ollama_fallback(
     }
     let ollama_base =
         crate::config::LocalEngineConfig::ollama_native_api_base_from_endpoint(&primary_ep)?;
-    let models = match crate::setup::detect_ollama_models_probe(&ollama_base).await {
-        crate::setup::OllamaTagsProbe::Ready(m) => m,
+    let discovery_deadline = match max_deadline {
+        Some(d) => d.min(Instant::now() + Duration::from_secs(5)),
+        None => Instant::now() + Duration::from_secs(5),
+    };
+    let rem_tags = discovery_deadline.saturating_duration_since(Instant::now());
+    if rem_tags.is_zero() {
+        return None;
+    }
+    let models = match tokio::time::timeout(
+        rem_tags,
+        crate::setup::detect_ollama_models_probe(&ollama_base),
+    )
+    .await
+    {
+        Ok(crate::setup::OllamaTagsProbe::Ready(m)) => m,
         _ => return None,
     };
-    let fresh_ram = crate::config::fresh_ram_available_mb();
-    let vram_total = crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb);
+    let rem_ps = discovery_deadline.saturating_duration_since(Instant::now());
+    let resident_models = if !rem_ps.is_zero() {
+        tokio::time::timeout(rem_ps, engine.live_ollama_resident_models(&ollama_base))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let rem_hw = discovery_deadline.saturating_duration_since(Instant::now());
+    if rem_hw.is_zero() {
+        return None;
+    }
+    // Codex R28 P2 #7: Bound synchronous hardware/VRAM probing (which can invoke `nvidia-smi`
+    // when its cache expires) inside the same aggregate `discovery_deadline`!
+    let Ok(Ok((fresh_ram, vram_total))) = tokio::time::timeout(
+        rem_hw,
+        tokio::task::spawn_blocking(|| {
+            let ram = crate::config::fresh_ram_available_mb();
+            let vram = crate::config::detect_hardware().gpu.map(|g| g.vram_total_mb);
+            (ram, vram)
+        }),
+    )
+    .await
+    else {
+        return None;
+    };
+    if Instant::now() >= discovery_deadline {
+        return None;
+    }
     for cand in rank_ollama_coder_fallbacks(&models) {
+        if Instant::now() >= discovery_deadline {
+            return None;
+        }
         let mut fb_eq = cfg.clone();
         fb_eq.local_engine.endpoint = primary_ep.clone();
         fb_eq.local_engine.model = cand.clone();
@@ -459,7 +995,9 @@ async fn try_resolve_magnitude_ollama_fallback(
         fb_eq.local_engine.coder_model = None;
         fb_eq.local_engine.coder_endpoint = None;
         fb_eq.local_engine.coder_backend = Some("ollama".to_string());
-        let fb_resident = engine.is_model_resident(&fb_eq.local_engine).await;
+        let fb_resident = resident_models
+            .iter()
+            .any(|m| crate::llm::LocalEngineManager::ollama_model_matches_name(m, &cand));
         if evaluate_cold_load_ram_admission(&fb_eq, fb_resident, fresh_ram, vram_total).is_ok() {
             return Some((fb_eq.local_engine, cand));
         }
@@ -482,17 +1020,22 @@ async fn acquire_local_queue_slot(
     let initial_pos = {
         let mut g = qs.inner.lock().unwrap();
         let already = g.queued_ids.iter().any(|x| x == wo_id) || g.running_ids.iter().any(|x| x == wo_id);
+        // Codex R31 P2 #9: Reject duplicate queue acquisition immediately so a second concurrent
+        // caller NEVER creates a conflicting QueueSlotGuard or blocks forever waiting for front!
+        if already {
+            return Err(anyhow!(
+                "Work Order `{wo_id}` já está na fila ou em execução ativa nesta instância."
+            ));
+        }
         let current_total = g.queued_ids.len() + g.running_ids.len();
-        if !already && current_total >= max_total_in_flight {
+        if current_total >= max_total_in_flight {
             return Err(anyhow!(
                 "Fila local ocupada ({} rodando, {} aguardando — ETA >90s). Para evitar espera longa: edite esta fatia direto no frontier OU use `target_engine=\"codex\"` / `\"gemini\"` em vez de empilhar 3+ jobs locais.",
                 g.running_ids.len(),
                 g.queued_ids.len()
             ));
         }
-        if !already {
-            g.queued_ids.push_back(wo_id.to_string());
-        }
+        g.queued_ids.push_back(wo_id.to_string());
         g.queued_ids.len() + g.running_ids.len()
     };
     if initial_pos > max_conc {
@@ -550,7 +1093,7 @@ async fn acquire_local_queue_slot(
             if deficit_mb > 2048 || waited_checks >= 6 {
                 if crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_cfg.endpoint) {
                     if let Some((fb_cfg, fb_model)) =
-                        try_resolve_magnitude_ollama_fallback(cfg, engine).await
+                        try_resolve_magnitude_ollama_fallback(cfg, engine, None).await
                     {
                         let _ = db.add_work_order_step(
                             wo_id,
@@ -767,43 +1310,1565 @@ pub fn assess_local_scope_with_limits(
 
 /// Completeness Gate: checks which required `files_hint` paths were never created/edited,
 /// preventing false-positive `succeeded` marks when e.g. only 1 of 4 files was touched or a
+/// Collapses redundant `.`, empty `//`, and interior `<seg>/..` relative path components while
+/// normalizing `\` -> `/` ONLY on Windows (preserving Unix literal backslashes verbatim!).
+fn collapse_rel_path_components(raw: &str) -> String {
+    #[cfg(windows)]
+    let s = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let s = raw.to_string();
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if matches!(segs.last(), Some(last) if *last != "..") {
+                segs.pop();
+            } else {
+                segs.push("..");
+            }
+        } else {
+            segs.push(seg);
+        }
+    }
+    segs.join("/")
+}
+
+/// Platform-consistent path normalization for completeness matching (matching `strip_allowed_abs_prefix`):
+/// - On Windows: collapses `.`/`..`/`//`, normalizes `\` -> `/`, and ASCII-lowercases (case-insensitive NTFS).
+/// - On Unix: collapses `.`/`..`/`//` while preserving case AND literal backslashes verbatim (POSIX).
+fn norm_completeness_path(raw: &str) -> String {
+    let collapsed = collapse_rel_path_components(raw);
+    #[cfg(windows)]
+    {
+        collapsed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        collapsed
+    }
+}
+
+/// Unescapes a Git C-quoted path literal (e.g. `"b/a\\b.ts"` -> `b/a\b.ts`, supporting `\\`, `\"`,
+/// `\t`, `\n`, `\r`, and `\NNN` octal byte escapes emitted by Git's `quote.c`).
+fn unescape_git_c_quoted_path(quoted: &str) -> Option<String> {
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'0'..=b'7' if i + 3 < bytes.len()
+                    && (b'0'..=b'7').contains(&bytes[i + 2])
+                    && (b'0'..=b'7').contains(&bytes[i + 3]) =>
+                {
+                    let val = ((bytes[i + 1] - b'0') as u16) * 64
+                        + ((bytes[i + 2] - b'0') as u16) * 8
+                        + ((bytes[i + 3] - b'0') as u16);
+                    if val > 255 {
+                        return None;
+                    }
+                    out.push(val as u8);
+                    i += 4;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses a `diff --git ...` header line safely without `rsplit_once(" b/")` mis-splitting paths
+/// that legitimately contain `" b/"` (e.g. `fixtures b/game/main.test.ts`!) and supporting Git's
+/// C-quoted paths (`diff --git "a/a\\b.ts" "b/a\\b.ts"`).
+fn parse_diff_git_header_b_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?;
+    if rest.starts_with('"') {
+        // Scan first C-quoted token `"a/..."`
+        let b = rest.as_bytes();
+        let mut i = 1usize;
+        while i < b.len() {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        let second = rest.get(i..)?.strip_prefix(' ')?;
+        let b_unesc = if second.starts_with('"') {
+            unescape_git_c_quoted_path(second)?
+        } else {
+            second.to_string()
+        };
+        return b_unesc.strip_prefix("b/").map(str::to_string);
+    }
+    let after_a = rest.strip_prefix("a/")?;
+    // Exact symmetric `a/<p> b/<p>` match: immune to `" b/"` inside `<p>`!
+    if after_a.len() >= 3 && (after_a.len() - 3) % 2 == 0 {
+        let half = (after_a.len() - 3) / 2;
+        if after_a.is_char_boundary(half)
+            && after_a.is_char_boundary(half + 3)
+            && &after_a[half..half + 3] == " b/"
+            && &after_a[..half] == &after_a[half + 3..]
+        {
+            return Some(after_a[half + 3..].to_string());
+        }
+    }
+    // Quoted second side after unquoted first side (`diff --git a/old "b/new\\path"`)
+    if let Some((_, q_second)) = after_a.rsplit_once(" \"b/") {
+        let full_q = format!("\"b/{q_second}");
+        if let Some(unesc) = unescape_git_c_quoted_path(&full_q) {
+            return unesc.strip_prefix("b/").map(str::to_string);
+        }
+    }
+    None
+}
+
+/// Extracts actual normalized file paths touched by a unified `git diff` using hunk-aware header
+/// tracking, symmetric `diff --git` parsing (immune to `" b/"` inside filenames!), and Git C-quoted
+/// path unescaping (`+++ "b/a\\b.ts"`). NEVER matches `+++ b/...` lines inside hunk bodies!
+fn extract_diff_header_paths(git_diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut in_file_header = false;
+    let mut saw_diff_git = false;
+    let mut in_hunk = false;
+    for raw_line in git_diff.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("diff --git ") {
+            saw_diff_git = true;
+            in_file_header = true;
+            in_hunk = false;
+            if let Some(b_path) = parse_diff_git_header_b_path(line) {
+                let p = norm_completeness_path(&b_path);
+                if !p.is_empty() {
+                    paths.push(p);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_file_header = false;
+            in_hunk = true;
+            continue;
+        }
+        if !saw_diff_git && !in_hunk && line.starts_with("--- ") {
+            in_file_header = true;
+            continue;
+        }
+        if in_file_header {
+            // Codex R13 P2: Pure 100% renames/copies have `rename to` / `copy to` metadata
+            // with NO `+++ ` header line — capture them cleanly while still in the file header!
+            if let Some(dest_raw) = line
+                .strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                let dest = if dest_raw.starts_with('"') {
+                    unescape_git_c_quoted_path(dest_raw)
+                } else {
+                    Some(dest_raw.to_string())
+                };
+                if let Some(d) = dest {
+                    let p = norm_completeness_path(&d);
+                    if !p.is_empty() {
+                        paths.push(p);
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("+++ b/") {
+                let p = norm_completeness_path(rest);
+                if !p.is_empty() && p != "/dev/null" {
+                    paths.push(p);
+                }
+                in_file_header = false;
+            } else if let Some(q_rest) = line.strip_prefix("+++ ") {
+                if q_rest.starts_with('"') {
+                    if let Some(unesc) = unescape_git_c_quoted_path(q_rest) {
+                        if let Some(b_rel) = unesc.strip_prefix("b/") {
+                            let p = norm_completeness_path(b_rel);
+                            if !p.is_empty() && p != "/dev/null" {
+                                paths.push(p);
+                            }
+                        }
+                    }
+                    in_file_header = false;
+                } else if q_rest == "/dev/null" {
+                    in_file_header = false;
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Byte-safe header path extractor for raw `git diff` bytes: tolerates non-UTF-8 file bodies inside
+/// hunks while strictly requiring UTF-8 on diff header lines (`diff --git`, `+++`, `rename to`, `copy to`).
+fn extract_diff_header_paths_bytes(diff_bytes: &[u8]) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut in_file_header = false;
+    let mut saw_diff_git = false;
+    let mut in_hunk = false;
+    for raw_line in diff_bytes.split(|&b| b == b'\n') {
+        let line_b = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line_b.starts_with(b"diff --git ") {
+            let line = std::str::from_utf8(line_b)
+                .context("Non-UTF-8 `diff --git` header line in worktree patch")?;
+            saw_diff_git = true;
+            in_file_header = true;
+            in_hunk = false;
+            if let Some(b_path) = parse_diff_git_header_b_path(line) {
+                let p = norm_completeness_path(&b_path);
+                if !p.is_empty() {
+                    paths.push(p);
+                }
+            }
+            continue;
+        }
+        if line_b.starts_with(b"@@ ") {
+            in_file_header = false;
+            in_hunk = true;
+            continue;
+        }
+        if !saw_diff_git && !in_hunk && line_b.starts_with(b"--- ") {
+            in_file_header = true;
+            continue;
+        }
+        if in_file_header {
+            // Codex R20 P2: Record `rename from` alongside `rename to` / `copy to` so legitimate
+            // `git mv old.js new.js` renames NEVER falsely fail completeness checks on `old.js`!
+            if line_b.starts_with(b"rename from ")
+                || line_b.starts_with(b"rename to ")
+                || line_b.starts_with(b"copy to ")
+            {
+                let line = std::str::from_utf8(line_b)
+                    .context("Non-UTF-8 rename/copy header line in worktree patch")?;
+                let path_raw = line
+                    .strip_prefix("rename from ")
+                    .or_else(|| line.strip_prefix("rename to "))
+                    .or_else(|| line.strip_prefix("copy to "))
+                    .unwrap_or("");
+                let unesc = if path_raw.starts_with('"') {
+                    unescape_git_c_quoted_path(path_raw)
+                } else {
+                    Some(path_raw.to_string())
+                };
+                if let Some(d) = unesc {
+                    let p = norm_completeness_path(&d);
+                    if !p.is_empty() {
+                        paths.push(p);
+                    }
+                }
+                continue;
+            }
+            if line_b.starts_with(b"+++ ") {
+                let line = std::str::from_utf8(line_b)
+                    .context("Non-UTF-8 `+++ ` header line in worktree patch")?;
+                if let Some(rest) = line.strip_prefix("+++ b/") {
+                    let p = norm_completeness_path(rest);
+                    if !p.is_empty() && p != "/dev/null" {
+                        paths.push(p);
+                    }
+                    in_file_header = false;
+                } else if let Some(q_rest) = line.strip_prefix("+++ ") {
+                    if q_rest.starts_with('"') {
+                        if let Some(unesc) = unescape_git_c_quoted_path(q_rest) {
+                            if let Some(b_rel) = unesc.strip_prefix("b/") {
+                                let p = norm_completeness_path(b_rel);
+                                if !p.is_empty() && p != "/dev/null" {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                        in_file_header = false;
+                    } else if q_rest == "/dev/null" {
+                        in_file_header = false;
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Codex R16 P1: Fail-closed completeness check guaranteeing NO file created/edited by the worker
+/// (`touched_files`) that still has uncaptured working-tree state (e.g. ignored by `.gitignore`,
+/// directory-level ignore rules, global excludes, or `.git/info/exclude`) is silently omitted from
+/// the certified worktree diff before Apply deletes the worktree!
+fn worktree_omitted_touched_files(
+    wt_root: &Path,
+    workspace_dir: &Path,
+    touched_files: &HashSet<String>,
+    diff_bytes: &[u8],
+) -> Result<Vec<String>> {
+    if touched_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let norm_sep = |raw: &str| -> String {
+        #[cfg(windows)]
+        {
+            raw.replace('\\', "/")
+        }
+        #[cfg(not(windows))]
+        {
+            raw.to_string()
+        }
+    };
+    let canon_ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canon_wt = std::fs::canonicalize(wt_root).unwrap_or_else(|_| wt_root.to_path_buf());
+    let rel_prefix = canon_ws
+        .strip_prefix(&canon_wt)
+        .ok()
+        .map(|p| norm_sep(&p.to_string_lossy()).trim_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let diff_paths: HashSet<String> = extract_diff_header_paths_bytes(diff_bytes)?
+        .into_iter()
+        .collect();
+
+    let mut missing_candidates: Vec<String> = Vec::new();
+    for tf in touched_files {
+        let cleaned = collapse_rel_path_components(tf);
+        if cleaned.is_empty() || cleaned == ".." || cleaned.starts_with("../") {
+            continue;
+        }
+        let wt_rel = match rel_prefix.as_deref() {
+            Some(pref) => collapse_rel_path_components(&format!("{pref}/{cleaned}")),
+            None => cleaned,
+        };
+        let key = norm_completeness_path(&wt_rel);
+        if !diff_paths.contains(&key) {
+            missing_candidates.push(wt_rel);
+        }
+    }
+    if missing_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    missing_candidates.sort();
+    missing_candidates.dedup();
+
+    let base_ref = resolve_worktree_diff_base_ref(wt_root)?;
+    let mut omitted: Vec<String> = Vec::new();
+    for rel in &missing_candidates {
+        match std::fs::symlink_metadata(wt_root.join(rel)) {
+            Ok(meta) if meta.is_dir() && !is_symlink_or_reparse(&meta) => {
+                // Codex R22 P2: Directories never appear as single file entries in `git diff`
+                // headers — skip directory paths cleanly instead of running `git diff -- <dir>`!
+                continue;
+            }
+            Ok(_) => {
+                // File exists on disk in `wt_root` yet is absent from `diff_bytes`:
+                // 1) If untracked/ignored in Git index -> silently omitted!
+                let ls_out = Command::new("git")
+                    .arg("-C")
+                    .arg(wt_root)
+                    .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel])
+                    .output()
+                    .context("Failed executing git ls-files check for omitted touched file")?;
+                match ls_out.status.code() {
+                    Some(0) => {
+                        // 2) Tracked in index: compare working tree directly against `base_ref`
+                        //    (NOT `HEAD`!) so a peer committing and reverting back to baseline
+                        //    matches `base_ref` cleanly (exit 0) without a false omission!
+                        let diff_out = Command::new("git")
+                            .arg("-C")
+                            .arg(wt_root)
+                            .args([
+                                "--literal-pathspecs",
+                                "diff",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--ignore-submodules=none",
+                                "--quiet",
+                                &base_ref,
+                                "--",
+                                rel,
+                            ])
+                            .output()
+                            .context("Failed executing baseline diff check for omitted touched file")?;
+                        match diff_out.status.code() {
+                            Some(0) => {} // Byte-identical to baseline commit -> clean no-op revert
+                            Some(1) => omitted.push(rel.clone()),
+                            other => {
+                                return Err(anyhow!(
+                                    "git diff --quiet against baseline failed for `{rel}` (exit {:?}): {}",
+                                    other,
+                                    String::from_utf8_lossy(&diff_out.stderr).trim()
+                                ));
+                            }
+                        }
+                    }
+                    Some(1) => omitted.push(rel.clone()),
+                    other => {
+                        return Err(anyhow!(
+                            "git ls-files failed validating `{rel}` (exit {:?}): {}",
+                            other,
+                            String::from_utf8_lossy(&ls_out.stderr).trim()
+                        ));
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                // Absent on disk: omitted ONLY if it existed in `base_ref` (deletion missed from diff!).
+                let cat_out = Command::new("git")
+                    .arg("-C")
+                    .arg(wt_root)
+                    .args(["cat-file", "-e", &format!("{base_ref}:{rel}")])
+                    .output()
+                    .context("Failed checking baseline existence for absent touched file")?;
+                if cat_out.status.success() {
+                    omitted.push(rel.clone());
+                }
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "Failed inspecting touched file `{rel}` in worktree for completeness: {e}"
+                ));
+            }
+        }
+    }
+    omitted.sort();
+    omitted.dedup();
+    Ok(omitted)
+}
+
+/// Codex R17 P1: Normalizes peer `files_hint` entries into worktree-relative paths so peer
+/// worktree certification can check BOTH pre-verify and post-verify completeness against omitted
+/// ignored files (e.g. `generated/helper.js`)!
+fn normalize_peer_worktree_hint_paths(
+    repo_root: &Path,
+    repo_dir: &Path,
+    wt_root: &Path,
+    workspace_dir: &Path,
+    files_hint: &[String],
+) -> HashSet<String> {
+    let norm_sep = |raw: &str| -> String {
+        #[cfg(windows)]
+        {
+            raw.replace('\\', "/")
+        }
+        #[cfg(not(windows))]
+        {
+            raw.to_string()
+        }
+    };
+    let canon_ws = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canon_wt = std::fs::canonicalize(wt_root).unwrap_or_else(|_| wt_root.to_path_buf());
+    let rel_prefix = canon_ws
+        .strip_prefix(&canon_wt)
+        .ok()
+        .map(|p| norm_sep(&p.to_string_lossy()).trim_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut out = HashSet::new();
+    for raw in files_hint {
+        let h = raw.trim();
+        if h.is_empty() {
+            continue;
+        }
+        let hint_was_abs = Path::new(h).is_absolute();
+        let rel_ws = strip_allowed_abs_prefix(h, workspace_dir, &canon_ws, Some(repo_dir));
+        if !Path::new(&rel_ws).is_absolute() {
+            let cleaned = collapse_rel_path_components(&rel_ws);
+            if cleaned.is_empty() || cleaned == ".." || cleaned.starts_with("../") {
+                continue;
+            }
+            match rel_prefix.as_deref() {
+                Some(pref) => {
+                    // Codex R18 P1: If `h` was an ABSOLUTE path inside `workspace_dir` / `repo_dir`
+                    // (e.g. `/repo/game/game/helper.js` -> `rel_ws = "game/helper.js"`), ALWAYS
+                    // prepend `pref` (`game/game/helper.js`)! Only consider `cleaned` directly as
+                    // repo-root-relative when the caller passed a relative hint starting with `pref/`.
+                    let prefixed = collapse_rel_path_components(&format!("{pref}/{cleaned}"));
+                    if !prefixed.is_empty() && prefixed != ".." && !prefixed.starts_with("../") {
+                        out.insert(prefixed);
+                    }
+                    let pref_slash = format!("{pref}/");
+                    // Codex R22 P2: Only add `cleaned` directly when it starts with `pref/` (a path
+                    // inside `pref`), NEVER when `cleaned == pref` (which is the workspace directory itself!).
+                    if !hint_was_abs && cleaned.starts_with(&pref_slash) {
+                        out.insert(cleaned);
+                    }
+                }
+                None => {
+                    out.insert(cleaned);
+                }
+            }
+        } else {
+            let rel_root = strip_allowed_abs_prefix(h, wt_root, &canon_wt, Some(repo_root));
+            if !Path::new(&rel_root).is_absolute() {
+                let candidate = collapse_rel_path_components(&rel_root);
+                if !candidate.is_empty() && candidate != ".." && !candidate.starts_with("../") {
+                    out.insert(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
+const WORKTREE_WEB_DIST_PLACEHOLDER: &[u8] = b"<!doctype html><html><body>worktree</body></html>";
+
+/// Converts raw NUL-delimited Git `-z` path bytes into an exact `PathBuf` without lossy UTF-8
+/// corruption on Unix (preserving non-UTF-8 filenames like `b"helper-\xff"` verbatim!).
+fn git_z_bytes_to_pathbuf(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Platform-consistent map key for ignored worktree entries: exact raw `PathBuf` on Unix (zero
+/// lossy UTF-8!), normalized `/` + lowercase on case-insensitive Windows when valid UTF-8.
+fn ignored_entry_map_key(rel: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = rel.to_str() {
+            return PathBuf::from(s.replace('\\', "/").to_ascii_lowercase());
+        }
+        rel.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        rel.to_path_buf()
+    }
+}
+
+/// Loads the exact set of currently active Equinox-hydrated symlink/junction paths from the
+/// worktree's private `equinox_hydrated_links.json` manifest (verifying each still exists as a
+/// symlink/reparse point pointing to the recorded target so peer-created directories/files are
+/// NEVER skipped!).
+fn load_active_hydrated_link_keys(wt_root: &Path) -> HashSet<PathBuf> {
+    let mut keys = HashSet::new();
+    let Some(manifest) = worktree_hydrated_links_manifest_path(wt_root) else {
+        return keys;
+    };
+    let Ok(raw) = std::fs::read_to_string(&manifest) else {
+        return keys;
+    };
+    let Ok(records) = serde_json::from_str::<Vec<(String, String)>>(&raw) else {
+        return keys;
+    };
+    for (rel, expected_target) in records {
+        if !WORKTREE_JUNCTION_DIRS.contains(&rel.as_str()) {
+            continue;
+        }
+        let p = wt_root.join(&rel);
+        let is_link = std::fs::symlink_metadata(&p)
+            .map(|m| is_symlink_or_reparse(&m))
+            .unwrap_or(false);
+        if !is_link {
+            continue;
+        }
+        let Ok(actual_target) = std::fs::read_link(&p).map(|t| strip_windows_verbatim_prefix(&t)) else {
+            continue;
+        };
+        let matches = if cfg!(windows) {
+            actual_target.eq_ignore_ascii_case(&expected_target)
+        } else {
+            actual_target == expected_target
+        };
+        if matches {
+            keys.insert(ignored_entry_map_key(Path::new(&rel)));
+        }
+    }
+    keys
+}
+
+/// Returns `true` ONLY if `rel` is `.git` or matches an active Equinox-hydrated junction/symlink
+/// recorded in `equinox_hydrated_links.json`. ZERO hardcoded `target/`/`build/`/`dist/` exclusions!
+fn is_git_or_active_hydrated_link(rel: &Path, hydrated_links: &HashSet<PathBuf>) -> bool {
+    if rel
+        .components()
+        .next()
+        .is_some_and(|c| matches!(c, std::path::Component::Normal(s) if s == ".git"))
+    {
+        return true;
+    }
+    hydrated_links.contains(&ignored_entry_map_key(rel))
+}
+
+/// Returns `true` if `rel` is Equinox's synthetic `web/dist/index.html` RustEmbed placeholder
+/// recorded in `equinox_hydrated_files.json` with the exact placeholder SHA-256 (Codex R24 P2:
+/// allows Vite/frontend builds that overwrite the synthetic placeholder to be cleanly restored!).
+fn is_synthetic_web_dist_placeholder_path(wt_root: &Path, rel: &Path) -> bool {
+    let rel_key = ignored_entry_map_key(rel);
+    if rel_key != ignored_entry_map_key(Path::new("web/dist/index.html")) {
+        return false;
+    }
+    let Some(manifest) = worktree_admin_manifest_path(wt_root, "equinox_hydrated_files.json") else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(&manifest) else {
+        return false;
+    };
+    let Ok(records) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw) else {
+        return false;
+    };
+    let expected_sha = sha256_bytes(WORKTREE_WEB_DIST_PLACEHOLDER);
+    records
+        .get("web/dist/index.html")
+        .is_some_and(|sha| sha == &expected_sha)
+}
+
+/// Computes a deterministic full-content cryptographic digest for an ignored worktree entry
+/// (regular file or symlink), including Unix executable permission bits so `chmod +x` changes on
+/// pre-existing ignored scripts are ALWAYS caught (Codex R20/R21 P1 + R25 P2 #5!).
+fn digest_ignored_worktree_entry(abs_path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(abs_path)
+        .with_context(|| format!("Failed reading metadata for ignored file {}", abs_path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        let target = std::fs::read_link(abs_path)
+            .with_context(|| format!("Failed reading symlink target for ignored entry {}", abs_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            return Ok(format!("symlink:{}", sha256_bytes(target.as_os_str().as_bytes())));
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(format!("symlink:{}", target.to_string_lossy()));
+        }
+    }
+    if !meta.is_file() {
+        return Ok(format!("nonfile:{}", meta.len()));
+    }
+    let mut f = std::fs::File::open(abs_path)
+        .with_context(|| format!("Failed opening ignored file {} for digest", abs_path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"full:");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exec_bits = (meta.permissions().mode() & 0o111) as u16;
+        hasher.update(b"unix-exec:");
+        hasher.update(exec_bits.to_le_bytes());
+    }
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Codex R25 P1 #1/#2 + P2 #3: Structured snapshot of ALL pre-existing ignored entries AND their
+/// ancestor directories inside an isolated worktree right before a peer CLI runs.
+#[derive(Debug, Default, Clone)]
+struct PreIgnoredSnapshot {
+    /// Pre-existing ignored regular files & symlinks: map_key -> (raw relative PathBuf, digest).
+    files: std::collections::BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Pre-existing directories that were themselves ignored (`!! dir/` or nested inside one):
+    /// map_key -> raw relative PathBuf.
+    ignored_dirs: std::collections::BTreeMap<PathBuf, PathBuf>,
+    /// ALL pre-existing directories containing or equal to any pre-existing ignored entry
+    /// (both `ignored_dirs` and ancestor dirs of individual ignored files like `cache/` for
+    /// `cache/original.bin`). Never deleted by parent pruning and never scheduled as `NewDirTree`!
+    protected_dirs: std::collections::BTreeSet<PathBuf>,
+}
+
+fn record_protected_ancestor_dirs(
+    protected_dirs: &mut std::collections::BTreeSet<PathBuf>,
+    rel: &Path,
+) {
+    let mut cur = rel.parent();
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        protected_dirs.insert(ignored_entry_map_key(p));
+        cur = p.parent();
+    }
+}
+
+/// Strict Git tracked-path probe (Codex R25 P2 #6): returns `Ok(true)` ONLY on exit 0,
+/// `Ok(false)` ONLY on exit 1 (unmatched), and `Err(...)` on exit 128 or any Git operational error!
+fn git_path_is_tracked_strict(wt_root: &Path, rel: &Path) -> Result<bool> {
+    let mut ls_cmd = Command::new("git");
+    ls_cmd
+        .arg("-C")
+        .arg(wt_root)
+        .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"]);
+    #[cfg(windows)]
+    {
+        if let Some(s) = rel.to_str() {
+            ls_cmd.arg(s.replace('\\', "/"));
+        } else {
+            ls_cmd.arg(rel.as_os_str());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ls_cmd.arg(rel.as_os_str());
+    }
+    let ls_out = ls_cmd
+        .output()
+        .context("Failed executing git ls-files while validating ignored peer entry")?;
+    match ls_out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => Err(anyhow!(
+            "git ls-files falhou (exit {:?}) ao validar `{}`: {}",
+            other,
+            rel.display(),
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        )),
+    }
+}
+
+/// Removes a symlink or Windows reparse point/directory junction using the exact OS API
+/// (`remove_dir` for Windows directory symlinks/junctions via `FileTypeExt::is_symlink_dir` /
+/// `FILE_ATTRIBUTE_DIRECTORY`, `remove_file` otherwise — Codex R25 P2 #4!).
+fn remove_ignored_symlink_or_reparse(
+    target: &Path,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt, MetadataExt};
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        let is_dir_link = meta.file_type().is_symlink_dir()
+            || meta.is_dir()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if is_dir_link {
+            std::fs::remove_dir(target)
+        } else {
+            std::fs::remove_file(target)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        std::fs::remove_file(target)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PeerIgnoredRemoval {
+    /// Entire ignored directory did not exist before the peer ran (and has no pre-existing
+    /// descendants or hydrated links — removed cleanly via `remove_dir_all`!).
+    NewDirTree(PathBuf),
+    /// Newly created ignored file or symlink/junction inside a pre-existing directory or repo root.
+    FileOrLink(PathBuf),
+    /// Newly created empty ignored subdirectory inside a pre-existing ignored directory.
+    EmptySubDir(PathBuf),
+}
+
+impl PeerIgnoredRemoval {
+    fn display_lossy(&self) -> String {
+        match self {
+            Self::NewDirTree(p) | Self::FileOrLink(p) | Self::EmptySubDir(p) => {
+                p.to_string_lossy().to_string()
+            }
+        }
+    }
+}
+
+/// Codex R24/R25 P1+P2: Snapshots ALL pre-existing non-hydrated ignored files, ignored directories,
+/// AND their ancestor directories inside an isolated worktree using raw `PathBuf` keys right before
+/// a peer CLI runs.
+fn snapshot_worktree_ignored_entries(wt_root: &Path) -> Result<PreIgnoredSnapshot> {
+    const MAX_PRE_IGNORED_ENTRIES: usize = 16_384;
+    let hydrated_links = load_active_hydrated_link_keys(wt_root);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt_root)
+        .args(["status", "--porcelain=v1", "--ignored=matching", "-uall", "-z"])
+        .output()
+        .context("Failed snapshotting ignored entries in isolated worktree")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git status --ignored snapshot failed in worktree: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut snap = PreIgnoredSnapshot::default();
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        if x == 'R' || x == 'C' {
+            let _ = parts.next();
+        }
+        if x != '!' || y != '!' {
+            continue;
+        }
+        let raw_bytes = &entry[3..];
+        let is_dir_entry = raw_bytes.ends_with(b"/");
+        let trimmed_bytes = raw_bytes.strip_suffix(b"/").unwrap_or(raw_bytes);
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let rel_path = git_z_bytes_to_pathbuf(trimmed_bytes);
+        if is_git_or_active_hydrated_link(&rel_path, &hydrated_links) {
+            continue;
+        }
+        let abs = wt_root.join(&rel_path);
+        let top_key = ignored_entry_map_key(&rel_path);
+        record_protected_ancestor_dirs(&mut snap.protected_dirs, &rel_path);
+        if is_dir_entry {
+            let dir_meta = std::fs::symlink_metadata(&abs)
+                .with_context(|| format!("Failed inspecting ignored directory {}", abs.display()))?;
+            if is_symlink_or_reparse(&dir_meta) {
+                snap.files
+                    .insert(top_key, (rel_path, digest_ignored_worktree_entry(&abs)?));
+                continue;
+            }
+            if !dir_meta.is_dir() {
+                continue;
+            }
+            snap.ignored_dirs.insert(top_key.clone(), rel_path.clone());
+            snap.protected_dirs.insert(top_key);
+            let mut walker = WalkDir::new(&abs).follow_links(false).into_iter();
+            while let Some(w_res) = walker.next() {
+                let w_entry = w_res.with_context(|| {
+                    format!("Failed walking pre-existing ignored directory {}", abs.display())
+                })?;
+                if w_entry.depth() == 0 {
+                    continue;
+                }
+                let Ok(sub_rel) = w_entry.path().strip_prefix(wt_root) else {
+                    if w_entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    continue;
+                };
+                if is_git_or_active_hydrated_link(sub_rel, &hydrated_links) {
+                    if w_entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    continue;
+                }
+                if snap.files.len() + snap.ignored_dirs.len() >= MAX_PRE_IGNORED_ENTRIES {
+                    return Err(anyhow!(
+                        "Worktree excedeu limite de {MAX_PRE_IGNORED_ENTRIES} entradas ignoradas pré-existentes — abortado fail-closed."
+                    ));
+                }
+                let w_meta = std::fs::symlink_metadata(w_entry.path()).with_context(|| {
+                    format!("Failed inspecting ignored entry {}", w_entry.path().display())
+                })?;
+                let sub_buf = sub_rel.to_path_buf();
+                let key = ignored_entry_map_key(&sub_buf);
+                record_protected_ancestor_dirs(&mut snap.protected_dirs, &sub_buf);
+                if is_symlink_or_reparse(&w_meta) {
+                    if w_entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    snap.files
+                        .insert(key, (sub_buf, digest_ignored_worktree_entry(w_entry.path())?));
+                } else if w_meta.is_dir() {
+                    snap.ignored_dirs.insert(key.clone(), sub_buf);
+                    snap.protected_dirs.insert(key);
+                } else {
+                    snap.files
+                        .insert(key, (sub_buf, digest_ignored_worktree_entry(w_entry.path())?));
+                }
+            }
+        } else {
+            if snap.files.len() + snap.ignored_dirs.len() >= MAX_PRE_IGNORED_ENTRIES {
+                return Err(anyhow!(
+                    "Worktree excedeu limite de {MAX_PRE_IGNORED_ENTRIES} entradas ignoradas pré-existentes — abortado fail-closed."
+                ));
+            }
+            snap.files
+                .insert(top_key, (rel_path, digest_ignored_worktree_entry(&abs)?));
+        }
+    }
+    // Codex R27 P2 #6: Also snapshot any initially untracked (`??`) Equinox-hydrated files from
+    // `equinox_hydrated_files.json` (e.g., `.godot/global_script_class_cache.cfg` in repos that do
+    // NOT ignore `.godot/`) so Unix executable-bit changes on excluded `??` files are ALWAYS caught!
+    if let Some(f_manifest) = worktree_admin_manifest_path(wt_root, "equinox_hydrated_files.json") {
+        if let Ok(raw) = std::fs::read_to_string(&f_manifest) {
+            if let Ok(records) =
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+            {
+                for (rel, _) in records {
+                    if !is_allowed_hydrated_worktree_file(&rel) {
+                        continue;
+                    }
+                    let rel_path = PathBuf::from(&rel);
+                    let key = ignored_entry_map_key(&rel_path);
+                    if snap.files.contains_key(&key) {
+                        continue;
+                    }
+                    let abs = wt_root.join(&rel_path);
+                    if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+                        if (meta.is_file() || is_symlink_or_reparse(&meta))
+                            && !git_path_is_tracked_strict(wt_root, &rel_path)?
+                        {
+                            record_protected_ancestor_dirs(&mut snap.protected_dirs, &rel_path);
+                            snap.files
+                                .insert(key, (rel_path, digest_ignored_worktree_entry(&abs)?));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(snap)
+}
+
+/// Codex R23/R24/R25 P1+P2: Partitions ignored peer-worktree changes relative to `pre_ignored` into:
+/// - `modified_preexisting`: pre-existing non-placeholder ignored files/dirs modified, deleted,
+///   chmod-changed, or type-changed without being captured by Git (FAIL CLOSED!)
+/// - `restore_placeholders`: synthetic `web/dist/index.html` placeholder overwritten OR deleted
+///   by a frontend build (restored cleanly!)
+/// - `removals`: newly created ignored files, junctions/symlinks, empty directories (`reports/`),
+///   and strictly brand-new ignored directory trees (with ZERO pre-existing descendants or hydrated links!).
+fn partition_peer_ignored_changes(
+    wt_root: &Path,
+    pre_ignored: &PreIgnoredSnapshot,
+) -> Result<(Vec<String>, Vec<PathBuf>, Vec<PeerIgnoredRemoval>)> {
+    const MAX_WALK_ENTRIES: usize = 16_384;
+    let hydrated_links = load_active_hydrated_link_keys(wt_root);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt_root)
+        .args(["status", "--porcelain=v1", "--ignored=matching", "-uall", "-z"])
+        .output()
+        .context("Failed scanning ignored files in peer worktree")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git status --ignored scan failed in peer worktree: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut modified_preexisting = Vec::new();
+    let mut restore_placeholders = Vec::new();
+    let mut removals = Vec::new();
+    let mut seen_pre_files: HashSet<PathBuf> = HashSet::new();
+    let mut post_non_ignored_keys: HashSet<PathBuf> = HashSet::new();
+    let mut walked = 0usize;
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        if x == 'R' || x == 'C' {
+            let _ = parts.next();
+        }
+        let raw_bytes = &entry[3..];
+        let is_dir_entry = raw_bytes.ends_with(b"/");
+        let trimmed_bytes = raw_bytes.strip_suffix(b"/").unwrap_or(raw_bytes);
+        if trimmed_bytes.is_empty() {
+            continue;
+        }
+        let rel_path = git_z_bytes_to_pathbuf(trimmed_bytes);
+        let top_key = ignored_entry_map_key(&rel_path);
+        if x != '!' || y != '!' {
+            post_non_ignored_keys.insert(top_key);
+            continue;
+        }
+        if is_git_or_active_hydrated_link(&rel_path, &hydrated_links) {
+            continue;
+        }
+        let abs = wt_root.join(&rel_path);
+        if is_dir_entry {
+            let dir_meta = std::fs::symlink_metadata(&abs)
+                .with_context(|| format!("Failed inspecting ignored directory {}", abs.display()))?;
+            if is_symlink_or_reparse(&dir_meta) {
+                let digest = digest_ignored_worktree_entry(&abs)?;
+                match pre_ignored.files.get(&top_key) {
+                    Some((_, old)) if old == &digest => {
+                        seen_pre_files.insert(top_key);
+                    }
+                    Some(_) => {
+                        seen_pre_files.insert(top_key);
+                        modified_preexisting.push(rel_path.to_string_lossy().to_string());
+                    }
+                    None => removals.push(PeerIgnoredRemoval::FileOrLink(rel_path)),
+                }
+                continue;
+            }
+            if !dir_meta.is_dir() {
+                continue;
+            }
+            // Fast & exact path (Codex R25 P1 #2): ONLY treat as `NewDirTree` when `top_key` was
+            // NOT a pre-existing directory/ancestor AND has ZERO pre-existing ignored descendants
+            // AND ZERO active hydrated links underneath it!
+            let has_pre_or_hydrated = pre_ignored.protected_dirs.contains(&top_key)
+                || pre_ignored.files.keys().any(|k| k.starts_with(&top_key))
+                || hydrated_links.iter().any(|h| h.starts_with(&top_key));
+            if !has_pre_or_hydrated {
+                removals.push(PeerIgnoredRemoval::NewDirTree(rel_path));
+                continue;
+            }
+            let mut walker = WalkDir::new(&abs).follow_links(false).into_iter();
+            while let Some(w_res) = walker.next() {
+                let w_entry = w_res.with_context(|| {
+                    format!("Failed walking pre-existing ignored directory {}", abs.display())
+                })?;
+                if w_entry.depth() == 0 {
+                    continue;
+                }
+                let Ok(sub_rel) = w_entry.path().strip_prefix(wt_root) else {
+                    if w_entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    continue;
+                };
+                if is_git_or_active_hydrated_link(sub_rel, &hydrated_links) {
+                    if w_entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    continue;
+                }
+                walked += 1;
+                if walked > MAX_WALK_ENTRIES {
+                    return Err(anyhow!(
+                        "Diretório ignorado pré-existente excedeu limite de {MAX_WALK_ENTRIES} entradas ao validar completude — abortado fail-closed."
+                    ));
+                }
+                let w_meta = std::fs::symlink_metadata(w_entry.path()).with_context(|| {
+                    format!("Failed inspecting ignored entry {}", w_entry.path().display())
+                })?;
+                let sub_buf = sub_rel.to_path_buf();
+                let sub_key = ignored_entry_map_key(&sub_buf);
+                if is_symlink_or_reparse(&w_meta) {
+                    if w_entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    let digest = digest_ignored_worktree_entry(w_entry.path())?;
+                    match pre_ignored.files.get(&sub_key) {
+                        Some((_, old)) if old == &digest => {
+                            seen_pre_files.insert(sub_key);
+                        }
+                        Some(_) => {
+                            seen_pre_files.insert(sub_key);
+                            modified_preexisting.push(sub_buf.to_string_lossy().to_string());
+                        }
+                        None => removals.push(PeerIgnoredRemoval::FileOrLink(sub_buf)),
+                    }
+                } else if w_meta.is_dir() {
+                    let sub_has_pre = pre_ignored.protected_dirs.contains(&sub_key)
+                        || pre_ignored.files.keys().any(|k| k.starts_with(&sub_key))
+                        || hydrated_links.iter().any(|h| h.starts_with(&sub_key));
+                    if !sub_has_pre {
+                        removals.push(PeerIgnoredRemoval::NewDirTree(sub_buf));
+                        walker.skip_current_dir();
+                    } else if !pre_ignored.protected_dirs.contains(&sub_key) {
+                        removals.push(PeerIgnoredRemoval::EmptySubDir(sub_buf));
+                    }
+                } else {
+                    let digest = digest_ignored_worktree_entry(w_entry.path())?;
+                    match pre_ignored.files.get(&sub_key) {
+                        Some((_, old)) if old == &digest => {
+                            seen_pre_files.insert(sub_key);
+                        }
+                        Some(_) => {
+                            seen_pre_files.insert(sub_key);
+                            if w_meta.is_file()
+                                && is_synthetic_web_dist_placeholder_path(wt_root, &sub_buf)
+                            {
+                                restore_placeholders.push(sub_buf);
+                            } else {
+                                modified_preexisting.push(sub_buf.to_string_lossy().to_string());
+                            }
+                        }
+                        None => removals.push(PeerIgnoredRemoval::FileOrLink(sub_buf)),
+                    }
+                }
+            }
+        } else {
+            let entry_meta = std::fs::symlink_metadata(&abs)
+                .with_context(|| format!("Failed inspecting ignored file {}", abs.display()))?;
+            let digest = digest_ignored_worktree_entry(&abs)?;
+            match pre_ignored.files.get(&top_key) {
+                Some((_, old)) if old == &digest => {
+                    seen_pre_files.insert(top_key);
+                }
+                Some(_) => {
+                    seen_pre_files.insert(top_key);
+                    if entry_meta.is_file()
+                        && !is_symlink_or_reparse(&entry_meta)
+                        && is_synthetic_web_dist_placeholder_path(wt_root, &rel_path)
+                    {
+                        restore_placeholders.push(rel_path);
+                    } else {
+                        modified_preexisting.push(rel_path.to_string_lossy().to_string());
+                    }
+                }
+                None => removals.push(PeerIgnoredRemoval::FileOrLink(rel_path)),
+            }
+        }
+    }
+
+    // Codex R25 P1 #1 + R26 P2 #6: Reconcile EVERY pre-existing ignored file/symlink that disappeared
+    // from the post-execution ignored scan (deleted, type-changed to dir, or legitimately captured by
+    // Git — NEVER blindly trusting `??` when `hydrated_worktree_symlink_excludes` omits it from the patch!).
+    let hydrated_excluded_keys: HashSet<PathBuf> = hydrated_worktree_symlink_excludes(wt_root)
+        .into_iter()
+        .filter_map(|ex| ex.strip_prefix(":(exclude,literal)").map(|p| ignored_entry_map_key(Path::new(p))))
+        .collect();
+    for (key, (orig_rel, old_digest)) in &pre_ignored.files {
+        if seen_pre_files.contains(key) {
+            continue;
+        }
+        let abs = wt_root.join(orig_rel);
+        match std::fs::symlink_metadata(&abs) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if is_synthetic_web_dist_placeholder_path(wt_root, orig_rel) {
+                    restore_placeholders.push(orig_rel.clone());
+                } else {
+                    modified_preexisting.push(orig_rel.to_string_lossy().to_string());
+                }
+            }
+            Ok(meta) => {
+                let is_file_or_link = meta.is_file() || is_symlink_or_reparse(&meta);
+                let is_tracked = is_file_or_link && git_path_is_tracked_strict(wt_root, orig_rel)?;
+                let captured_untracked = is_file_or_link && post_non_ignored_keys.contains(key);
+                let captured_by_git = if is_tracked {
+                    true
+                } else if captured_untracked {
+                    if hydrated_excluded_keys.contains(key) {
+                        // Hydrated file is intentionally excluded from `git diff` by content SHA:
+                        // ONLY accept it if its FULL snapshot identity (including Unix exec bits!)
+                        // is STILL unchanged!
+                        digest_ignored_worktree_entry(&abs)? == *old_digest
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if !captured_by_git {
+                    modified_preexisting.push(orig_rel.to_string_lossy().to_string());
+                }
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed reconciling pre-existing ignored file `{}`",
+                        orig_rel.display()
+                    )
+                });
+            }
+        }
+    }
+    // Also reconcile pre-existing ignored directories that were deleted or replaced with a non-dir
+    // (exempting `web/dist` when its synthetic placeholder `web/dist/index.html` is queued for restore).
+    let restoring_web_dist = restore_placeholders
+        .iter()
+        .any(|p| ignored_entry_map_key(p) == ignored_entry_map_key(Path::new("web/dist/index.html")));
+    let web_dist_key = ignored_entry_map_key(Path::new("web/dist"));
+    for (dir_key, dir_rel) in &pre_ignored.ignored_dirs {
+        if restoring_web_dist && *dir_key == web_dist_key {
+            continue;
+        }
+        let abs = wt_root.join(dir_rel);
+        match std::fs::symlink_metadata(&abs) {
+            Ok(m) if m.is_dir() && !is_symlink_or_reparse(&m) => {}
+            Ok(_) => {
+                modified_preexisting.push(dir_rel.to_string_lossy().to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                modified_preexisting.push(dir_rel.to_string_lossy().to_string());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed reconciling pre-existing ignored directory `{}`",
+                        dir_rel.display()
+                    )
+                });
+            }
+        }
+    }
+
+    modified_preexisting.sort();
+    modified_preexisting.dedup();
+    Ok((modified_preexisting, restore_placeholders, removals))
+}
+
+/// Validates a relative `PathBuf` is strictly contained (no `..`, no root/prefix, no symlink
+/// ancestors inside `wt_root`) and strictly untracked in Git (`git ls-files` exit 1 strictly!).
+fn ensure_strictly_untracked_contained_ignored_path(wt_root: &Path, rel: &Path) -> Result<()> {
+    if rel.as_os_str().is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(anyhow!(
+            "Caminho ignorado inválido ao isolar worktree do peer: {}",
+            rel.display()
+        ));
+    }
+    if git_path_is_tracked_strict(wt_root, rel)? {
+        return Err(anyhow!(
+            "Recusado remover caminho rastreado `{}` durante isolamento de arquivos ignorados.",
+            rel.display()
+        ));
+    }
+    let mut cur = wt_root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for comp in &comps[..comps.len().saturating_sub(1)] {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(m) = std::fs::symlink_metadata(&cur) {
+                if is_symlink_or_reparse(&m) {
+                    return Err(anyhow!(
+                        "Ancestral symlink bloqueado ao isolar entrada ignorada `{}`.",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes newly created untracked/ignored files and directories (including empty directories,
+/// Windows directory junctions via `remove_ignored_symlink_or_reparse`, and non-UTF-8 Unix
+/// filenames!) without ever deleting pre-existing directories in `pre_ignored.protected_dirs`
+/// (Codex R25 P2 #3), AND restores any overwritten/deleted/chmod-changed synthetic
+/// `web/dist/index.html` placeholder (including non-executable permissions + snapshot digest check,
+/// Codex R26 P2 #5) BEFORE verify!
+fn isolate_peer_ignored_changes_before_verify(
+    wt_root: &Path,
+    pre_ignored: &PreIgnoredSnapshot,
+    restore_placeholders: &[PathBuf],
+    removals: &[PeerIgnoredRemoval],
+) -> Result<()> {
+    let protected_dirs = &pre_ignored.protected_dirs;
+    let canon_wt = std::fs::canonicalize(wt_root)?;
+    let prune_new_empty_parents = |target: &Path| {
+        let mut parent_opt = target.parent();
+        while let Some(parent) = parent_opt {
+            if std::fs::canonicalize(parent).ok().as_deref() == Some(canon_wt.as_path()) {
+                break;
+            }
+            // Codex R25 P2 #3: NEVER prune a directory that already existed in `pre_ignored`!
+            if let Ok(parent_rel) = parent.strip_prefix(wt_root) {
+                if protected_dirs.contains(&ignored_entry_map_key(parent_rel)) {
+                    break;
+                }
+            } else {
+                break;
+            }
+            if std::fs::remove_dir(parent).is_err() {
+                break;
+            }
+            parent_opt = parent.parent();
+        }
+    };
+    let mut empty_dirs_to_prune: Vec<PathBuf> = Vec::new();
+    for item in removals {
+        match item {
+            PeerIgnoredRemoval::NewDirTree(rel) => {
+                ensure_strictly_untracked_contained_ignored_path(wt_root, rel)?;
+                let target = wt_root.join(rel);
+                let meta = match std::fs::symlink_metadata(&target) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if is_symlink_or_reparse(&meta) {
+                    remove_ignored_symlink_or_reparse(&target, &meta).with_context(|| {
+                        format!("Falha ao remover symlink/junction ignorado `{}`", rel.display())
+                    })?;
+                } else if meta.is_dir() {
+                    std::fs::remove_dir_all(&target).with_context(|| {
+                        format!("Falha ao isolar diretório ignorado `{}`", rel.display())
+                    })?;
+                } else {
+                    std::fs::remove_file(&target).with_context(|| {
+                        format!("Falha ao isolar arquivo ignorado `{}`", rel.display())
+                    })?;
+                }
+                prune_new_empty_parents(&target);
+            }
+            PeerIgnoredRemoval::FileOrLink(rel) => {
+                ensure_strictly_untracked_contained_ignored_path(wt_root, rel)?;
+                let target = wt_root.join(rel);
+                let meta = match std::fs::symlink_metadata(&target) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if is_symlink_or_reparse(&meta) {
+                    remove_ignored_symlink_or_reparse(&target, &meta).with_context(|| {
+                        format!("Falha ao remover symlink/junction ignorado `{}`", rel.display())
+                    })?;
+                } else {
+                    std::fs::remove_file(&target).with_context(|| {
+                        format!("Falha ao isolar arquivo ignorado `{}`", rel.display())
+                    })?;
+                }
+                prune_new_empty_parents(&target);
+            }
+            PeerIgnoredRemoval::EmptySubDir(rel) => {
+                empty_dirs_to_prune.push(rel.clone());
+            }
+        }
+    }
+    // Remove newly created empty subdirectories deepest-first!
+    empty_dirs_to_prune.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    for rel in empty_dirs_to_prune {
+        if protected_dirs.contains(&ignored_entry_map_key(&rel)) {
+            continue;
+        }
+        ensure_strictly_untracked_contained_ignored_path(wt_root, &rel)?;
+        let target = wt_root.join(&rel);
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.is_dir() && !is_symlink_or_reparse(&m) => {
+                std::fs::remove_dir(&target).with_context(|| {
+                    format!("Falha ao remover subdiretório vazio ignorado `{}`", rel.display())
+                })?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Restore synthetic `web/dist/index.html` placeholder if a frontend build overwrote, deleted,
+    // or chmod-modified it (defense-in-depth: refuse symlink target, replace directory entry via
+    // a freshly created temp file so a hard-linked peer inode is NEVER truncated or chmodded in
+    // place, reset Unix exec bits to 0644 on the new file, and verify digest — Codex R26 P2 #5 + R31 P1 #6!).
+    for rel in restore_placeholders {
+        ensure_strictly_untracked_contained_ignored_path(wt_root, rel)?;
+        let target = wt_root.join(rel);
+        if let Ok(m) = std::fs::symlink_metadata(&target) {
+            if is_symlink_or_reparse(&m) {
+                return Err(anyhow!(
+                    "Alvo symlink bloqueado ao restaurar placeholder sintético `{}`.",
+                    rel.display()
+                ));
+            }
+        }
+        let parent = target.parent().ok_or_else(|| {
+            anyhow!(
+                "Placeholder sintético `{}` sem diretório pai válido.",
+                rel.display()
+            )
+        })?;
+        std::fs::create_dir_all(parent)?;
+        let tmp_name = format!(".equinox_ph_{}.tmp", Uuid::new_v4().simple());
+        let tmp_path = parent.join(tmp_name);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .with_context(|| {
+                    format!(
+                        "Falha ao criar arquivo temporário para placeholder sintético `{}`",
+                        rel.display()
+                    )
+                })?;
+            f.write_all(WORKTREE_WEB_DIST_PLACEHOLDER)
+                .with_context(|| {
+                    format!(
+                        "Falha ao gravar placeholder sintético temporário `{}`",
+                        rel.display()
+                    )
+                })?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::symlink_metadata(&tmp_path)?;
+            let cleared_mode = meta.permissions().mode() & !0o111;
+            if let Err(e) =
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(cleared_mode))
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e).with_context(|| {
+                    format!(
+                        "Falha ao restaurar permissões não-executáveis do placeholder `{}`",
+                        rel.display()
+                    )
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            match std::fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Falha ao desvincular entrada antiga do placeholder `{}` sem mutar inode compartilhado",
+                            rel.display()
+                        )
+                    });
+                }
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| {
+                format!(
+                    "Falha ao substituir entrada do placeholder sintético `{}`",
+                    rel.display()
+                )
+            });
+        }
+        let key = ignored_entry_map_key(rel);
+        if let Some((_, expected_digest)) = pre_ignored.files.get(&key) {
+            let restored_digest = digest_ignored_worktree_entry(&target)?;
+            if restored_digest != *expected_digest {
+                return Err(anyhow!(
+                    "Digest pós-restauração do placeholder sintético `{}` divergiu do snapshot original — abortado fail-closed.",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// new test file was never created.
+#[cfg(test)]
 pub fn missing_required_files(
     workspace_dir: &Path,
     files_hint: &[String],
     touched_files: &HashSet<String>,
     git_diff: &str,
 ) -> (Vec<String>, Vec<String>) {
+    missing_required_files_with_repo(workspace_dir, None, None, files_hint, touched_files, git_diff)
+}
+
+/// Completeness check that normalizes absolute `files_hint` entries against BOTH `workspace_dir`
+/// and `orig_workspace` (e.g. `/repo/game/main.test.ts` -> `main.test.ts` in `/wt/game`),
+/// preserves Unix case-sensitivity & literal backslashes, requires EXACT workspace-relative
+/// matches for absolute hints (preventing `other/main.test.ts` or `Main.test.ts` on Unix from
+/// satisfying `/repo/game/main.test.ts`!), and parses hunk-aware `git diff` header paths!
+fn missing_required_files_with_repo(
+    workspace_dir: &Path,
+    orig_workspace: Option<&Path>,
+    ws_rel_in_git: Option<&str>,
+    files_hint: &[String],
+    touched_files: &HashSet<String>,
+    git_diff: &str,
+) -> (Vec<String>, Vec<String>) {
     let mut missing_all = Vec::new();
     let mut missing_tests = Vec::new();
-    let diff_norm = git_diff.replace('\\', "/").to_ascii_lowercase();
+    let canon_ws = std::fs::canonicalize(workspace_dir)
+        .unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let diff_paths = extract_diff_header_paths(git_diff);
+    let git_prefix_norm = ws_rel_in_git
+        .map(|p| norm_completeness_path(p).trim_matches('/').to_string())
+        .filter(|s| !s.is_empty());
     let touched_norm: Vec<String> = touched_files
         .iter()
-        .map(|s| s.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase())
+        .map(|s| {
+            let rel = strip_allowed_abs_prefix(s.trim(), workspace_dir, &canon_ws, orig_workspace);
+            norm_completeness_path(&rel)
+        })
         .collect();
 
     for hint in files_hint {
-        let h_norm = hint
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .to_ascii_lowercase();
+        let hint_was_abs = Path::new(hint.trim()).is_absolute();
+        let rel_hint = strip_allowed_abs_prefix(hint.trim(), workspace_dir, &canon_ws, orig_workspace);
+        let h_norm = norm_completeness_path(&rel_hint);
         if h_norm.is_empty() {
             continue;
         }
-        let is_test = h_norm.contains(".test.")
-            || h_norm.contains(".spec.")
-            || h_norm.contains("_test.")
-            || h_norm.contains("__tests__/");
-        let in_touched = touched_norm.iter().any(|t| {
-            t == &h_norm || t.ends_with(&format!("/{h_norm}")) || h_norm.ends_with(&format!("/{t}"))
-        });
-        let in_diff = diff_norm.contains(&h_norm);
+        let h_lower = h_norm.to_ascii_lowercase();
+        let is_test = h_lower.contains(".test.")
+            || h_lower.contains(".spec.")
+            || h_lower.contains("_test.")
+            || h_lower.contains("__tests__/");
+        let expected_diff_path = match git_prefix_norm.as_deref() {
+            Some(pref) => format!("{pref}/{h_norm}"),
+            None => h_norm.clone(),
+        };
+        let in_touched = if hint_was_abs {
+            touched_norm.iter().any(|t| t == &h_norm)
+        } else {
+            touched_norm.iter().any(|t| {
+                t == &h_norm
+                    || (!h_norm.contains('/') && t.ends_with(&format!("/{h_norm}")))
+            })
+        };
+        let in_diff = if hint_was_abs {
+            diff_paths
+                .iter()
+                .any(|dp| dp == &expected_diff_path || (git_prefix_norm.is_none() && dp == &h_norm))
+        } else {
+            diff_paths.iter().any(|dp| {
+                dp == &expected_diff_path
+                    || dp == &h_norm
+                    || (!h_norm.contains('/') && dp.ends_with(&format!("/{h_norm}")))
+            })
+        };
         let exists_on_disk = {
-            let p = Path::new(hint);
+            let p = Path::new(&rel_hint);
             if p.is_absolute() {
-                p.is_file()
+                orig_workspace.is_none() && p.is_file()
             } else {
-                workspace_dir.join(hint).is_file()
+                // Codex R18 P2: Collapse redundant `.`/`..` components before checking `is_file()`
+                // so Unix paths like `src/missing/../main.test.js` resolve cleanly to `src/main.test.js`!
+                let collapsed_rel = collapse_rel_path_components(&rel_hint);
+                !collapsed_rel.is_empty()
+                    && collapsed_rel != ".."
+                    && !collapsed_rel.starts_with("../")
+                    && workspace_dir.join(&collapsed_rel).is_file()
             }
         };
 
@@ -1080,12 +3145,30 @@ pub async fn execute_work_order(
     let mut wo = db
         .get_work_order(&wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+    // Codex R31 P1 #2: Acquire the cross-process OS execution lease BEFORE touching the queue,
+    // worktree, or SQLite row, holding it through ALL workspace mutations so daemon startup or
+    // orphan polling can NEVER reap or escalate a live standalone worker!
+    let Some(exec_lease_raw) = db.try_acquire_work_order_lease(&wo_id)? else {
+        return Ok(db.get_work_order(&wo_id)?.unwrap_or(wo));
+    };
+    let exec_lease = Arc::new(exec_lease_raw);
+    wo = db
+        .get_work_order(&wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+    // Codex R30 P1 #4: Never start execution on a row that was already claimed, reaped, cancelled,
+    // or escalated before this worker acquired the lease.
+    if wo.status != "queued" || wo.started_at.is_some() {
+        return Ok(wo);
+    }
 
     // Hybrid Architecture — Peer Subscription Offload (codex | gemini | claude)
     // Bypasses local GPU queue and executes directly with frontier-grade quality via sibling CLI!
     if matches!(wo.assigned_engine.as_str(), "codex" | "gemini" | "claude") {
-        return execute_peer_work_order(db, cfg, tx, wo).await;
+        return execute_peer_work_order(db, cfg, tx, wo, exec_lease).await;
     }
+
+    let run_engine = wo.assigned_engine.clone();
+    let mut run_started_at = wo.started_at.clone();
 
     // Instant Scope Gate (<5ms) — calibrated dynamically per (provider, local_model) via Adaptive Frontier
     let allowance = crate::adaptive::effective_allowance_for(&db, &cfg, &wo.requested_by);
@@ -1114,51 +3197,145 @@ pub async fn execute_work_order(
             &scope_reason,
             0,
         );
-        db.update_work_order(&wo)?;
+        if let Some(terminal) =
+            persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+        {
+            return Ok(terminal);
+        }
         emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
         return Ok(wo);
     }
 
+    let mut coder_engine_cfg = cfg.local_engine.for_coder_role();
+    let mut is_magnitude_lane =
+        crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
+    // Codex R15 P2 + R25 P2 #8: Persist the durable `magnitude_lane` marker BEFORE waiting in the
+    // FIFO queue so a queued Magnitude job waiting behind a 300s cold load is ALWAYS recognized
+    // by `fail_if_stale_orphan` with the 780s budget!
+    if is_magnitude_lane {
+        if let Err(e) = db.add_work_order_step(
+            &wo.id,
+            0,
+            "harness",
+            Some("magnitude_lane"),
+            &format!("Magnitude coder lane ({})", coder_engine_cfg.model),
+            "Queued/running on Magnitude lane (780s reaper budget)",
+            0,
+        ) {
+            let msg = format!(
+                "Falha ao gravar marcador durável da faixa Magnitude no SQLite (abortado para evitar reaper prematuro): {e}"
+            );
+            wo.verify_passed = Some(false);
+            mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+            wo.finished_at = Some(Utc::now().to_rfc3339());
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+            {
+                return Ok(terminal);
+            }
+            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            return Ok(wo);
+        }
+    }
+
     // Acquire bounded FIFO queue slot + live RAM admission guard so parallel Claude/Codex/Gemini
     // traffic never thrashes the GPU or freezes the user's machine.
-    let (_queue_guard, queue_fallback) = match acquire_local_queue_slot(&db, &cfg, &engine, &tx, &wo.id).await {
+    let (queue_guard, queue_fallback) = match acquire_local_queue_slot(&db, &cfg, &engine, &tx, &wo.id).await {
         Ok(g) => g,
         Err(e) => {
             wo.status = "failed".to_string();
             wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
             wo.error = Some(e.to_string());
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            db.update_work_order(&wo)?;
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+            {
+                return Ok(terminal);
+            }
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
             return Ok(wo);
         }
     };
 
+    // Codex R15 P2 + R26 P1 #1 + P2 #4 + R30 P1 #4: Atomically claim the `queued` row into
+    // `running` with a unique nanosecond `started_at` execution token AND anchor monotonic
+    // `wo_started_at` at the exact same instant (BEFORE warm health probing!) so execution
+    // deadlines, the durable 780s reaper, and cross-process ownership CAS NEVER drift apart!
     wo.status = "running".to_string();
-    wo.started_at = Some(Utc::now().to_rfc3339());
-    db.update_work_order(&wo)?;
+    let wo_started_at = Instant::now();
+    let claimed_started_at = next_unique_started_at(run_started_at.as_deref());
+    wo.started_at = Some(claimed_started_at.clone());
+    if !db.claim_queued_work_order_for_run(&wo)? {
+        let fresh = db.get_work_order(&wo.id)?.unwrap_or(wo);
+        return Ok(fresh);
+    }
+    run_started_at = Some(claimed_started_at);
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
 
-    // M14-01: Single absolute SLA deadline starting BEFORE workspace prep, preloading, LLM calls, and verification!
+    // M14-01 + Cold-Load Telemetry Fix: Single absolute SLA deadline starting BEFORE workspace prep,
+    // preloading, LLM calls, and verification. Measured on RTX 4080 SUPER (16 GB): cold Magnitude
+    // 20-37 GB MoE load (~220s) + first SSD-streaming prefill (~69s) = ~289s (up to ~315s after
+    // kernel recompile), while warm turns run 2-30s (up to ~115s on large 150-line file generation).
+    // Giving cold Step 1 360s prevents premature 285s aborts that trigger Magnitude `UserStop` worker kills!
     const LOCAL_HARD_SLA_SECS: u64 = 180;
-    const MAGNITUDE_HARD_SLA_SECS: u64 = 420;
-    const MAGNITUDE_STEP1_CAP_SECS: u64 = 285;
-    let mut coder_engine_cfg = cfg.local_engine.for_coder_role();
-    let mut is_magnitude_lane =
-        crate::config::LocalEngineConfig::is_magnitude_endpoint(&coder_engine_cfg.endpoint);
+    const MAGNITUDE_WARM_HARD_SLA_SECS: u64 = 360;
+    const MAGNITUDE_COLD_HARD_SLA_SECS: u64 = 540;
+    // Codex R25 P2 #8: Hard execution ceiling across cold load + runtime fallback (strictly <= 780s
+    // durable reaper cap even after +20s final-verify grace -> 740s max <= 780s!).
+    const MAGNITUDE_MAX_EXECUTION_CEILING_SECS: u64 = 720;
+    const MAGNITUDE_WARM_STEP1_CAP_SECS: u64 = 150;
+    const MAGNITUDE_COLD_STEP1_CAP_SECS: u64 = 360;
+    const MAGNITUDE_STEP_CAP_SECS: u64 = 140;
+    let started_on_magnitude_lane = is_magnitude_lane;
+    // Codex R25 P2 #7 + R26 P2 #3/#4: Verify BOTH local/IPC confirmation AND live Magnitude boot
+    // identity (`id:pid`) with post-probe revalidation and bounded invalidation!
+    let magnitude_confirmed_warm_at_start = is_magnitude_lane
+        && engine
+            .is_magnitude_confirmed_warm_for_endpoint(
+                &coder_engine_cfg.endpoint,
+                &coder_engine_cfg.model,
+                crate::llm::LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS,
+            )
+            .await;
     let mut used_magnitude_fallback = false;
     let mut hard_sla_secs = if is_magnitude_lane {
-        MAGNITUDE_HARD_SLA_SECS
+        if magnitude_confirmed_warm_at_start {
+            MAGNITUDE_WARM_HARD_SLA_SECS
+        } else {
+            MAGNITUDE_COLD_HARD_SLA_SECS
+        }
     } else {
         LOCAL_HARD_SLA_SECS
     };
     let mut step1_cap_secs = if is_magnitude_lane {
-        MAGNITUDE_STEP1_CAP_SECS
+        if magnitude_confirmed_warm_at_start {
+            MAGNITUDE_WARM_STEP1_CAP_SECS
+        } else {
+            MAGNITUDE_COLD_STEP1_CAP_SECS
+        }
     } else {
         85
     };
-    let mut wo_started_at = Instant::now();
-    let mut hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
+    let max_execution_ceiling = wo_started_at
+        + Duration::from_secs(if started_on_magnitude_lane {
+            MAGNITUDE_MAX_EXECUTION_CEILING_SECS
+        } else {
+            LOCAL_HARD_SLA_SECS
+        });
+    let mut hard_deadline = (wo_started_at + Duration::from_secs(hard_sla_secs)).min(max_execution_ceiling);
+
+    // Durable `magnitude_lane` marker was already persisted fail-closed before queue acquisition!
+    if is_magnitude_lane && queue_fallback.is_none() {
+        let _ = db.add_work_order_step(
+            &wo.id,
+            0,
+            "harness",
+            Some("magnitude_lane"),
+            &format!("Magnitude coder lane active ({})", coder_engine_cfg.model),
+            &format!("Cold/warm SLA budget: {hard_sla_secs}s (step1 cap: {step1_cap_secs}s)"),
+            0,
+        );
+    }
 
     if let Some((fb_cfg, fb_model)) = queue_fallback {
         coder_engine_cfg = fb_cfg;
@@ -1169,7 +3346,11 @@ pub async fn execute_work_order(
         hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
         wo.local_model = fb_model;
         wo.local_model_label = None;
-        let _ = db.update_work_order(&wo);
+        if let Some(terminal) =
+            persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+        {
+            return Ok(terminal);
+        }
         append_run_trace_event(
             &wo.id,
             json!({
@@ -1207,7 +3388,11 @@ pub async fn execute_work_order(
         wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
         wo.error = Some(format!("Repository path does not exist: {}", wo.repo_path));
         wo.finished_at = Some(Utc::now().to_rfc3339());
-        db.update_work_order(&wo)?;
+        if let Some(terminal) =
+            persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+        {
+            return Ok(terminal);
+        }
         emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
         return Ok(wo);
     }
@@ -1226,7 +3411,11 @@ pub async fn execute_work_order(
                 format!("Falha ao determinar estado Git do repositório (abortado para proteger o checkout): {e}"),
             );
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            db.update_work_order(&wo)?;
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+            {
+                return Ok(terminal);
+            }
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
             return Ok(wo);
         }
@@ -1245,8 +3434,13 @@ pub async fn execute_work_order(
             match create_git_worktree(root, &wo.id) {
                 Ok((wt_path, branch)) => {
                     wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
-                    wo.branch_name = Some(branch.clone());
-                    db.update_work_order(&wo)?;
+                    wo.branch_name = branch.clone();
+                    if let Some(terminal) =
+                        persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+                    {
+                        cleanup_git_worktree(root, &wt_path, branch.as_deref());
+                        return Ok(terminal);
+                    }
                     let candidate_ws = if repo_subpath.as_os_str().is_empty() {
                         wt_path.clone()
                     } else {
@@ -1263,7 +3457,11 @@ pub async fn execute_work_order(
                             wo.verify_passed = Some(false);
                             wo.error = Some(msg);
                             wo.finished_at = Some(Utc::now().to_rfc3339());
-                            db.update_work_order(&wo)?;
+                            if let Some(terminal) =
+                                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+                            {
+                                return Ok(terminal);
+                            }
                             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
                             return Ok(wo);
                         }
@@ -1276,41 +3474,69 @@ pub async fn execute_work_order(
                         0,
                         "harness",
                         Some("git_worktree"),
-                        &format!("Isolate worktree on branch {branch}"),
+                        &format!(
+                            "Isolate worktree ({})",
+                            branch.as_deref().unwrap_or("detached HEAD")
+                        ),
                         &format!("Worktree ready at {}", effective_ws.display()),
                         0,
                     );
-                    if !wo.files_hint.is_empty() {
-                        match overlay_dirty_hint_files_into_worktree(
-                            root,
-                            &repo,
-                            &wt_path,
-                            &effective_ws,
-                            &wo.files_hint,
-                        ) {
-                            Ok(synced) if !synced.is_empty() => {
-                                let _ = db.add_work_order_step(
-                                    &wo.id,
-                                    0,
-                                    "harness",
-                                    Some("worktree_overlay"),
-                                    &format!("Synced {} uncommitted file(s) into worktree baseline", synced.len()),
-                                    &synced.join(", "),
-                                    0,
-                                );
+                    match overlay_dirty_workspace_baseline_into_worktree(
+                        root,
+                        &repo,
+                        &wt_path,
+                        &effective_ws,
+                        &wo.files_hint,
+                    ) {
+                        Ok(synced) if !synced.is_empty() => {
+                            let preview = if synced.len() > 12 {
+                                format!(
+                                    "{} (+{} more)",
+                                    synced[..12].join(", "),
+                                    synced.len() - 12
+                                )
+                            } else {
+                                synced.join(", ")
+                            };
+                            let _ = db.add_work_order_step(
+                                &wo.id,
+                                0,
+                                "harness",
+                                Some("worktree_overlay"),
+                                &format!("Synced {} uncommitted file(s) into worktree baseline", synced.len()),
+                                &preview,
+                                0,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            // Fail CLOSED: never continue with a partially written, uncommitted worktree
+                            // that could contaminate `git diff HEAD` or a certified patch!
+                            let msg = format!(
+                                "Falha ao sincronizar baseline da worktree isolada (execução abortada para evitar contaminação do patch): {e}"
+                            );
+                            let _ = db.add_work_order_step(
+                                &wo.id,
+                                0,
+                                "harness",
+                                Some("worktree_overlay"),
+                                "Aborted due to baseline overlay error",
+                                &msg,
+                                0,
+                            );
+                            wo.worktree_path = None;
+                            wo.branch_name = None;
+                            wo.verify_passed = Some(false);
+                            mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                            wo.finished_at = Some(Utc::now().to_rfc3339());
+                            if let Some(terminal) =
+                                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+                            {
+                                return Ok(terminal);
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                let _ = db.add_work_order_step(
-                                    &wo.id,
-                                    0,
-                                    "harness",
-                                    Some("worktree_overlay"),
-                                    "Skipped baseline overlay due to error",
-                                    &e.to_string(),
-                                    0,
-                                );
-                            }
+                            cleanup_git_worktree(root, &wt_path, branch.as_deref());
+                            emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                            return Ok(wo);
                         }
                     }
                     effective_ws
@@ -1333,7 +3559,11 @@ pub async fn execute_work_order(
                     wo.verify_passed = Some(false);
                     wo.error = Some(msg);
                     wo.finished_at = Some(Utc::now().to_rfc3339());
-                    db.update_work_order(&wo)?;
+                    if let Some(terminal) =
+                        persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+                    {
+                        return Ok(terminal);
+                    }
                     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
                     return Ok(wo);
                 }
@@ -1348,7 +3578,11 @@ pub async fn execute_work_order(
             wo.verify_passed = Some(false);
             wo.error = Some(msg);
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            db.update_work_order(&wo)?;
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+            {
+                return Ok(terminal);
+            }
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
             return Ok(wo);
         }
@@ -1372,6 +3606,76 @@ pub async fn execute_work_order(
         repo.clone()
     };
     let effective_repo_root = git_root.clone().unwrap_or_else(|| repo.clone());
+    let ws_rel_in_git: Option<String> = {
+        let canon_ws = std::fs::canonicalize(&workspace_dir).unwrap_or_else(|_| workspace_dir.clone());
+        let base_root = wo
+            .worktree_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| effective_repo_root.clone());
+        let canon_root = std::fs::canonicalize(&base_root).unwrap_or(base_root);
+        canon_ws
+            .strip_prefix(&canon_root)
+            .ok()
+            .map(|p| {
+                #[cfg(windows)]
+                let s = p.to_string_lossy().replace('\\', "/");
+                #[cfg(not(windows))]
+                let s = p.to_string_lossy().to_string();
+                s.trim_matches('/').to_string()
+            })
+            .filter(|s| !s.is_empty())
+    };
+    // Rewrite hardcoded `--path <repo_path>` (including contained subpaths like `<repo>/game` and
+    // `<repo>/.`) in `verify_cmd` when executing inside an isolated worktree so commands verify the
+    // isolated worktree's edits instead of checking the untouched main checkout!
+    // Fail CLOSED if a required substitution is ambiguous (`..`, shell expansion) or unquotable.
+    let effective_verify_cmd: Option<String> = match wo
+        .verify_cmd
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if wo.worktree_path.is_some() => {
+            let wt_root_opt = wo.worktree_path.as_deref().map(Path::new);
+            let rew_res = rewrite_worktree_verify_cmd(raw, &repo, &workspace_dir).and_then(|rew| {
+                if let (Some(root), Some(wt_root)) = (git_root.as_deref(), wt_root_opt) {
+                    if root != repo.as_path() {
+                        return rewrite_worktree_verify_cmd(&rew, root, wt_root);
+                    }
+                }
+                Ok(rew)
+            });
+            match rew_res {
+                Ok(rewritten) => Some(rewritten),
+                Err(e) => {
+                    let msg = format!(
+                        "Verificação oficial bloqueada (fail-closed): não foi possível reescrever `--path` com segurança para a worktree isolada: {e}"
+                    );
+                    let wt_cleanup = wo.worktree_path.take().map(|wt_str| (wt_str, wo.branch_name.take()));
+                    wo.verify_passed = Some(false);
+                    mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                    wo.finished_at = Some(Utc::now().to_rfc3339());
+                    if let Some(terminal) =
+                        persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+                    {
+                        return Ok(terminal);
+                    }
+                    if let Some((wt_str, br)) = wt_cleanup {
+                        cleanup_git_worktree(
+                            git_root.as_deref().unwrap_or(&repo),
+                            Path::new(&wt_str),
+                            br.as_deref(),
+                        );
+                    }
+                    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    return Ok(wo);
+                }
+            }
+        }
+        Some(raw) => Some(raw.to_string()),
+        None => None,
+    };
 
     let repo_filter_str = effective_repo_root.to_string_lossy().to_string();
     // C2-H02: Derive deterministic collision-free scope key (`repo:<hash>:<basename>`) instead of
@@ -1406,9 +3710,9 @@ Rules:
     } else {
         wo.files_hint.join(", ")
     };
-    let verify_hint = wo
-        .verify_cmd
+    let verify_hint = effective_verify_cmd
         .clone()
+        .or_else(|| wo.verify_cmd.clone())
         .unwrap_or_else(|| "None specified".to_string());
 
     // Cycle 14 / H14-02: Bounded single-handle containment-safe preloading of up to 2 small target files
@@ -1427,7 +3731,7 @@ Rules:
             }
             if let Ok(Some(text)) = read_file_contained_bounded(
                 &workspace_dir,
-                Some(&effective_repo_root),
+                Some(&repo),
                 hint,
                 rem_bytes,
             ) {
@@ -1503,6 +3807,24 @@ Rules:
         wo.task_category = classify_task_category(&wo.title, &wo.spec, &wo.files_hint).to_string();
     }
 
+    // Codex R25 P2 #7: Re-confirm live Magnitude instance right after workspace prep (before Step 1)
+    // in case Magnitude was stopped or restarted while worktree hydration was running!
+    if is_magnitude_lane && magnitude_confirmed_warm_at_start {
+        if !engine
+            .is_magnitude_confirmed_warm_for_endpoint(
+                &coder_engine_cfg.endpoint,
+                &coder_engine_cfg.model,
+                crate::llm::LocalEngineManager::MAGNITUDE_WARM_WINDOW_SECS,
+            )
+            .await
+        {
+            hard_sla_secs = MAGNITUDE_COLD_HARD_SLA_SECS;
+            step1_cap_secs = MAGNITUDE_COLD_STEP1_CAP_SECS;
+            hard_deadline =
+                (wo_started_at + Duration::from_secs(hard_sla_secs)).min(max_execution_ceiling);
+        }
+    }
+
     for step in 1..=wo.max_steps {
         let remaining_sla = hard_deadline.saturating_duration_since(Instant::now());
         if remaining_sla.is_zero() {
@@ -1572,10 +3894,15 @@ Rules:
                 }
             }
         }
-        // R2-MAG + Telemetry Fix: Magnitude 36.8 GB MoE cold-loads CUDA weights + first prefill
-        // in ~105-155s on step 1, while warm turns finish in <1-15s.
+        // R2-MAG + Cold-Load Fix: Cold Magnitude Step 1 gets `step1_cap_secs` (360s cold / 150s warm),
+        // while subsequent warm turns get `MAGNITUDE_STEP_CAP_SECS` (140s) so large file writes never
+        // stall out at 95s.
         let step_cap_secs = if is_magnitude_lane {
-            if step == 1 || wo.steps_taken == 0 { MAGNITUDE_STEP1_CAP_SECS } else { 95 }
+            if step == 1 || wo.steps_taken == 0 {
+                step1_cap_secs
+            } else {
+                MAGNITUDE_STEP_CAP_SECS
+            }
         } else {
             85
         };
@@ -1611,19 +3938,17 @@ Rules:
                         || err_s.contains("WDDM VRAM guard"))
                 {
                     if let Some((fb_cfg, fb_model)) =
-                        try_resolve_magnitude_ollama_fallback(&cfg, &engine).await
+                        try_resolve_magnitude_ollama_fallback(&cfg, &engine, Some(max_execution_ceiling)).await
                     {
                         used_magnitude_fallback = true;
                         coder_engine_cfg = fb_cfg;
                         is_magnitude_lane = false;
                         hard_sla_secs = LOCAL_HARD_SLA_SECS;
-                        wo_started_at = Instant::now();
-                        hard_deadline = wo_started_at + Duration::from_secs(hard_sla_secs);
-                        wo.started_at = Some(Utc::now().to_rfc3339());
-                        wo.local_model = fb_model.clone();
-                        wo.local_model_label = None;
-                        let _ = db.update_work_order(&wo);
-                        let _ = db.add_work_order_step(
+                        hard_deadline = (Instant::now() + Duration::from_secs(hard_sla_secs))
+                            .min(max_execution_ceiling);
+                        // Record durable `magnitude_runtime_fallback` step BEFORE updating `wo.local_model`
+                        // so any concurrent DB-reload reaper check always observes the 780s budget!
+                        if let Err(e) = db.add_work_order_step(
                             &wo.id,
                             step,
                             "guard",
@@ -1633,7 +3958,19 @@ Rules:
                             ),
                             &err_s,
                             t0.elapsed().as_millis() as i64,
-                        );
+                        ) {
+                            tracing::warn!(wo_id = %wo.id, error = %e, "Failed persisting durable magnitude_runtime_fallback marker");
+                        }
+                        wo.local_model = fb_model.clone();
+                        wo.local_model_label = Some(format!("Ollama fallback · {fb_model}"));
+                        if let Some(terminal) = persist_work_order_if_owned(
+                            &db,
+                            &wo,
+                            &run_engine,
+                            run_started_at.as_deref(),
+                        )? {
+                            return Ok(terminal);
+                        }
                         append_run_trace_event(
                             &wo.id,
                             json!({
@@ -1688,7 +4025,7 @@ Rules:
                     && !touched_files.is_empty()
                     && {
                         let (missing_all, missing_tests) =
-                            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                            missing_required_files_with_repo(&workspace_dir, Some(&repo), ws_rel_in_git.as_deref(), &wo.files_hint, &touched_files, "");
                         !files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests)
                     };
                 if official_complete || unverified_hint_complete {
@@ -1706,7 +4043,74 @@ Rules:
                     });
                     break;
                 }
-                if !retried_step_timeout && rem_after >= 45 && step < wo.max_steps {
+                // Anti-Cascade Guard: If a cold Magnitude Step 1 already timed out after >= 300s,
+                // dropping the HTTP request caused Magnitude to terminate/stall its worker — blindly
+                // re-hitting Magnitude with <180s left restarts a 220s cold load from 0% and is
+                // guaranteed to fail! Fall back cleanly to Ollama once instead.
+                if !used_magnitude_fallback
+                    && is_magnitude_lane
+                    && step == 1
+                    && wo.steps_taken == 0
+                    && touched_files.is_empty()
+                    && elapsed_step_s >= 300
+                {
+                    if let Some((fb_cfg, fb_model)) =
+                        try_resolve_magnitude_ollama_fallback(&cfg, &engine, Some(max_execution_ceiling)).await
+                    {
+                        used_magnitude_fallback = true;
+                        coder_engine_cfg = fb_cfg;
+                        is_magnitude_lane = false;
+                        hard_sla_secs = LOCAL_HARD_SLA_SECS;
+                        step1_cap_secs = 85;
+                        hard_deadline = (Instant::now() + Duration::from_secs(hard_sla_secs))
+                            .min(max_execution_ceiling);
+                        // Record durable `magnitude_runtime_fallback` step BEFORE updating `wo.local_model`
+                        // so any concurrent DB-reload reaper check always observes the 780s budget!
+                        if let Err(e) = db.add_work_order_step(
+                            &wo.id,
+                            step,
+                            "guard",
+                            Some("magnitude_runtime_fallback"),
+                            &format!(
+                                "Magnitude excedeu {elapsed_step_s}s no cold-load — alternando para fallback Ollama (`{fb_model}`)"
+                            ),
+                            "Cold-load timeout fallback avoids restarting a second 220s Magnitude load.",
+                            t0.elapsed().as_millis() as i64,
+                        ) {
+                            tracing::warn!(wo_id = %wo.id, error = %e, "Failed persisting durable magnitude_runtime_fallback marker");
+                        }
+                        wo.local_model = fb_model.clone();
+                        wo.local_model_label = Some(format!("Ollama fallback · {fb_model}"));
+                        if let Some(terminal) = persist_work_order_if_owned(
+                            &db,
+                            &wo,
+                            &run_engine,
+                            run_started_at.as_deref(),
+                        )? {
+                            return Ok(terminal);
+                        }
+                        append_run_trace_event(
+                            &wo.id,
+                            json!({
+                                "event": "magnitude_fallback",
+                                "ts": Utc::now().to_rfc3339(),
+                                "reason": "cold_step1_timeout",
+                                "elapsed_step_secs": elapsed_step_s,
+                                "fallback_model": fb_model,
+                            }),
+                        );
+                        continue;
+                    }
+                }
+                let suppress_cold_magnitude_retry = is_magnitude_lane
+                    && step == 1
+                    && wo.steps_taken == 0
+                    && elapsed_step_s >= 300;
+                if !suppress_cold_magnitude_retry
+                    && !retried_step_timeout
+                    && rem_after >= 45
+                    && step < wo.max_steps
+                {
                     retried_step_timeout = true;
                     let note = format!(
                         "Passo {step} excedeu {elapsed_step_s}s (ex.: carregamento inicial do modelo) — tentando novamente com {rem_after}s restantes no SLA."
@@ -2032,16 +4436,42 @@ Rules:
             let tc = &resp.tool_calls[idx];
             let tool_t0 = Instant::now();
             let input_preview = truncate(&tc.arguments.to_string(), 240);
-            let (ok, output, official_verify_sha, verify_fail_cat, verify_executed) = if tc.name == "run_verify" {
-                let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
-                let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await else {
-                    let msg = "SLA local atingido aguardando fila de verificação.";
-                    messages.push(json!({"role": "tool", "tool_call_id": tc.id, "content": msg}));
-                    mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
-                    stop_loop = true;
-                    break;
+            let (ok, output, official_verify_sha, verify_fail_cat, verify_executed, verify_was_official) = if tc.name == "run_verify" {
+                // Non-renewable verification completion grace: all verify runs share ONE fixed
+                // `hard_deadline + 20s` ceiling when edits already exist (never re-extending on each call!).
+                let verify_deadline = if !touched_files.is_empty() {
+                    (hard_deadline + Duration::from_secs(20))
+                        .min(max_execution_ceiling + Duration::from_secs(20))
+                } else {
+                    hard_deadline.min(max_execution_ceiling)
                 };
-                let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+                let verify_holds = match acquire_verify_holds_bounded(
+                    &db,
+                    &effective_repo_root,
+                    is_git,
+                    &exec_lease,
+                    verify_deadline,
+                )
+                .await
+                {
+                    Ok(Some(h)) => h,
+                    Ok(None) => {
+                        let msg = "SLA local atingido aguardando fila de verificação.";
+                        messages.push(json!({"role": "tool", "tool_call_id": tc.id, "content": msg}));
+                        mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                        stop_loop = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let msg = format!("Falha ao adquirir lock cross-process de verificação: {e}");
+                        messages.push(json!({"role": "tool", "tool_call_id": tc.id, "content": msg}));
+                        mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                        stop_loop = true;
+                        break;
+                    }
+                };
+                let orig_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+                let req_verify = effective_verify_cmd.as_deref().or(orig_verify);
                 let requested_override = tc
                     .arguments
                     .get("command")
@@ -2053,7 +4483,11 @@ Rules:
                 // outstanding authoritative official verification failure category (e.g. Infrastructure)!
                 let is_official = match (req_verify, requested_override) {
                     (Some(_), None) => true,
-                    (Some(expected), Some(ov)) if ov == expected => true,
+                    (Some(expected), Some(ov))
+                        if ov == expected || orig_verify.map(|o| ov == o).unwrap_or(false) =>
+                    {
+                        true
+                    }
                     _ => false,
                 };
                 if req_verify.is_some() && !is_official {
@@ -2066,13 +4500,14 @@ Rules:
                         None,
                         None,
                         false,
+                        false,
                     )
                 } else if req_verify.is_none() && requested_override.is_none() {
                     // Track 1 fix: calling `run_verify({})` when no verify_cmd is configured must NOT
                     // poison `had_optional_verify_failure`! Auto-finish when all hinted files are already touched.
                     if !touched_files.is_empty() {
                         let (missing_all, missing_tests) =
-                            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                            missing_required_files_with_repo(&workspace_dir, Some(&repo), ws_rel_in_git.as_deref(), &wo.files_hint, &touched_files, "");
                         if !files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests) {
                             finished_summary = Some(format!(
                                 "Edited {} (no verification command configured).",
@@ -2087,16 +4522,88 @@ Rules:
                         None,
                         None,
                         false,
+                        false,
                     )
                 } else {
-                    let pre_sha = if is_official {
-                        wo.worktree_path
-                            .as_deref()
-                            .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
-                            .map(|b| sha256_bytes(&b))
+                    // Codex R17/R18 P1: Check omitted touched files BEFORE spawning ANY verify shell
+                    // (official OR optional!) and SHORT-CIRCUIT immediately if any touched file is
+                    // omitted (e.g. gitignored), so a verify cleanup hook NEVER deletes the omitted
+                    // file and allows a subsequent retry to certify a broken partial patch!
+                    let (pre_sha, pre_block_msg) = if let Some(wt_str) = wo.worktree_path.as_deref() {
+                        match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                            Ok(pre_bytes) => {
+                                match worktree_omitted_touched_files(
+                                    Path::new(wt_str),
+                                    &workspace_dir,
+                                    &touched_files,
+                                    &pre_bytes,
+                                ) {
+                                    Ok(omitted) if !omitted.is_empty() => (
+                                        None,
+                                        Some(format!(
+                                            "Patch incompleto rejeitado antes da verificação: arquivo(s) criado(s)/editado(s) na worktree omitido(s) do diff (ex: ignorado por .gitignore): {}. Corrija o `.gitignore` ou mova o arquivo antes de verificar novamente.",
+                                            omitted.join(", ")
+                                        )),
+                                    ),
+                                    Err(e) => (
+                                        None,
+                                        Some(format!(
+                                            "Falha ao validar completude pré-verificação do patch na worktree: {e}"
+                                        )),
+                                    ),
+                                    Ok(_) => (
+                                        if is_official { Some(sha256_bytes(&pre_bytes)) } else { None },
+                                        None,
+                                    ),
+                                }
+                            }
+                            Err(e) => (
+                                None,
+                                Some(format!(
+                                    "Falha ao capturar snapshot pré-verificação da worktree: {e}"
+                                )),
+                            ),
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
+                    // Codex R33 P2 #7: Revalidate official worktree `--path` mapping right after
+                    // acquiring `_vguard` (identical to `final_verify` and `execute_peer_work_order`)
+                    // so inline `run_verify` can NEVER execute a post-edit symlink redirect!
+                    let (revalidated_inline_vcmd, pre_block_msg) = match (
+                        pre_block_msg,
+                        is_official,
+                        wo.worktree_path.as_deref(),
+                        orig_verify,
+                    ) {
+                        (Some(existing), _, _, _) => (req_verify.map(str::to_string), Some(existing)),
+                        (None, true, Some(wt_str), Some(raw_orig)) => match revalidate_worktree_verify_cmd(
+                            raw_orig,
+                            &repo,
+                            &workspace_dir,
+                            git_root.as_deref(),
+                            Some(Path::new(wt_str)),
+                        ) {
+                            Ok(fresh_vc) => (Some(fresh_vc), None),
+                            Err(e) => (
+                                None,
+                                Some(format!(
+                                    "Verificação oficial bloqueada pós-edição (fail-closed): destino `--path` inválido/escapou para o checkout principal: {e}"
+                                )),
+                            ),
+                        },
+                        (None, _, _, _) => (req_verify.map(str::to_string), None),
+                    };
+                    if let Some(block_msg) = pre_block_msg {
+                        (
+                            false,
+                            block_msg,
+                            None,
+                            Some(WorkOrderFailureCategory::Infrastructure),
+                            true,
+                            is_official,
+                        )
+                    } else {
                     // H15-02: Capture pre-verification digest for in-place mode as well so mid-verify mutation is caught!
                     let pre_in_place = if is_official && wo.worktree_path.is_none() {
                         compute_touched_files_digest(&workspace_dir, &touched_files)
@@ -2105,14 +4612,32 @@ Rules:
                     };
                     let ws = workspace_dir.clone();
                     let rr = effective_repo_root.clone();
-                    let targs = tc.arguments.clone();
-                    let vcmd = wo.verify_cmd.clone();
-                    let dl = hard_deadline;
-                    // H16-01 + M19-03: Pass the single absolute `hard_deadline: Instant` AND preserve
-                    // typed `ShellRunOutcome` so timeout / spawn / JoinError / TOCTOU failures retain
-                    // `Infrastructure` provenance through finalization instead of penalizing AIMD!
+                    let mut targs = tc.arguments.clone();
+                    // If the worker echoed the original pre-rewrite `wo.verify_cmd` into `command`,
+                    // clear `command` so `execute_run_verify_typed` runs `effective_verify_cmd` cleanly!
+                    if is_official && requested_override.is_some() {
+                        if let Some(obj) = targs.as_object_mut() {
+                            obj.remove("command");
+                        }
+                    }
+                    let vcmd = revalidated_inline_vcmd;
+                    let dl = verify_deadline;
+                    // H16-01 + M19-03 + Codex R33 P1 #5 + R34 P1 #3 & P2 #9 + R35 P2 #10:
+                    // Share ALL verification holds (work-order lease + in-process gate + cross-process
+                    // global & checkout verify leases) with `spawn_blocking` AND the unbounded reaper!
+                    let hold_for_blocking = verify_holds.clone();
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let _cancel_guard = CancelSignalGuard(Arc::clone(&cancel_flag));
                     let shell_res = tokio::task::spawn_blocking(move || {
-                        execute_run_verify_typed(&ws, &rr, &targs, vcmd.as_deref(), dl)
+                        execute_run_verify_typed_cancellable(
+                            &ws,
+                            &rr,
+                            &targs,
+                            vcmd.as_deref(),
+                            dl,
+                            Some(cancel_flag),
+                            Some(hold_for_blocking),
+                        )
                     })
                     .await
                     .unwrap_or_else(|e| ShellRunOutcome {
@@ -2134,7 +4659,7 @@ Rules:
                     } else if !v_ok && !v_infra_fail {
                         if let Some(err_ctx) = extract_verify_error_context_snippet(
                             &workspace_dir,
-                            Some(&effective_repo_root),
+                            Some(&repo),
                             &v_out,
                             &wo.files_hint,
                         ) {
@@ -2158,8 +4683,33 @@ Rules:
                                         v_out = format!(
                                             "TOCTOU rejeitado: a worktree mudou durante a verificação (pre != post).\n{v_out}"
                                         );
-                                    } else if !post_bytes.is_empty() {
-                                        certified_sha = Some(post_sha);
+                                    } else {
+                                        match worktree_omitted_touched_files(
+                                            Path::new(wt_str),
+                                            &workspace_dir,
+                                            &touched_files,
+                                            &post_bytes,
+                                        ) {
+                                            Ok(omitted) if !omitted.is_empty() => {
+                                                v_ok = false;
+                                                v_infra_fail = true;
+                                                v_out = format!(
+                                                    "Patch incompleto rejeitado: arquivo(s) criado(s)/editado(s) na worktree omitido(s) do diff (ex: ignorado por .gitignore): {}.\n{v_out}",
+                                                    omitted.join(", ")
+                                                );
+                                            }
+                                            Err(e) => {
+                                                v_ok = false;
+                                                v_infra_fail = true;
+                                                v_out = format!(
+                                                    "Falha ao validar completude do patch na worktree: {e}\n{v_out}"
+                                                );
+                                            }
+                                            Ok(_) if !post_bytes.is_empty() => {
+                                                certified_sha = Some(post_sha);
+                                            }
+                                            Ok(_) => {}
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -2194,17 +4744,19 @@ Rules:
                         if is_official { certified_sha } else { None },
                         fail_cat,
                         !invented_missing_bin,
+                        is_official,
                     )
+                    }
                 }
             } else {
                 let (t_ok, t_out) = execute_worker_tool(
                     &workspace_dir,
-                    &effective_repo_root,
+                    &repo,
                     &tc.name,
                     &tc.arguments,
                     wo.verify_cmd.as_deref(),
                 );
-                (t_ok, t_out, None, None, false)
+                (t_ok, t_out, None, None, false, false)
             };
 
             if !ok && tc.name != "run_verify" {
@@ -2220,11 +4772,16 @@ Rules:
                 last_verified_patch_sha = None;
                 in_place_verify_digest = None;
                 if let Some(p) = tc.arguments.get("path").and_then(|v| v.as_str()) {
-                    #[cfg(windows)]
-                    let clean = p.trim().replace('\\', "/");
-                    #[cfg(not(windows))]
-                    let clean = p.trim().to_string();
-                    if !clean.is_empty() {
+                    let canon_ws = std::fs::canonicalize(&workspace_dir)
+                        .unwrap_or_else(|_| workspace_dir.clone());
+                    let rel_norm = strip_allowed_abs_prefix(
+                        p.trim(),
+                        &workspace_dir,
+                        &canon_ws,
+                        Some(&repo),
+                    );
+                    let clean = collapse_rel_path_components(&rel_norm);
+                    if !clean.is_empty() && clean != ".." && !clean.starts_with("../") {
                         touched_files.insert(clean);
                     }
                 }
@@ -2276,19 +4833,7 @@ Rules:
                 }
             }
             if tc.name == "run_verify" && verify_executed {
-                let req_verify = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
-                let requested_override = tc
-                    .arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty());
-                let is_official = match (req_verify, requested_override) {
-                    (Some(_), None) => true,
-                    (Some(expected), Some(ov)) if ov == expected => true,
-                    _ => false,
-                };
-                if is_official {
+                if verify_was_official {
                     official_verify_gen = Some(edit_gen);
                     optional_verify_gen = None;
                     last_verify_passed = Some(ok);
@@ -2311,7 +4856,7 @@ Rules:
                     // Cycle 15: Auto-finish immediately when official verification PASSES and all hinted files are touched!
                     if ok && !touched_files.is_empty() {
                         let (missing_all, missing_tests) =
-                            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                            missing_required_files_with_repo(&workspace_dir, Some(&repo), ws_rel_in_git.as_deref(), &wo.files_hint, &touched_files, "");
                         if !files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests) {
                             finished_summary = Some(format!(
                                 "Edited {} and passed official verification.",
@@ -2345,7 +4890,7 @@ Rules:
             }
             if tc.name == "finish" {
                 let (missing_all, missing_tests) =
-                    missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, "");
+                    missing_required_files_with_repo(&workspace_dir, Some(&repo), ws_rel_in_git.as_deref(), &wo.files_hint, &touched_files, "");
                 // M15-05: Use ONE unified completeness predicate across mid-loop and final gates!
                 let incomplete_on_finish =
                     files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests);
@@ -2488,7 +5033,17 @@ Rules:
             }));
         }
 
-        db.update_work_order(&wo)?;
+        // Codex R27 P2 #3: Skip intermediate persistence if the in-memory order already entered a
+        // terminal state inside the tool loop (e.g., `run_verify` lock timeout) so the normal
+        // finalization path persists it ONCE with `finished_at`, `duration_ms`, diff stats,
+        // adaptive accounting, and auto-escalation!
+        if matches!(wo.status.as_str(), "queued" | "running") {
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+            {
+                return Ok(terminal);
+            }
+        }
         emit(
             &tx,
             "work_order_step",
@@ -2541,12 +5096,19 @@ Rules:
     }
 
     // Final verification gate if verify_cmd exists and edits happened since last official run
-    // H15-01 + H15-02: Bound BOTH the lock wait and verify execution by `hard_deadline`, and certify pre==post in BOTH worktree & in-place modes!
+    // H15-01 + H15-02: Bound BOTH the lock wait and verify execution, granting a 20s completion
+    // grace window when edits are already written, and certify pre==post in BOTH worktree & in-place modes!
     if wo.error.is_none() {
-        if let Some(vcmd) = wo.verify_cmd.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(vcmd_initial) = effective_verify_cmd.as_deref().filter(|s| !s.is_empty()) {
             let edited_since_official = edit_gen > 0 && official_verify_gen != Some(edit_gen);
             if last_verify_passed.is_none() || edited_since_official {
-                let rem_lock = hard_deadline.saturating_duration_since(Instant::now());
+                let final_verify_deadline = if !touched_files.is_empty() {
+                    (hard_deadline + Duration::from_secs(20))
+                        .min(max_execution_ceiling + Duration::from_secs(20))
+                } else {
+                    hard_deadline.min(max_execution_ceiling)
+                };
+                let rem_lock = final_verify_deadline.saturating_duration_since(Instant::now());
                 if rem_lock.is_zero() {
                     let msg = "SLA local atingido antes da verificação final.".to_string();
                     last_verify_passed = Some(false);
@@ -2554,35 +5116,113 @@ Rules:
                     last_verified_patch_sha = None;
                     in_place_verify_digest = None;
                     mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
-                } else if let Ok(_vguard) = tokio::time::timeout(rem_lock, verify_gate().lock()).await {
-                    let pre_sha = wo
-                        .worktree_path
-                        .as_deref()
-                        .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
-                        .map(|b| sha256_bytes(&b));
-                    let pre_in_place = if wo.worktree_path.is_none() {
+                } else if let Ok(Some(verify_holds)) = acquire_verify_holds_bounded(
+                    &db,
+                    &effective_repo_root,
+                    is_git,
+                    &exec_lease,
+                    final_verify_deadline,
+                )
+                .await
+                {
+                    // Codex R32 P2 #9 + R34 P2 #8 + R35 P2 #10: Revalidate worktree `--path` mapping
+                    // STRICTLY INSIDE the acquired in-process + cross-process verification gates!
+                    let (vcmd_revalidated, revalidate_block_msg) = match (
+                        wo.worktree_path.as_deref(),
+                        wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(wt_str), Some(raw_orig)) => match revalidate_worktree_verify_cmd(
+                            raw_orig,
+                            &repo,
+                            &workspace_dir,
+                            git_root.as_deref(),
+                            Some(Path::new(wt_str)),
+                        ) {
+                            Ok(v) => (v, None),
+                            Err(e) => (
+                                String::new(),
+                                Some(format!(
+                                    "Verificação oficial bloqueada pós-edição (fail-closed): destino `--path` inválido/escapou para o checkout principal: {e}"
+                                )),
+                            ),
+                        },
+                        _ => (vcmd_initial.to_string(), None),
+                    };
+                    let (pre_sha, pre_block_msg) = if let Some(msg) = revalidate_block_msg {
+                        (None, Some(msg))
+                    } else if let Some(wt_str) = wo.worktree_path.as_deref() {
+                        match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                            Ok(pre_bytes) => {
+                                match worktree_omitted_touched_files(
+                                    Path::new(wt_str),
+                                    &workspace_dir,
+                                    &touched_files,
+                                    &pre_bytes,
+                                ) {
+                                    Ok(omitted) if !omitted.is_empty() => (
+                                        None,
+                                        Some(format!(
+                                            "Patch incompleto rejeitado antes da verificação final: arquivo(s) criado(s)/editado(s) na worktree omitido(s) do diff (ex: ignorado por .gitignore): {}.",
+                                            omitted.join(", ")
+                                        )),
+                                    ),
+                                    Err(e) => (
+                                        None,
+                                        Some(format!(
+                                            "Falha ao validar completude pré-verificação do patch na worktree: {e}"
+                                        )),
+                                    ),
+                                    Ok(_) => (Some(sha256_bytes(&pre_bytes)), None),
+                                }
+                            }
+                            Err(e) => (
+                                None,
+                                Some(format!(
+                                    "Falha ao capturar snapshot pré-verificação da worktree: {e}"
+                                )),
+                            ),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let pre_in_place = if pre_block_msg.is_none() && wo.worktree_path.is_none() {
                         compute_touched_files_digest(&workspace_dir, &touched_files)
                     } else {
                         None
                     };
                     let vt0 = Instant::now();
-                    let ws_f = workspace_dir.clone();
-                    let rr_f = effective_repo_root.clone();
-                    let vcmd_owned = vcmd.to_string();
-                    let dl_f = hard_deadline;
-                    let shell_res = tokio::task::spawn_blocking(move || {
-                        run_shell_in_dir_with_deadline_typed(&ws_f, Some(&rr_f), &vcmd_owned, dl_f)
-                    })
-                    .await
-                    .unwrap_or_else(|e| ShellRunOutcome {
-                        ok: false,
-                        output: format!("final verify join error: {e}"),
-                        timed_out: false,
-                        infra_error: true,
-                    });
-                    let mut ok = shell_res.ok;
-                    let mut out = shell_res.output;
-                    let mut verify_infra_fail = shell_res.timed_out || shell_res.infra_error;
+                    let (mut ok, mut out, mut verify_infra_fail) = if let Some(block_msg) = pre_block_msg {
+                        (false, block_msg, true)
+                    } else {
+                        let ws_f = workspace_dir.clone();
+                        let rr_f = effective_repo_root.clone();
+                        let vcmd_owned = vcmd_revalidated.clone();
+                        let dl_f = final_verify_deadline;
+                        // Codex R33 P1 #5 + R34 P1 #3 & P2 #9 + R35 P2 #10: Keep ALL verification
+                        // holds (work-order lease + in-process gate + cross-process verify leases)
+                        // held until the complete verification process tree is confirmed dead!
+                        let hold_for_blocking = verify_holds.clone();
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        let _cancel_guard = CancelSignalGuard(Arc::clone(&cancel_flag));
+                        let shell_res = tokio::task::spawn_blocking(move || {
+                            run_shell_in_dir_with_deadline_cancellable(
+                                &ws_f,
+                                Some(&rr_f),
+                                &vcmd_owned,
+                                dl_f,
+                                Some(cancel_flag),
+                                Some(hold_for_blocking),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| ShellRunOutcome {
+                            ok: false,
+                            output: format!("final verify join error: {e}"),
+                            timed_out: false,
+                            infra_error: true,
+                        });
+                        (shell_res.ok, shell_res.output, shell_res.timed_out || shell_res.infra_error)
+                    };
                     let mut certified_sha: Option<String> = None;
                     let mut certified_in_place: Option<String> = None;
                     if ok {
@@ -2596,8 +5236,33 @@ Rules:
                                         out = format!(
                                             "TOCTOU rejeitado: a worktree mudou durante a verificação final (pre != post).\n{out}"
                                         );
-                                    } else if !post_bytes.is_empty() {
-                                        certified_sha = Some(post_sha);
+                                    } else {
+                                        match worktree_omitted_touched_files(
+                                            Path::new(wt_str),
+                                            &workspace_dir,
+                                            &touched_files,
+                                            &post_bytes,
+                                        ) {
+                                            Ok(omitted) if !omitted.is_empty() => {
+                                                ok = false;
+                                                verify_infra_fail = true;
+                                                out = format!(
+                                                    "Patch incompleto rejeitado: arquivo(s) criado(s)/editado(s) na worktree omitido(s) do diff (ex: ignorado por .gitignore): {}.\n{out}",
+                                                    omitted.join(", ")
+                                                );
+                                            }
+                                            Err(e) => {
+                                                ok = false;
+                                                verify_infra_fail = true;
+                                                out = format!(
+                                                    "Falha ao validar completude do patch na worktree: {e}\n{out}"
+                                                );
+                                            }
+                                            Ok(_) if !post_bytes.is_empty() => {
+                                                certified_sha = Some(post_sha);
+                                            }
+                                            Ok(_) => {}
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -2627,12 +5292,17 @@ Rules:
                     last_verified_patch_sha = if ok { certified_sha } else { None };
                     in_place_verify_digest = if ok { certified_in_place } else { None };
                     let verify_ms = vt0.elapsed().as_millis() as i64;
+                    let vcmd_label = if vcmd_revalidated.is_empty() {
+                        vcmd_initial
+                    } else {
+                        vcmd_revalidated.as_str()
+                    };
                     let _ = db.add_work_order_step(
                         &wo.id,
                         wo.steps_taken + 1,
                         "verifier",
                         Some("final_verify"),
-                        vcmd,
+                        vcmd_label,
                         &truncate(&out, 800),
                         verify_ms,
                     );
@@ -2642,7 +5312,7 @@ Rules:
                             "event": "verify",
                             "ts": Utc::now().to_rfc3339(),
                             "step": wo.steps_taken + 1,
-                            "cmd": vcmd,
+                            "cmd": vcmd_label,
                             "passed": ok,
                             "duration_ms": verify_ms,
                             "output": truncate(&out, 1200),
@@ -2709,12 +5379,16 @@ Rules:
         wo.steps_taken.max(1) * (cfg.routing.estimated_frontier_tokens_per_step as i64);
     let est_workload_tokens = step_savings + (wo.local_tokens_in + wo.local_tokens_out) / 2;
 
+    // Single shared 20s budget across BOTH the fast JS gate AND auto-syntax verification!
+    let shared_auto_verify_deadline = Instant::now() + Duration::from_secs(20);
+
+    let mut auto_gate_indeterminate = false;
     if wo.error.is_none() {
         let diff_str = wo.git_diff.as_deref().unwrap_or("");
         let diff_empty = diff_str.trim().is_empty();
         let expected_edits = !wo.files_hint.is_empty();
         let (missing_all, missing_tests) =
-            missing_required_files(&workspace_dir, &wo.files_hint, &touched_files, diff_str);
+            missing_required_files_with_repo(&workspace_dir, Some(&repo), ws_rel_in_git.as_deref(), &wo.files_hint, &touched_files, diff_str);
         // M15-05: Identical completeness predicate to the mid-loop finish gate!
         let severe_incomplete =
             files_hint_is_incomplete(&wo.files_hint, &missing_all, &missing_tests);
@@ -2728,11 +5402,10 @@ Rules:
                 "Worker local encerrou sem alterar nenhum arquivo (git_diff vazio).".to_string(),
             );
             wo.summary = finished_summary.or_else(|| wo.error.clone());
-            // Clean up untouched temporary worktree so ~/.equinox/worktrees never accumulates empty branches
-            if let Some(wt_str) = wo.worktree_path.take() {
-                cleanup_git_worktree(git_root.as_deref().unwrap_or(&repo), Path::new(&wt_str), wo.branch_name.as_deref());
-                wo.branch_name = None;
-            }
+            // Codex R52 P1 #2 & P2 #4/#5: Keep failed empty-diff worktrees preserved intact (NEVER
+            // blindly auto-delete on empty failure!) so auto-escalation receives the isolated
+            // worktree cleanly, external/ignored files or detached commit+revert history are never
+            // lost, and SQLite/disk never diverge!
         } else if severe_incomplete {
             wo.status = "failed".to_string();
             wo.failure_category.get_or_insert(
@@ -2750,27 +5423,80 @@ Rules:
                 finished_summary.unwrap_or_default()
             ));
         } else {
-            // Fast 35ms auto syntax gate for plain JS/MJS/CJS files when caller omitted verify_cmd
-            if wo.verify_passed.is_none() && crate::arena_verifier::node_available() {
-                for tf in &touched_files {
-                    let low = tf.to_ascii_lowercase();
-                    if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") {
-                        let abs = workspace_dir.join(tf);
-                        if abs.is_file() {
-                            if let Ok(out) = Command::new("node")
-                                .args(["--check", &abs.to_string_lossy()])
-                                .output()
-                            {
-                                if !out.status.success() {
-                                    let err_txt = String::from_utf8_lossy(&out.stderr);
-                                    wo.verify_passed = Some(false);
-                                    wo.verify_output = Some(format!(
-                                        "Auto syntax gate (`node --check {tf}`) falhou:\n{}",
-                                        err_txt.chars().take(400).collect::<String>()
-                                    ));
-                                    break;
+            // Fast bounded auto syntax gate for plain JS/MJS/CJS files when caller omitted verify_cmd
+            // (shares `shared_auto_verify_deadline` with `run_auto_syntax_verify_with_deadline` below!).
+            // Codex R35 P2 #9 & #10: Acquire cross-process verification holds AND run inside supervised
+            // `spawn_blocking` with `CancelSignalGuard` so auto syntax checks enforce the EXACT same
+            // process-tree containment, descendant termination, and lease retention as official verify!
+            if wo.verify_passed.is_none() {
+                let js_files: Vec<(String, PathBuf)> = touched_files
+                    .iter()
+                    .filter_map(|tf| {
+                        let low = tf.to_ascii_lowercase();
+                        if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") {
+                            let abs = workspace_dir.join(tf);
+                            abs.is_file().then(|| (tf.clone(), abs))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !js_files.is_empty() {
+                    match acquire_verify_holds_bounded(
+                        &db,
+                        &effective_repo_root,
+                        is_git,
+                        &exec_lease,
+                        shared_auto_verify_deadline,
+                    )
+                    .await
+                    {
+                        Ok(Some(verify_holds)) => {
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let _cancel_guard = CancelSignalGuard(Arc::clone(&cancel_flag));
+                            let hold_b = verify_holds.clone();
+                            let dl_b = shared_auto_verify_deadline;
+                            let gate_res = tokio::task::spawn_blocking(move || {
+                                for (tf, abs) in js_files {
+                                    if Instant::now() >= dl_b {
+                                        return (None, true);
+                                    }
+                                    match run_cmd_with_deadline_supervised(
+                                        "node",
+                                        &["--check", &abs.to_string_lossy()],
+                                        dl_b,
+                                        Some(Arc::clone(&cancel_flag)),
+                                        Some(hold_b.clone()),
+                                    ) {
+                                        AutoCmdOutcome::Completed(false, err_txt) => {
+                                            return (
+                                                Some(format!(
+                                                    "Auto syntax gate (`node --check {tf}`) falhou:\n{}",
+                                                    err_txt.chars().take(400).collect::<String>()
+                                                )),
+                                                false,
+                                            );
+                                        }
+                                        AutoCmdOutcome::Completed(true, _) => {}
+                                        AutoCmdOutcome::NotFound
+                                        | AutoCmdOutcome::TimedOutOrIncomplete => {
+                                            return (None, true);
+                                        }
+                                    }
                                 }
+                                (None, false)
+                            })
+                            .await
+                            .unwrap_or((None, true));
+                            if let Some(fail_msg) = gate_res.0 {
+                                wo.verify_passed = Some(false);
+                                wo.verify_output = Some(fail_msg);
+                            } else if gate_res.1 {
+                                auto_gate_indeterminate = true;
                             }
+                        }
+                        _ => {
+                            auto_gate_indeterminate = true;
                         }
                     }
                 }
@@ -2810,20 +5536,58 @@ Rules:
             .unwrap_or(true)
         && wo.verify_passed.is_none()
         && !had_optional_verify_failure
+        && !auto_gate_indeterminate
         && !touched_files.is_empty();
     if auto_syntax_ran {
-        let pre_wt_sha = wo
-            .worktree_path
-            .as_deref()
-            .and_then(|wt| capture_full_worktree_diff_bytes(Path::new(wt)).ok())
-            .filter(|b| !b.is_empty())
-            .map(|b| sha256_bytes(&b));
+        if let Ok(Some(verify_holds)) = acquire_verify_holds_bounded(
+            &db,
+            &effective_repo_root,
+            is_git,
+            &exec_lease,
+            shared_auto_verify_deadline,
+        )
+        .await
+        {
+        let (pre_wt_sha, pre_auto_omitted_res) = if let Some(wt_str) = wo.worktree_path.as_deref() {
+            match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                Ok(b) if !b.is_empty() => {
+                    let omitted = worktree_omitted_touched_files(
+                        Path::new(wt_str),
+                        &workspace_dir,
+                        &touched_files,
+                        &b,
+                    );
+                    (Some(sha256_bytes(&b)), Some(omitted))
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let pre_inplace_sha = if wo.worktree_path.is_none() {
             compute_touched_files_digest(&workspace_dir, &touched_files)
         } else {
             None
         };
-        if let Some((syn_ok, syn_msg)) = run_auto_syntax_verify(&workspace_dir, &touched_files) {
+        let ws_auto = workspace_dir.clone();
+        let tf_auto = touched_files.clone();
+        let dl_auto = shared_auto_verify_deadline;
+        let hold_auto = verify_holds.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelSignalGuard(Arc::clone(&cancel_flag));
+        let auto_syn_res = tokio::task::spawn_blocking(move || {
+            run_auto_syntax_verify_supervised(
+                &ws_auto,
+                &tf_auto,
+                dl_auto,
+                Some(cancel_flag),
+                Some(hold_auto),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((syn_ok, syn_msg)) = auto_syn_res {
             if syn_ok {
                 wo.verify_passed = Some(true);
                 wo.verify_output = Some(syn_msg);
@@ -2848,8 +5612,15 @@ Rules:
                                 raw.to_string()
                             }
                         };
-                        let rel_prefix = workspace_dir
-                            .strip_prefix(wt_path)
+                        // Codex R9 P2: Canonicalize BOTH `workspace_dir` and `wt_path` before
+                        // `strip_prefix` so Windows `\\?\D:\...` vs `D:\...` never drops the
+                        // nested workspace prefix (e.g. `game/`) during auto-verify certification!
+                        let canon_ws_cert = std::fs::canonicalize(&workspace_dir)
+                            .unwrap_or_else(|_| workspace_dir.clone());
+                        let canon_wt_cert = std::fs::canonicalize(wt_path)
+                            .unwrap_or_else(|_| wt_path.to_path_buf());
+                        let rel_prefix = canon_ws_cert
+                            .strip_prefix(&canon_wt_cert)
                             .ok()
                             .map(|p| {
                                 norm_path(&p.to_string_lossy())
@@ -2860,13 +5631,14 @@ Rules:
                         let norm_touched: HashSet<String> = touched_files
                             .iter()
                             .map(|p| {
-                                let cleaned = norm_path(p).trim_start_matches("./").to_string();
-                                match rel_prefix.as_deref() {
-                                    Some(pref) if !cleaned.starts_with(&format!("{pref}/")) => {
-                                        format!("{pref}/{cleaned}")
-                                    }
-                                    _ => cleaned,
-                                }
+                                let cleaned = collapse_rel_path_components(p);
+                                let joined = match rel_prefix.as_deref() {
+                                    Some(pref) => collapse_rel_path_components(&format!("{pref}/{cleaned}")),
+                                    None => cleaned,
+                                };
+                                // Codex R18 P2: Match Windows NTFS case-insensitively while keeping
+                                // Unix POSIX matching strictly case-sensitive!
+                                norm_completeness_path(&joined)
                             })
                             .collect();
                         post_bytes_opt.as_deref().is_some_and(|bytes| {
@@ -2908,7 +5680,7 @@ Rules:
                                         return false;
                                     }
                                     saw_any = true;
-                                    if !norm_touched.contains(p_left) {
+                                    if !norm_touched.contains(&norm_completeness_path(p_left)) {
                                         return false;
                                     }
                                 }
@@ -2916,7 +5688,24 @@ Rules:
                             saw_any
                         })
                     };
-                    if pre_wt_sha.is_some() && pre_wt_sha == post_wt_sha && all_paths_in_scope {
+                    let omitted_check = match pre_auto_omitted_res {
+                        Some(Ok(omitted)) if !omitted.is_empty() => Some(Ok(omitted)),
+                        Some(Err(e)) => Some(Err(e)),
+                        _ => post_bytes_opt.as_deref().map(|bytes| {
+                            worktree_omitted_touched_files(
+                                Path::new(wt_str),
+                                &workspace_dir,
+                                &touched_files,
+                                bytes,
+                            )
+                        }),
+                    };
+                    let no_omitted_touched = matches!(omitted_check, Some(Ok(ref omitted)) if omitted.is_empty());
+                    if pre_wt_sha.is_some()
+                        && pre_wt_sha == post_wt_sha
+                        && all_paths_in_scope
+                        && no_omitted_touched
+                    {
                         if let Some(ref bytes) = post_bytes_opt {
                             let full_txt = String::from_utf8_lossy(bytes);
                             let preview = if full_txt.chars().count() > 32_000 {
@@ -2930,6 +5719,27 @@ Rules:
                             wo.git_diff = Some(preview);
                         }
                         last_verified_patch_sha = post_wt_sha;
+                    } else if let Some(Ok(omitted)) = omitted_check {
+                        if !omitted.is_empty() {
+                            wo.verify_passed = Some(false);
+                            wo.verified_patch_sha256 = None;
+                            mark_work_order_failed(
+                                &mut wo,
+                                WorkOrderFailureCategory::Infrastructure,
+                                format!(
+                                    "Patch incompleto rejeitado: arquivo(s) criado(s)/editado(s) na worktree omitido(s) do diff (ex: ignorado por .gitignore): {}.",
+                                    omitted.join(", ")
+                                ),
+                            );
+                        }
+                    } else if let Some(Err(e)) = omitted_check {
+                        wo.verify_passed = Some(false);
+                        wo.verified_patch_sha256 = None;
+                        mark_work_order_failed(
+                            &mut wo,
+                            WorkOrderFailureCategory::Infrastructure,
+                            format!("Falha ao validar completude do patch na worktree: {e}"),
+                        );
                     }
                 } else {
                     let post_inplace_sha =
@@ -2946,6 +5756,7 @@ Rules:
                 wo.error = Some(syn_msg);
             }
         }
+        }
     }
 
     // H15-02: Confirm final live state STILL matches the exact pre==post SHA-256 captured DURING verification
@@ -2954,7 +5765,39 @@ Rules:
         if let Some(ref wt_str) = wo.worktree_path {
             match (last_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
                 (Some(certified), Ok(live_bytes)) if !live_bytes.is_empty() && sha256_bytes(&live_bytes) == certified => {
-                    wo.verified_patch_sha256 = Some(certified.to_string());
+                    if diff_bytes_contains_gitlink_or_submodule(&live_bytes) {
+                        wo.status = "failed".to_string();
+                        wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
+                        wo.verify_passed = Some(false);
+                        wo.verified_patch_sha256 = None;
+                        wo.error = Some(
+                            "Recusado: o patch contém alteração de submódulo/gitlink (`160000` / Subproject commit), que `git apply` omitiria silenciosamente."
+                                .to_string(),
+                        );
+                    } else {
+                        match persist_worktree_cert_state(Path::new(wt_str), certified) {
+                            Ok(WorktreeCertStateOutcome::Fingerprinted(_)) => {
+                                wo.verified_patch_sha256 = Some(certified.to_string());
+                            }
+                            Ok(WorktreeCertStateOutcome::PreserveWorktreeRequired(reason)) => {
+                                tracing::info!(
+                                    work_order_id = %wo.id,
+                                    reason = %reason,
+                                    "Patch certificado com sucesso; worktree será preservada no Apply por conter submódulo/flag especial"
+                                );
+                                wo.verified_patch_sha256 = Some(certified.to_string());
+                            }
+                            Err(e) => {
+                                wo.status = "failed".to_string();
+                                wo.failure_category = Some(WorkOrderFailureCategory::Infrastructure);
+                                wo.verify_passed = Some(false);
+                                wo.verified_patch_sha256 = None;
+                                wo.error = Some(format!(
+                                    "Falha ao persistir fingerprint de certificação da worktree ({e}) — re-verifique antes de aplicar."
+                                ));
+                            }
+                        }
+                    }
                 }
                 (Some(_), Ok(_)) => {
                     wo.status = "failed".to_string();
@@ -3070,16 +5913,46 @@ Rules:
             "error": wo.error,
         }),
     );
-    db.update_work_order(&wo)?;
+    // Codex R26 P1 #1 + R30 P1 #4: Atomic ownership-conditioned SQLite UPDATE
+    // (`WHERE status IN ('queued','running') AND assigned_engine = ? AND started_at IS ?`)
+    // guarantees a late/stale worker can NEVER clobber a concurrent cancel, reaper, or escalated run!
+    if let Some(terminal) =
+        persist_work_order_if_owned(&db, &wo, &run_engine, run_started_at.as_deref())?
+    {
+        tracing::warn!(
+            wo_id = %wo.id,
+            db_status = %terminal.status,
+            "WorkOrder ownership lost or already terminal in SQLite — preserving authoritative record"
+        );
+        return Ok(terminal);
+    }
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
+    // Codex R29 P2 #7 + P1 #4 + R31 P1 #2: Release BOTH the local GPU queue slot AND the
+    // cross-process execution lease IMMEDIATELY after local execution reaches its persisted
+    // terminal state so queued local jobs can run AND `escalate_work_order` cleanly acquires its own lease!
+    drop(queue_guard);
+    drop(exec_lease);
 
     // Auto-escalate if configured and local execution failed
-    // M21-06: On escalation failure, reload the authoritative persisted WorkOrder from SQLite
-    // (which holds the updated escalation failure category, error, and timestamps) so callers,
-    // MCP `wait=true`, handoffs, events, and notifications NEVER return stale pre-escalation state!
+    // M21-06 + Codex R32 P2 #6: Pass the exact failed local execution's `(status, engine, started_at)`
+    // into auto-escalation so if another process already escalated the order during the lease handoff,
+    // auto-escalation returns the authoritative row instead of triggering a duplicate paid escalation!
     if wo.status == "failed" && cfg.routing.auto_escalate_on_fail {
         if let Some(target) = wo.escalate_to.clone() {
-            match escalate_work_order(&db, &cfg, &tx, &wo.id, &target).await {
+            match escalate_work_order_inner(
+                &db,
+                &cfg,
+                &tx,
+                &wo.id,
+                &target,
+                Some((
+                    wo.status.as_str(),
+                    run_engine.as_str(),
+                    run_started_at.as_deref(),
+                )),
+            )
+            .await
+            {
                 Ok(esc) => return Ok(esc),
                 Err(esc_err) => {
                     if let Ok(Some(reloaded)) = db.get_work_order(&wo.id) {
@@ -3099,16 +5972,36 @@ Rules:
     // Record handoff into Shared Brain + Transit Event
     // M22-01: Always surface authoritative failure error ahead of any stale prior summary!
     let outcome_text = authoritative_work_order_outcome(&wo);
+    let mode_summary = if wo.use_worktree {
+        match (wo.worktree_path.as_deref(), wo.branch_name.as_deref()) {
+            (Some(_), Some(br)) if !br.trim().is_empty() => {
+                format!("isolated worktree (branch `{br}`)")
+            }
+            (Some(_), _) => "isolated worktree (detached)".to_string(),
+            (None, Some(br)) if !br.trim().is_empty() => {
+                format!("isolated worktree missing/uncreated (branch `{br}`)")
+            }
+            (None, _) => "isolated worktree missing/uncreated".to_string(),
+        }
+    } else {
+        "in-place".to_string()
+    };
+    let apply_hint = if is_worktree_apply_eligible(&wo) {
+        " [pending equinox_apply_work_order]"
+    } else {
+        ""
+    };
     let _ = db.insert_memory(NewMemory {
         kind: "handoff".into(),
         scope: scope.to_string(),
         title: format!("Work Order {}: {}", wo.status, wo.title),
         content: format!(
-            "Requested by {}. Engine: {}. Steps: {}. Branch: {}. Verify: {:?}. Outcome: {}",
+            "Requested by {}. Engine: {}. Steps: {}. Mode: {}{}. Verify: {:?}. Outcome: {}",
             wo.requested_by,
             wo.assigned_engine,
             wo.steps_taken,
-            wo.branch_name.as_deref().unwrap_or("in-place"),
+            mode_summary,
+            apply_hint,
             wo.verify_passed,
             outcome_text
         ),
@@ -3143,12 +6036,29 @@ async fn execute_peer_work_order(
     cfg: EquinoxConfig,
     tx: broadcast::Sender<String>,
     mut wo: WorkOrder,
+    exec_lease: Arc<crate::db::WorkOrderExecutionLease>,
 ) -> Result<WorkOrder> {
     let t0 = Instant::now();
+    if wo.status != "queued" || wo.started_at.is_some() {
+        return Ok(wo);
+    }
     let provider = wo.assigned_engine.clone();
+    let run_engine = provider.clone();
+    let claimed_started_at = next_unique_started_at(wo.started_at.as_deref());
     wo.status = "running".to_string();
-    wo.started_at = Some(Utc::now().to_rfc3339());
-    db.update_work_order(&wo)?;
+    wo.started_at = Some(claimed_started_at.clone());
+    if !db.claim_queued_work_order_for_run(&wo)? {
+        let fresh = db.get_work_order(&wo.id)?.unwrap_or(wo);
+        return Ok(fresh);
+    }
+    let mut peer_abort_guard = ActiveRunAbortGuard {
+        db: &db,
+        wo_id: wo.id.clone(),
+        engine: run_engine.clone(),
+        started_at: claimed_started_at.clone(),
+        reason: "Execução Peer Work Order interrompida/cancelada antes de concluir.",
+        disarmed: false,
+    };
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
 
     let repo = PathBuf::from(&wo.repo_path);
@@ -3156,7 +6066,11 @@ async fn execute_peer_work_order(
         let missing_msg = format!("Repository path does not exist: {}", wo.repo_path);
         mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, missing_msg);
         wo.finished_at = Some(Utc::now().to_rfc3339());
-        db.update_work_order(&wo)?;
+        if let Some(terminal) =
+            persist_work_order_if_owned(&db, &wo, &run_engine, Some(claimed_started_at.as_str()))?
+        {
+            return Ok(terminal);
+        }
         return Ok(wo);
     }
 
@@ -3173,7 +6087,11 @@ async fn execute_peer_work_order(
                 format!("Falha ao determinar estado Git para Peer Work Order (abortado): {e}"),
             );
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            db.update_work_order(&wo)?;
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, Some(claimed_started_at.as_str()))?
+            {
+                return Ok(terminal);
+            }
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
             return Ok(wo);
         }
@@ -3199,15 +6117,27 @@ async fn execute_peer_work_order(
                 ),
             );
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            db.update_work_order(&wo)?;
+            if let Some(terminal) =
+                persist_work_order_if_owned(&db, &wo, &run_engine, Some(claimed_started_at.as_str()))?
+            {
+                return Ok(terminal);
+            }
             emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
             return Ok(wo);
         };
         match create_git_worktree(root, &wo.id) {
             Ok((wt_path, branch)) => {
                 wo.worktree_path = Some(wt_path.to_string_lossy().to_string());
-                wo.branch_name = Some(branch);
-                db.update_work_order(&wo)?;
+                wo.branch_name = branch.clone();
+                if let Some(terminal) = persist_work_order_if_owned(
+                    &db,
+                    &wo,
+                    &run_engine,
+                    Some(claimed_started_at.as_str()),
+                )? {
+                    cleanup_git_worktree(root, &wt_path, branch.as_deref());
+                    return Ok(terminal);
+                }
                 let candidate = if repo_subpath.as_os_str().is_empty() {
                     wt_path.clone()
                 } else {
@@ -3225,7 +6155,14 @@ async fn execute_peer_work_order(
                             ),
                         );
                         wo.finished_at = Some(Utc::now().to_rfc3339());
-                        db.update_work_order(&wo)?;
+                        if let Some(terminal) = persist_work_order_if_owned(
+                            &db,
+                            &wo,
+                            &run_engine,
+                            Some(claimed_started_at.as_str()),
+                        )? {
+                            return Ok(terminal);
+                        }
                         emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
                         return Ok(wo);
                     }
@@ -3241,7 +6178,14 @@ async fn execute_peer_work_order(
                     ),
                 );
                 wo.finished_at = Some(Utc::now().to_rfc3339());
-                db.update_work_order(&wo)?;
+                if let Some(terminal) = persist_work_order_if_owned(
+                    &db,
+                    &wo,
+                    &run_engine,
+                    Some(claimed_started_at.as_str()),
+                )? {
+                    return Ok(terminal);
+                }
                 emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
                 return Ok(wo);
             }
@@ -3255,17 +6199,89 @@ async fn execute_peer_work_order(
         .map(PathBuf::from)
         .or_else(|| git_root.clone())
         .unwrap_or_else(|| workspace_dir.clone());
+    // Codex R10 P2: Validate & rewrite `verify_cmd` BEFORE constructing the peer prompt or
+    // spawning the subscription CLI so the peer NEVER executes an unvalidated/unrewritten
+    // `--path` command against the main checkout!
+    let effective_peer_verify_cmd: Option<String> = match wo
+        .verify_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if wo.worktree_path.is_some() => {
+            let wt_root_opt = wo.worktree_path.as_deref().map(Path::new);
+            let rew_res = rewrite_worktree_verify_cmd(raw, &repo, &workspace_dir).and_then(|rew| {
+                if let (Some(root), Some(wt_root)) = (&git_root, wt_root_opt) {
+                    if root.as_path() != repo.as_path() {
+                        return rewrite_worktree_verify_cmd(&rew, root, wt_root);
+                    }
+                }
+                Ok(rew)
+            });
+            match rew_res {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let msg = format!(
+                        "Verificação oficial do peer bloqueada (fail-closed): não foi possível reescrever `--path` com segurança para a worktree isolada: {e}"
+                    );
+                    let wt_cleanup = wo
+                        .worktree_path
+                        .take()
+                        .map(|wt_str| (wt_str, wo.branch_name.take()));
+                    wo.verify_passed = Some(false);
+                    wo.verify_output = Some(msg.clone());
+                    mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                    wo.finished_at = Some(Utc::now().to_rfc3339());
+                    if let Some(terminal) = persist_work_order_if_owned(
+                        &db,
+                        &wo,
+                        &run_engine,
+                        Some(claimed_started_at.as_str()),
+                    )? {
+                        return Ok(terminal);
+                    }
+                    if let Some((wt_str, br)) = wt_cleanup {
+                        cleanup_git_worktree(
+                            git_root.as_deref().unwrap_or(&repo),
+                            Path::new(&wt_str),
+                            br.as_deref(),
+                        );
+                    }
+                    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    return Ok(wo);
+                }
+            }
+        }
+        Some(raw) => Some(raw.to_string()),
+        None => None,
+    };
     let prompt = format!(
         "You are executing an Equinox Peer Work Order delegated by `{}`.\n\n## Title\n{}\n\n## Target Files\n{}\n\n## Specification\n{}\n\n## Verification Command\n{}\n\nApply all required edits directly inside the current directory, verify them, and finish with a concise summary.",
         wo.requested_by,
         wo.title,
         if wo.files_hint.is_empty() { "See spec".into() } else { wo.files_hint.join(", ") },
         wo.spec,
-        wo.verify_cmd.as_deref().unwrap_or("None")
+        effective_peer_verify_cmd.as_deref().unwrap_or("None")
     );
 
+    // Codex R18/R20/R24 P1: Snapshot pre-existing non-hydrated ignored files & directories using
+    // raw `PathBuf` keys BEFORE running the peer CLI!
+    let pre_peer_ignored_res: Option<Result<PreIgnoredSnapshot>> = wo
+        .worktree_path
+        .as_deref()
+        .map(|wt_str| snapshot_worktree_ignored_entries(Path::new(wt_str)));
+
     let cwd_str = workspace_dir.to_string_lossy().to_string();
-    match providers::run_subscription_cli(&cfg, &provider, &prompt, Some(&cwd_str)).await {
+    match run_supervised_subscription_cli(
+        &cfg,
+        &provider,
+        &prompt,
+        Some(&cwd_str),
+        360,
+        Arc::clone(&exec_lease),
+    )
+    .await
+    {
         Ok(answer) => {
             wo.steps_taken = 1;
             wo.summary = Some(truncate(&answer, 2000));
@@ -3288,12 +6304,18 @@ async fn execute_peer_work_order(
                 .files_hint
                 .iter()
                 .filter_map(|h| {
+                    #[cfg(windows)]
                     let clean = h.trim().replace('\\', "/").trim_start_matches("./").to_string();
+                    #[cfg(not(windows))]
+                    let clean = h.trim().trim_start_matches("./").to_string();
                     if clean.is_empty() {
                         return None;
                     }
                     if is_git && !repo_subpath.as_os_str().is_empty() {
+                        #[cfg(windows)]
                         let sub = repo_subpath.to_string_lossy().replace('\\', "/");
+                        #[cfg(not(windows))]
+                        let sub = repo_subpath.to_string_lossy().into_owned();
                         let sub_trim = sub.trim_matches('/');
                         if clean.starts_with(&format!("{sub_trim}/")) || Path::new(&clean).is_absolute() {
                             Some(clean)
@@ -3325,39 +6347,233 @@ async fn execute_peer_work_order(
                 None
             };
             if wo.error.is_none() {
-                if let Some(vcmd) = wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let _vguard = verify_gate().lock().await;
-                    let pre_sha = if let Some(ref wt_str) = wo.worktree_path {
+                if let Some(vc) = effective_peer_verify_cmd.clone() {
+                    let peer_dl = Instant::now() + Duration::from_secs(90);
+                    let peer_verify_holds_opt = match acquire_verify_holds_bounded(
+                        &db,
+                        &effective_repo_root,
+                        is_git,
+                        &exec_lease,
+                        peer_dl,
+                    )
+                    .await
+                    {
+                        Ok(Some(h)) => Some(h),
+                        Ok(None) => {
+                            let msg = "SLA atingido aguardando fila cross-process de verificação do peer.".to_string();
+                            wo.verify_passed = Some(false);
+                            wo.verify_output = Some(msg.clone());
+                            mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                            None
+                        }
+                        Err(e) => {
+                            let msg = format!("Falha ao adquirir lock cross-process de verificação do peer: {e}");
+                            wo.verify_passed = Some(false);
+                            wo.verify_output = Some(msg.clone());
+                            mark_work_order_failed(&mut wo, WorkOrderFailureCategory::Infrastructure, msg);
+                            None
+                        }
+                    };
+                    if let Some(verify_holds) = peer_verify_holds_opt {
+                    let peer_wt_hints = wo.worktree_path.as_deref().map(|wt_str| {
+                        normalize_peer_worktree_hint_paths(
+                            git_root.as_deref().unwrap_or(&repo),
+                            &repo,
+                            Path::new(wt_str),
+                            &workspace_dir,
+                            &wo.files_hint,
+                        )
+                    });
+                    let (pre_sha, peer_pre_block_msg, quarantined_ignored) = if let Some(ref wt_str) = wo.worktree_path {
                         match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
-                            Ok(b) => Some(Ok(sha256_bytes(&b))),
-                            Err(e) => Some(Err(e.to_string())),
+                            Ok(b) => {
+                                // Codex R17/R18/R23 P1+P2:
+                                // 1) Hinted omitted files (`peer_wt_hints`) -> fail closed immediately.
+                                // 2) Modified pre-existing ignored files -> fail closed immediately.
+                                // 3) Newly created unhinted ignored files -> cleanly isolated/removed
+                                //    from `wt_str` BEFORE running `vc` so verification strictly tests
+                                //    ONLY patch-captured files: disposable peer compiler outputs (`/app`,
+                                //    `Main.class`, `tsconfig.tsbuildinfo`) rebuild cleanly and pass, while
+                                //    required uncaptured deliverables (`assets/ship.obj`, `generated/helper.js`)
+                                //    cause verification to fail with zero extension heuristics!
+                                let mut omitted_hints: Vec<String> = Vec::new();
+                                let mut modified_pre: Vec<String> = Vec::new();
+                                let mut restore_placeholders: Vec<PathBuf> = Vec::new();
+                                let mut removals: Vec<PeerIgnoredRemoval> = Vec::new();
+                                let mut pre_err: Option<String> = None;
+                                if let Some(hints) = peer_wt_hints.as_ref() {
+                                    match worktree_omitted_touched_files(
+                                        Path::new(wt_str),
+                                        Path::new(wt_str),
+                                        hints,
+                                        &b,
+                                    ) {
+                                        Ok(v) => omitted_hints.extend(v),
+                                        Err(e) => pre_err = Some(e.to_string()),
+                                    }
+                                }
+                                if pre_err.is_none() && omitted_hints.is_empty() {
+                                    match pre_peer_ignored_res.as_ref() {
+                                        Some(Ok(pre_ig)) => {
+                                            match partition_peer_ignored_changes(Path::new(wt_str), pre_ig) {
+                                                Ok((mod_pre, rest_ph, rems)) => {
+                                                    modified_pre = mod_pre;
+                                                    restore_placeholders = rest_ph;
+                                                    removals = rems;
+                                                }
+                                                Err(e) => pre_err = Some(e.to_string()),
+                                            }
+                                        }
+                                        Some(Err(e)) => pre_err = Some(e.to_string()),
+                                        None => {}
+                                    }
+                                }
+                                if let Some(err_s) = pre_err {
+                                    (
+                                        Some(Ok(sha256_bytes(&b))),
+                                        Some(format!("Falha ao validar completude pré-verificação da worktree do peer: {err_s}")),
+                                        Vec::new(),
+                                    )
+                                } else if !omitted_hints.is_empty() {
+                                    (
+                                        Some(Ok(sha256_bytes(&b))),
+                                        Some(format!(
+                                            "Patch incompleto do peer rejeitado antes da verificação: arquivo(s) alvo omitido(s) do diff (ex: ignorado por .gitignore): {}.",
+                                            omitted_hints.join(", ")
+                                        )),
+                                        Vec::new(),
+                                    )
+                                } else if !modified_pre.is_empty() {
+                                    (
+                                        Some(Ok(sha256_bytes(&b))),
+                                        Some(format!(
+                                            "Patch incompleto do peer rejeitado antes da verificação: arquivo(s) ignorado(s) pré-existente(s) modificado(s) na worktree e omitido(s) do diff: {}.",
+                                            modified_pre.join(", ")
+                                        )),
+                                        Vec::new(),
+                                    )
+                                } else if !removals.is_empty() || !restore_placeholders.is_empty() {
+                                    let isolated_labels: Vec<String> =
+                                        removals.iter().map(|r| r.display_lossy()).collect();
+                                    let empty_snap = PreIgnoredSnapshot::default();
+                                    let snap_ref = pre_peer_ignored_res
+                                        .as_ref()
+                                        .and_then(|r| r.as_ref().ok())
+                                        .unwrap_or(&empty_snap);
+                                    match isolate_peer_ignored_changes_before_verify(
+                                        Path::new(wt_str),
+                                        snap_ref,
+                                        &restore_placeholders,
+                                        &removals,
+                                    ) {
+                                        Ok(()) => match capture_full_worktree_diff_bytes(Path::new(wt_str)) {
+                                            Ok(clean_b) => (
+                                                Some(Ok(sha256_bytes(&clean_b))),
+                                                None,
+                                                isolated_labels,
+                                            ),
+                                            Err(e) => (
+                                                Some(Err(e.to_string())),
+                                                Some(format!(
+                                                    "Falha ao re-capturar snapshot pré-verificação após isolar arquivos ignorados do peer: {e}"
+                                                )),
+                                                isolated_labels,
+                                            ),
+                                        },
+                                        Err(e) => (
+                                            Some(Ok(sha256_bytes(&b))),
+                                            Some(format!(
+                                                "Falha ao isolar arquivo(s) ignorado(s) do peer antes da verificação: {e}"
+                                            )),
+                                            isolated_labels,
+                                        ),
+                                    }
+                                } else {
+                                    (Some(Ok(sha256_bytes(&b))), None, Vec::new())
+                                }
+                            }
+                            Err(e) => (
+                                Some(Err(e.to_string())),
+                                Some(format!(
+                                    "Falha ao capturar snapshot pré-verificação da worktree do peer: {e}"
+                                )),
+                                Vec::new(),
+                            ),
                         }
                     } else {
-                        None
+                        (None, None, Vec::new())
                     };
                     let pre_in_place = if wo.worktree_path.is_none() {
                         Some(capture_peer_in_place_snapshot(peer_cert_root, &peer_hints_norm, is_git))
                     } else {
                         None
                     };
+                    // Codex R32 P2 #9: Revalidate the original `wo.verify_cmd` and its mapped
+                    // worktree `--path` destinations AFTER peer execution (immediately before
+                    // running official verification!) so a symlink/junction created by the peer
+                    // pointing back into the original checkout is ALWAYS blocked fail-closed!
+                    let (vc_revalidated, peer_pre_block_msg) = match (
+                        peer_pre_block_msg,
+                        wo.worktree_path.as_deref(),
+                        wo.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(existing_block), _, _) => (vc, Some(existing_block)),
+                        (None, Some(wt_str), Some(raw_orig)) => match revalidate_worktree_verify_cmd(
+                            raw_orig,
+                            &repo,
+                            &workspace_dir,
+                            git_root.as_deref(),
+                            Some(Path::new(wt_str)),
+                        ) {
+                            Ok(fresh_vc) => (fresh_vc, None),
+                            Err(e) => (
+                                vc,
+                                Some(format!(
+                                    "Verificação oficial do peer bloqueada pós-execução (fail-closed): destino `--path` aponta para fora da worktree ou para o checkout principal: {e}"
+                                )),
+                            ),
+                        },
+                        (None, _, _) => (vc, None),
+                    };
                     let ws = workspace_dir.clone();
                     let rr = effective_repo_root.clone();
-                    let vc = vcmd.to_string();
+                    if wo.error.is_none() {
                     let vt0 = Instant::now();
-                    let peer_dl = Instant::now() + Duration::from_secs(90);
-                    let shell_res = tokio::task::spawn_blocking(move || {
-                        run_shell_in_dir_with_deadline_typed(&ws, Some(&rr), &vc, peer_dl)
-                    })
-                    .await
-                    .unwrap_or_else(|e| ShellRunOutcome {
-                        ok: false,
-                        output: format!("verify thread error: {e}"),
-                        timed_out: false,
-                        infra_error: true,
-                    });
-                    let mut ok = shell_res.ok;
-                    let mut out = shell_res.output;
-                    let mut verify_infra_fail = shell_res.timed_out || shell_res.infra_error;
+                    let (mut ok, mut out, mut verify_infra_fail) = if let Some(block_msg) = peer_pre_block_msg {
+                        (false, block_msg, true)
+                    } else {
+                        // Codex R33 P1 #5 + R34 P1 #3 & P2 #9 + R35 P2 #10: Keep ALL verification
+                        // holds (work-order lease + in-process gate + cross-process verify leases)
+                        // held inside `spawn_blocking` AND any unbounded reaper until empty!
+                        let hold_for_blocking = verify_holds.clone();
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        let _cancel_guard = CancelSignalGuard(Arc::clone(&cancel_flag));
+                        let shell_res = tokio::task::spawn_blocking(move || {
+                            run_shell_in_dir_with_deadline_cancellable(
+                                &ws,
+                                Some(&rr),
+                                &vc_revalidated,
+                                peer_dl,
+                                Some(cancel_flag),
+                                Some(hold_for_blocking),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| ShellRunOutcome {
+                            ok: false,
+                            output: format!("verify thread error: {e}"),
+                            timed_out: false,
+                            infra_error: true,
+                        });
+                        let mut out_s = shell_res.output;
+                        if !shell_res.ok && !quarantined_ignored.is_empty() {
+                            out_s.push_str(&format!(
+                                "\n[Equinox] Arquivos gitignored criados pelo peer removidos antes da verificação para validar apenas o patch aplicável: {}",
+                                quarantined_ignored.join(", ")
+                            ));
+                        }
+                        (shell_res.ok, out_s, shell_res.timed_out || shell_res.infra_error)
+                    };
                     if ok {
                         if let Some(ref wt_str) = wo.worktree_path {
                             match (pre_sha, capture_full_worktree_diff_bytes(Path::new(wt_str))) {
@@ -3373,10 +6589,42 @@ async fn execute_peer_work_order(
                                 }
                                 (Some(Ok(pre)), Ok(post_bytes)) => {
                                     let post_sha = sha256_bytes(&post_bytes);
+                                    // Codex R22 P2: Post-verify checks `pre == post` (no mutation of
+                                    // the certified patch!) + `peer_wt_hints` completeness. Unhinted
+                                    // ignored peer deliverables were ALREADY checked & short-circuited
+                                    // BEFORE running `vc`, so ephemeral compiler/test outputs created
+                                    // *during* `vc` (e.g. `javac Main.java` -> `Main.class`, custom
+                                    // logs/snapshots) NEVER falsely reject a clean verified build!
+                                    let mut post_omitted_all: Vec<String> = Vec::new();
+                                    let mut post_err: Option<String> = None;
+                                    if let Some(hints) = peer_wt_hints.as_ref() {
+                                        match worktree_omitted_touched_files(
+                                            Path::new(wt_str),
+                                            Path::new(wt_str),
+                                            hints,
+                                            &post_bytes,
+                                        ) {
+                                            Ok(v) => post_omitted_all.extend(v),
+                                            Err(e) => post_err = Some(e.to_string()),
+                                        }
+                                    }
+                                    post_omitted_all.sort();
+                                    post_omitted_all.dedup();
                                     if pre != post_sha {
                                         ok = false;
                                         verify_infra_fail = true;
                                         out = format!("TOCTOU rejeitado: a worktree do peer mudou durante a verificação final (pre != post).\n{out}");
+                                    } else if let Some(err_s) = post_err {
+                                        ok = false;
+                                        verify_infra_fail = true;
+                                        out = format!("Falha ao validar completude pós-verificação da worktree do peer: {err_s}\n{out}");
+                                    } else if !post_omitted_all.is_empty() {
+                                        ok = false;
+                                        verify_infra_fail = true;
+                                        out = format!(
+                                            "Patch incompleto do peer rejeitado: arquivo(s) criado(s) na worktree omitido(s) do diff (ex: ignorado por .gitignore): {}.\n{out}",
+                                            post_omitted_all.join(", ")
+                                        );
                                     } else if post_bytes.is_empty() {
                                         ok = false;
                                         out = format!("Certificado rejeitado: nenhum patch verificável produzido na worktree do peer.\n{out}");
@@ -3433,10 +6681,12 @@ async fn execute_peer_work_order(
                         2,
                         "verifier",
                         Some("final_verify"),
-                        vcmd,
+                        effective_peer_verify_cmd.as_deref().unwrap_or(""),
                         &truncate(&out, 800),
                         vt0.elapsed().as_millis() as i64,
                     );
+                    }
+                    }
                 }
             }
             if is_git && wo.error.is_none() {
@@ -3479,7 +6729,40 @@ async fn execute_peer_work_order(
                 if let Some(ref wt_str) = wo.worktree_path {
                     match (peer_verified_patch_sha.as_deref(), capture_full_worktree_diff_bytes(Path::new(wt_str))) {
                         (Some(certified), Ok(live_bytes)) if !live_bytes.is_empty() && sha256_bytes(&live_bytes) == certified => {
-                            wo.verified_patch_sha256 = Some(certified.to_string());
+                            if diff_bytes_contains_gitlink_or_submodule(&live_bytes) {
+                                passed = false;
+                                wo.verify_passed = Some(false);
+                                wo.verified_patch_sha256 = None;
+                                mark_work_order_failed(
+                                    &mut wo,
+                                    WorkOrderFailureCategory::Infrastructure,
+                                    "Recusado: o patch do peer contém alteração de submódulo/gitlink (`160000` / Subproject commit).",
+                                );
+                            } else {
+                                match persist_worktree_cert_state(Path::new(wt_str), certified) {
+                                    Ok(WorktreeCertStateOutcome::Fingerprinted(_)) => {
+                                        wo.verified_patch_sha256 = Some(certified.to_string());
+                                    }
+                                    Ok(WorktreeCertStateOutcome::PreserveWorktreeRequired(reason)) => {
+                                        tracing::info!(
+                                            work_order_id = %wo.id,
+                                            reason = %reason,
+                                            "Patch do peer certificado com sucesso; worktree será preservada no Apply por conter submódulo/flag especial"
+                                        );
+                                        wo.verified_patch_sha256 = Some(certified.to_string());
+                                    }
+                                    Err(e) => {
+                                        passed = false;
+                                        wo.verify_passed = Some(false);
+                                        wo.verified_patch_sha256 = None;
+                                        mark_work_order_failed(
+                                            &mut wo,
+                                            WorkOrderFailureCategory::Infrastructure,
+                                            format!("Falha ao persistir fingerprint de certificação da worktree do peer: {e}"),
+                                        );
+                                    }
+                                }
+                            }
                         }
                         (Some(_), Ok(_)) => {
                             passed = false;
@@ -3614,7 +6897,20 @@ async fn execute_peer_work_order(
             "error": wo.error,
         }),
     );
-    db.update_work_order(&wo)?;
+    // Codex R26 P1 #1 + R30 P1 #4: Atomic ownership-conditioned SQLite UPDATE
+    // guarantees a late peer worker can NEVER clobber a concurrent cancel, reaper, or escalated run!
+    if let Some(terminal) =
+        persist_work_order_if_owned(&db, &wo, &run_engine, Some(claimed_started_at.as_str()))?
+    {
+        peer_abort_guard.disarmed = true;
+        tracing::warn!(
+            wo_id = %wo.id,
+            db_status = %terminal.status,
+            "Peer WorkOrder ownership lost or already terminal in SQLite — preserving authoritative record"
+        );
+        return Ok(terminal);
+    }
+    peer_abort_guard.disarmed = true;
     crate::adaptive::record_work_order_outcome(&db, &cfg, &wo);
     let peer_outcome = authoritative_work_order_outcome(&wo);
     let _ = db.log_event_with_wo(
@@ -3629,42 +6925,6 @@ async fn execute_peer_work_order(
     emit(&tx, "work_order_updated", json!({"id": wo.id, "status": wo.status}));
     crate::telemetry::invalidate_metrics_cache();
     Ok(wo)
-}
-
-fn work_order_inflight_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-/// H11-04: Atomic per-work-order mutation guard serializing `apply_worktree_to_repo` and `escalate_work_order`.
-struct WorkOrderMutationGuard {
-    wo_id: String,
-}
-
-impl WorkOrderMutationGuard {
-    fn acquire(wo_id: &str) -> Result<Self> {
-        let mut guard = work_order_inflight_set()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !guard.insert(wo_id.to_string()) {
-            return Err(anyhow!(
-                "Work Order `{wo_id}` já possui uma operação em andamento (aplicação ou escalonamento). Aguarde concluir."
-            ));
-        }
-        Ok(Self {
-            wo_id: wo_id.to_string(),
-        })
-    }
-}
-
-impl Drop for WorkOrderMutationGuard {
-    fn drop(&mut self) {
-        let mut guard = work_order_inflight_set()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.wo_id);
-    }
 }
 
 fn validate_isolated_workspace(wt_root: &Path, candidate: &Path) -> Result<PathBuf> {
@@ -4382,14 +7642,68 @@ pub async fn escalate_work_order(
     wo_id: &str,
     target_provider: &str,
 ) -> Result<WorkOrder> {
-    let _mutation_guard = WorkOrderMutationGuard::acquire(wo_id)?;
+    escalate_work_order_inner(db, cfg, tx, wo_id, target_provider, None).await
+}
+
+async fn escalate_work_order_inner(
+    db: &Db,
+    cfg: &EquinoxConfig,
+    tx: &broadcast::Sender<String>,
+    wo_id: &str,
+    target_provider: &str,
+    expected_origin: Option<(&str, &str, Option<&str>)>,
+) -> Result<WorkOrder> {
+    let exec_lease = Arc::new(db.try_acquire_work_order_lease(wo_id)?.ok_or_else(|| {
+        anyhow!(
+            "Work Order `{wo_id}` já possui uma execução, aplicação ou escalonamento ativo em andamento. Aguarde concluir."
+        )
+    })?);
+    // Codex R31 P2 #8: Reconcile any abandoned Apply phase left by a crashed process now that WE
+    // hold the exclusive cross-process OS lease!
+    let _ = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease)?;
     let mut wo = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
+    // Codex R32 P2 #6: When called from auto-escalation, verify the row STILL matches the exact
+    // failed local execution `(status, assigned_engine, started_at)` — if another process already
+    // escalated/modified it during lease handoff, return the authoritative row immediately!
+    if let Some((exp_status, exp_engine, exp_started_at)) = expected_origin {
+        if wo.status != exp_status
+            || wo.assigned_engine != exp_engine
+            || wo.started_at.as_deref() != exp_started_at
+        {
+            return Ok(wo);
+        }
+    }
+    let orig_status = wo.status.clone();
+    let orig_engine = wo.assigned_engine.clone();
+    let orig_started_at = wo.started_at.clone();
+    // Codex R29 P1 #4 + R30 P1 #5 + R31 P2 #8: Reject escalating any active (`queued`/`running`),
+    // in-flight Apply (`applying`/`applying_pre`/`applying_post`), or already-`applied` WorkOrder!
+    if matches!(
+        wo.status.as_str(),
+        "queued" | "running" | "applying" | "applying_pre" | "applying_post" | "applied"
+    ) {
+        return Err(anyhow!(
+            "Work Order `{wo_id}` está em estado `{}` e não pode ser escalonado agora (aguarde finalizar ou falhar primeiro).",
+            wo.status
+        ));
+    }
+    let active_in_queue = queue_state()
+        .inner
+        .lock()
+        .map(|g| g.running_ids.iter().any(|x| x == wo_id) || g.queued_ids.iter().any(|x| x == wo_id))
+        .unwrap_or(false);
+    if active_in_queue {
+        return Err(anyhow!(
+            "Work Order `{wo_id}` ainda está ativo na fila local — aguarde liberar o slot antes de escalonar."
+        ));
+    }
 
-    // H11-01 + H20-01 + M22-02: Complete worktree validation AND fallible Git identity capture
-    // strictly BEFORE invoking the escalation provider! On indeterminate Git state, persist
-    // terminal Infrastructure failure and return immediately without running any external CLI.
+    // H11-01 + H20-01 + M22-02 + Codex R30 P1 #5: Complete worktree validation AND fallible Git
+    // identity capture strictly BEFORE invoking the escalation provider! On indeterminate Git state,
+    // persist terminal Infrastructure failure ONLY via CAS conditioned on `(orig_status, orig_started_at)`
+    // so a concurrent cross-process Apply (`applying`/`applied`) can NEVER be clobbered!
     let (target_dir, preflight_git_identity) = match preflight_escalation_target(&wo) {
         Ok(pair) => pair,
         Err(e) => {
@@ -4402,23 +7716,65 @@ pub async fn escalate_work_order(
                 truncate(&err_msg, 1200),
             );
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            if let Err(db_err) = db.update_work_order(&wo) {
-                tracing::error!(
-                    work_order_id = %wo.id,
-                    "Failed to persist preflight-rejected escalation state: {db_err}"
-                );
-            } else {
-                emit(tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            match db.reap_work_order_if_unchanged(&wo, &orig_status, orig_started_at.as_deref()) {
+                Ok(true) => {
+                    emit(tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        work_order_id = %wo.id,
+                        "Skipped persisting preflight-rejected escalation state because row changed concurrently"
+                    );
+                }
+                Err(db_err) => {
+                    tracing::error!(
+                        work_order_id = %wo.id,
+                        "Failed to persist preflight-rejected escalation state: {db_err}"
+                    );
+                }
             }
             return Err(e);
         }
     };
 
-    // H11-04: Immediately invalidate any prior verification certificate BEFORE mutating files!
+    // H11-04 + Codex R28 P2 #6 + R29 P1 #4 + R30 P1 #4/#5: Atomically claim escalation ONLY from
+    // non-active, non-applying, non-applied states via SQLite CAS, publishing frontier
+    // `assigned_engine`, unique nanosecond `started_at`, cleared `finished_at`, and invalidated
+    // verification certificate BEFORE spawning the frontier CLI!
+    let esc_started_at = next_unique_started_at(orig_started_at.as_deref());
+    wo.assigned_engine = target_provider.to_string();
     wo.verified_patch_sha256 = None;
     wo.verify_passed = None;
     wo.status = "running".to_string();
-    db.update_work_order(&wo)?;
+    wo.started_at = Some(esc_started_at.clone());
+    wo.finished_at = None;
+    if !db.claim_work_order_for_escalation(
+        &wo,
+        &orig_status,
+        &orig_engine,
+        orig_started_at.as_deref(),
+    )? {
+        return Err(anyhow!(
+            "Work Order `{}` mudou de estado concorrentemente — escalonamento abortado.",
+            wo.id
+        ));
+    }
+    // Codex R32 P2 #7 + R36 P2 #12: Install the cancellation/error-safe `ActiveRunAbortGuard`
+    // IMMEDIATELY after claiming `status='running'` — BEFORE any fallible DB read — so even a
+    // transient SQLite error during reload transitions `running -> failed` before releasing lease!
+    let mut esc_abort_guard = ActiveRunAbortGuard {
+        db,
+        wo_id: wo.id.clone(),
+        engine: target_provider.to_string(),
+        started_at: esc_started_at.clone(),
+        reason: "Escalonamento frontier interrompido/cancelado antes de concluir.",
+        disarmed: false,
+    };
+    // Codex R35 P2 #8: Reload authoritative `quality_score` now that `status='running'` blocks
+    // concurrent rework hooks, preserving any atomic rework penalty committed during Git preflight!
+    if let Some(fresh_wo) = db.get_work_order(wo_id)? {
+        wo.quality_score = fresh_wo.quality_score;
+    }
     emit(tx, "work_order_updated", json!({"id": wo.id, "status": "running"}));
 
     let prompt = format!(
@@ -4442,7 +7798,15 @@ pub async fn escalate_work_order(
     );
 
     let t0 = Instant::now();
-    let res = providers::run_subscription_cli(cfg, target_provider, &prompt, Some(&target_dir)).await;
+    let res = run_supervised_subscription_cli(
+        cfg,
+        target_provider,
+        &prompt,
+        Some(&target_dir),
+        360,
+        Arc::clone(&exec_lease),
+    )
+    .await;
     match res {
         Ok(out) => {
             wo.assigned_engine = target_provider.to_string();
@@ -4487,19 +7851,45 @@ pub async fn escalate_work_order(
                         truncate(&err_msg, 1200),
                     );
                     wo.finished_at = Some(Utc::now().to_rfc3339());
-                    if let Err(db_err) = db.update_work_order(&wo) {
-                        tracing::error!(
-                            work_order_id = %wo.id,
-                            "Failed to persist post-escalation diff-error state: {db_err}"
-                        );
-                    } else {
-                        emit(tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                    match persist_work_order_if_owned(
+                        db,
+                        &wo,
+                        target_provider,
+                        Some(esc_started_at.as_str()),
+                    ) {
+                        Ok(Some(_terminal)) => {
+                            esc_abort_guard.disarmed = true;
+                        }
+                        Ok(None) => {
+                            esc_abort_guard.disarmed = true;
+                            emit(tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                        }
+                        Err(db_err) => {
+                            tracing::error!(
+                                work_order_id = %wo.id,
+                                "Failed to persist post-escalation diff-error state: {db_err}"
+                            );
+                        }
                     }
                     return Err(anyhow!("{err_msg}"));
                 }
             }
             wo.finished_at = Some(Utc::now().to_rfc3339());
-            db.update_work_order(&wo)?;
+            if let Some(terminal) = persist_work_order_if_owned(
+                db,
+                &wo,
+                target_provider,
+                Some(esc_started_at.as_str()),
+            )? {
+                esc_abort_guard.disarmed = true;
+                tracing::warn!(
+                    wo_id = %wo.id,
+                    db_status = %terminal.status,
+                    "Escalated WorkOrder ownership lost or already terminal in SQLite — preserving authoritative record"
+                );
+                return Ok(terminal);
+            }
+            esc_abort_guard.disarmed = true;
             let _ = db.add_work_order_step(
                 &wo.id,
                 wo.steps_taken + 1,
@@ -4532,31 +7922,99 @@ pub async fn escalate_work_order(
             wo.finished_at = Some(Utc::now().to_rfc3339());
             wo.verified_patch_sha256 = None;
             wo.verify_passed = None;
-            if let Err(db_err) = db.update_work_order(&wo) {
-                tracing::error!(
-                    work_order_id = %wo.id,
-                    "Failed to persist failed escalation state: {db_err}"
-                );
-            } else {
-                emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+            match persist_work_order_if_owned(
+                db,
+                &wo,
+                target_provider,
+                Some(esc_started_at.as_str()),
+            ) {
+                Ok(Some(_terminal)) => {
+                    esc_abort_guard.disarmed = true;
+                }
+                Ok(None) => {
+                    esc_abort_guard.disarmed = true;
+                    emit(&tx, "work_order_updated", json!({"id": wo.id, "status": "failed"}));
+                }
+                Err(db_err) => {
+                    tracing::error!(
+                        work_order_id = %wo.id,
+                        "Failed to persist failed escalation state: {db_err}"
+                    );
+                }
             }
             Err(anyhow!("{err_msg}"))
         }
     }
 }
 
+pub struct ApplyWorktreeReport {
+    pub work_order: WorkOrder,
+    pub cleanup: WorktreeCleanupOutcome,
+}
+
 pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
-    let _mutation_guard = WorkOrderMutationGuard::acquire(wo_id)?;
-    let mut wo = db
+    apply_worktree_to_repo_detailed(db, wo_id).map(|r| r.work_order)
+}
+
+pub fn apply_worktree_to_repo_detailed(db: &Db, wo_id: &str) -> Result<ApplyWorktreeReport> {
+    let exec_lease = Arc::new(db.try_acquire_work_order_lease(wo_id)?.ok_or_else(|| {
+        anyhow!(
+            "Work Order `{wo_id}` já possui uma execução, aplicação ou escalonamento ativo em andamento. Aguarde concluir."
+        )
+    })?);
+    // Codex R31 P2 #8: Under the exclusive cross-process OS lease, recover abandoned `applying_pre`
+    // cleanly back to `succeeded`, or explicitly reconcile abandoned `applying_post` to `failed`
+    // (never stranded forever and never blindly reapplied!).
+    if let Some(reconciled) = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease)? {
+        if reconciled == "failed" {
+            return Err(anyhow!(
+                "Recusado: aplicação anterior de `{wo_id}` foi interrompida durante/após `git apply` e foi reconciliada como `failed`. Confira `git status`/`git diff` manualmente antes de prosseguir."
+            ));
+        }
+    }
+    let wo_initial = db
         .get_work_order(wo_id)?
         .ok_or_else(|| anyhow!("Work order {wo_id} not found"))?;
-    if wo.status != "succeeded" || wo.verify_passed != Some(true) {
+    if wo_initial.status != "succeeded" || wo_initial.verify_passed != Some(true) {
         return Err(anyhow!(
             "Recusado: Work Order `{wo_id}` só pode ser aplicado após verificação positiva (`status=succeeded` e `verify_passed=true`; atual: status=`{}`, verify_passed={:?}).",
-            wo.status,
-            wo.verify_passed
+            wo_initial.status,
+            wo_initial.verify_passed
         ));
     }
+    // Codex R30 P1 #5 + R31 P2 #8: Phase-1 atomic claim (`succeeded -> applying_pre`) in SQLite
+    // strictly BEFORE validating or touching Git!
+    if !db.claim_work_order_for_apply(wo_id)? {
+        return Err(anyhow!(
+            "Recusado: Work Order `{wo_id}` mudou de estado concorrentemente (já está sendo aplicado, escalonado ou aplicado)."
+        ));
+    }
+    struct ApplyClaimGuard<'a> {
+        db: &'a Db,
+        wo_id: &'a str,
+        disarmed: bool,
+    }
+    impl Drop for ApplyClaimGuard<'_> {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                if let Err(e) = self.db.release_applying_claim_to_succeeded(self.wo_id) {
+                    tracing::warn!(
+                        work_order_id = %self.wo_id,
+                        error = %e,
+                        "Failed releasing applying_pre claim back to succeeded (will recover cleanly on next leased reconcile)"
+                    );
+                }
+            }
+        }
+    }
+    let mut apply_claim = ApplyClaimGuard {
+        db,
+        wo_id,
+        disarmed: false,
+    };
+    let mut wo = db
+        .get_work_order(wo_id)?
+        .ok_or_else(|| anyhow!("Work order {wo_id} not found after apply claim"))?;
     let wt_str = wo
         .worktree_path
         .clone()
@@ -4573,13 +8031,37 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         }
     };
     let repo = repo_root.as_path();
+    // Codex R32 P1 #4 + R33 P1 #4: Acquire a cross-process checkout-level exclusive lease inside
+    // the target checkout's canonical Git administrative directory (`<git-dir>/equinox-apply.lock`),
+    // completely independent of `EQUINOX_HOME` / `db_path`, BEFORE `git apply --check` and hold it
+    // through `git apply`, worktree cleanup, and finalization!
+    let checkout_git_dir = git_dir_canonical(repo)?;
+    let repo_apply_lease = Arc::new(
+        crate::db::WorkOrderExecutionLease::try_acquire_at_path(
+            checkout_git_dir.join("equinox-apply.lock"),
+        )?
+        .ok_or_else(|| {
+            anyhow!(
+                "Recusado: outra aplicação de Work Order já está modificando o repositório `{}` neste momento. Tente novamente em instantes.",
+                repo.display()
+            )
+        })?,
+    );
     validate_registered_git_worktree(repo, wt, wo.branch_name.as_deref())?;
 
-    // Capture exact untruncated raw bytes against HEAD (includes staged + unstaged + intent-to-add, checks git exit status!)
-    // and verify SHA-256 matches the exact verified snapshot (zero TOCTOU, zero lossy UTF-8!).
-    let raw_diff = capture_full_worktree_diff_bytes(wt)?;
+    // Codex R41 P1 #1: Capture pre-apply patch bytes READ-ONLY using a temporary index so
+    // `apply_worktree_to_repo` NEVER mutates the real worktree index (e.g. `git add -N` dropping a
+    // staged-only file whose working copy was deleted between certification and Apply!).
+    let raw_diff = capture_worktree_diff_bytes_readonly_with_mode(wt, true)?;
     if raw_diff.is_empty() || raw_diff.iter().all(|b| b.is_ascii_whitespace()) {
         return Err(anyhow!("Worktree has no changes to apply"));
+    }
+    // Codex R35 P1 #5: Refuse gitlink/submodule changes explicitly at Apply time as well, because
+    // `git apply` without `--index` silently ignores submodule commit changes!
+    if diff_bytes_contains_gitlink_or_submodule(&raw_diff) {
+        return Err(anyhow!(
+            "Recusado: o patch contém alteração de submódulo/gitlink (`160000` / Subproject commit), que `git apply` omitiria silenciosamente. Aplique ou reverta o submódulo manualmente."
+        ));
     }
     let live_sha = sha256_bytes(&raw_diff);
     match wo.verified_patch_sha256.as_deref() {
@@ -4595,37 +8077,417 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
             ));
         }
     }
+    // Codex R38 P1 #4 + R39 P1 #1: Load the certification-time worktree fingerprint persisted
+    // inside `<wt-admin-dir>/equinox_cert_state` (covering `HEAD`, exact Git index entries,
+    // tracked/untracked status, recursive ignored-file identities & content digests, and diff SHA)
+    // AND verify pre-apply state against it so edits made BOTH between certification and Apply AND
+    // during Apply itself are NEVER silently destroyed!
+    let certified_wt_fp = read_worktree_cert_state(wt).ok().flatten();
+    let pre_apply_wt_fp = capture_worktree_cleanup_fingerprint(wt, &live_sha)
+        .ok()
+        .and_then(|o| o.into_fingerprint_hash());
 
-    // H2: Pipe the exact verified raw bytes directly into `git apply -` via stdin (ZERO predictable temp patch file on disk!)
+    // Dry-run `git apply --check` while still in `applying_pre` so conflicts fail cleanly and
+    // restore `succeeded` automatically without ever entering `applying_post`!
     use std::io::Write;
-    let mut child = Command::new("git")
+    let mut check_child = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["apply", "--whitespace=nowarn", "-"])
+        .args(["apply", "--check", "--whitespace=nowarn", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Failed spawning git apply")?;
-    if let Some(mut stdin) = child.stdin.take() {
+        .context("Failed spawning git apply --check")?;
+    if let Some(mut stdin) = check_child.stdin.take() {
         stdin
             .write_all(&raw_diff)
-            .context("Failed piping verified patch bytes to git apply stdin")?;
+            .context("Failed piping verified patch bytes to git apply --check stdin")?;
     }
-    let out = child
+    let check_out = check_child
         .wait_with_output()
-        .context("Failed waiting for git apply")?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        .context("Failed waiting for git apply --check")?;
+    if !check_out.status.success() {
+        let stderr = String::from_utf8_lossy(&check_out.stderr);
         return Err(anyhow!("git apply failed: {stderr}"));
     }
 
-    // Clean up temporary worktree & branch after clean apply so .equinox-worktrees never piles up
-    cleanup_git_worktree(repo, wt, wo.branch_name.as_deref());
-    wo.worktree_path = None;
+    // H2 + Codex R34 P1 #4 + R35 P1 #3 + R36 P1 #3 + R40 P1 #3 + R48 P2 #3: Stay in Phase-1
+    // (`applying_pre`) while spawning `git apply` and ALL required I/O reader threads so any spawn
+    // failure (or transient SQLite error while releasing the claim) NEVER advances to `applying_post`
+    // or destroys `verified_patch_sha256`! Bind the mutating `git apply` child lifetime inseparably
+    // to the checkout Apply lease at the OS kernel level BEFORE instruction 0:
+    // - Windows: `spawn_windows_process_in_job` uses 2-attribute `STARTUPINFOEXW` (`HANDLE_LIST` +
+    //   `JOB_LIST`) passing a duplicated `share_mode(0)` handle to `<git-dir>/equinox-apply.lock` as
+    //   `stdout` and binding `WinJobObject(KILL_ON_JOB_CLOSE)` atomically inside `CreateProcessW`.
+    // - Linux: `spawn_supervised_process_with_stdin` runs `git apply` under `PR_SET_CHILD_SUBREAPER`
+    //   holding BOTH `repo_apply_lease` and `exec_lease` `flock` fds in the supervisor across daemon
+    //   death until every descendant exits (`ECHILD`), with ZERO numeric PGID fallback paths!
+    // - Non-Linux Unix: `pre_exec` duplicates BOTH `flock` fds without `FD_CLOEXEC` and isolates pgid.
+    #[cfg(windows)]
+    let (mut apply_proc, mut apply_stdin, apply_stderr_pipe) = {
+        let dup_lock = repo_apply_lease
+            .try_clone_handle_for_child()
+            .context("Failed duplicating checkout Apply lease handle for git apply")?;
+        let mut proc = spawn_windows_process_in_job(
+            "git",
+            &["apply", "--whitespace=nowarn", "-"],
+            Some(repo),
+            &[],
+            None,
+            true,
+            Some(dup_lock),
+        )
+        .map_err(|e| anyhow!("Failed spawning git apply inside Windows Job Object: {e}"))?;
+        let stdin_f = proc.take_stdin();
+        let stderr_f = proc.take_stderr();
+        (proc, stdin_f, stderr_f)
+    };
+    #[cfg(target_os = "linux")]
+    let (mut apply_proc, mut apply_stdin, apply_stderr_pipe) = {
+        let mut lease_fds: Vec<libc::c_int> = Vec::with_capacity(2);
+        if let Some(fd) = repo_apply_lease.raw_fd() {
+            lease_fds.push(fd);
+        }
+        if let Some(fd) = exec_lease.raw_fd() {
+            lease_fds.push(fd);
+        }
+        let mut proc = match spawn_supervised_process_with_exec_handshake(
+            "git",
+            &["apply", "--whitespace=nowarn", "-"],
+            Some(repo),
+            &[],
+            true,
+            &lease_fds,
+            Instant::now() + Duration::from_secs(5),
+        ) {
+            LinuxSpawnHandshakeOutcome::Ready(p) => p,
+            LinuxSpawnHandshakeOutcome::FailedClean(e) => {
+                return Err(anyhow!(
+                    "Failed spawning git apply under Linux subreaper supervisor: {e}"
+                ));
+            }
+            LinuxSpawnHandshakeOutcome::StillLive(p, e) => {
+                // Codex R52 P1 #3: NEVER `SIGKILL` a suspended supervisor alone and drop leases
+                // while its grandchild could still be alive! Keep SQLite safely in `applying_pre`
+                // (zero patch bytes written!) and hand `proc` + BOTH leases to the unbounded reaper.
+                apply_claim.disarmed = true;
+                handoff_to_process_reaper(
+                    p,
+                    Some(Box::new((
+                        Arc::clone(&exec_lease),
+                        Arc::clone(&repo_apply_lease),
+                    ))),
+                );
+                return Err(anyhow!(
+                    "Linux subreaper supervisor startup timed out while live; reaper holding leases until exit: {e}"
+                ));
+            }
+        };
+        if let Some(stdout_f) = proc.take_stdout() {
+            if let Err(io_err) = spawn_supervised_io_thread("eqx-apply-stdout", move || {
+                let _ = read_pipe_capped_and_drain(stdout_f, 4096);
+            }) {
+                // Codex R47 P2 #7 + R48 P2 #3: Still in `applying_pre` with zero patch bytes written!
+                // Drop stdin so `git apply` gets immediate EOF; if clean, `ApplyClaimGuard::drop`
+                // releases `applying_pre -> succeeded` (or stays recoverable `applying_pre` on SQLite
+                // fault!). If process refuses to exit, disarm guard and hand off BOTH leases to reaper
+                // so row remains recoverable `applying_pre` until leases release.
+                drop(proc.take_stdin());
+                if !proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true) {
+                    apply_claim.disarmed = true;
+                    handoff_to_process_reaper(
+                        proc,
+                        Some(Box::new((
+                            Arc::clone(&exec_lease),
+                            Arc::clone(&repo_apply_lease),
+                        ))),
+                    );
+                }
+                return Err(anyhow!(
+                    "Failed spawning stdout reader thread for git apply: {io_err}"
+                ));
+            }
+        }
+        let stdin_f = proc.take_stdin();
+        let stderr_f = proc.take_stderr();
+        (proc, stdin_f, stderr_f)
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let (mut apply_proc, mut apply_stdin, apply_stderr_pipe) = {
+        use std::os::unix::process::CommandExt;
+        let mut apply_cmd = Command::new("git");
+        apply_cmd
+            .arg("-C")
+            .arg(repo)
+            .args(["apply", "--whitespace=nowarn", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        apply_cmd.process_group(0);
+        let repo_fd = repo_apply_lease.raw_fd();
+        let wo_fd = exec_lease.raw_fd();
+        unsafe {
+            apply_cmd.pre_exec(move || {
+                if let Some(fd) = repo_fd {
+                    if libc::dup(fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(fd) = wo_fd {
+                    if libc::dup(fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = apply_cmd.spawn().context("Failed spawning git apply")?;
+        let stdin_f = child.stdin.take();
+        let stderr_f = child.stderr.take();
+        (SupervisedProcess::from_unix_pgid_child(child), stdin_f, stderr_f)
+    };
+
+    // Drain `stderr` concurrently (draining to EOF past cap) while writing patch bytes to `stdin`.
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if let Err(io_err) = spawn_supervised_io_thread("eqx-apply-stderr", move || {
+        let buf = apply_stderr_pipe
+            .map(|r| read_pipe_capped_and_drain(r, 512 * 1024))
+            .unwrap_or_default();
+        let _ = err_tx.send(buf);
+    }) {
+        // Codex R47 P2 #7 + R48 P2 #3: Still in `applying_pre` with zero patch bytes written!
+        drop(apply_stdin);
+        if !apply_proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true) {
+            apply_claim.disarmed = true;
+            handoff_to_process_reaper(
+                apply_proc,
+                Some(Box::new((
+                    Arc::clone(&exec_lease),
+                    Arc::clone(&repo_apply_lease),
+                ))),
+            );
+        }
+        return Err(anyhow!(
+            "Failed spawning stderr reader thread for git apply: {io_err}"
+        ));
+    }
+
+    // Codex R31 P2 #8 + R48 P2 #3: Advance to Phase-2 (`applying_post`) AND disarm pre-apply
+    // rollback ONLY AFTER `git apply` and ALL required I/O reader threads have spawned cleanly,
+    // immediately before writing the very first patch byte to stdin!
+    match db.mark_work_order_applying_post(wo_id) {
+        Ok(true) => {
+            apply_claim.disarmed = true;
+        }
+        Ok(false) => {
+            drop(apply_stdin);
+            if !apply_proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true)
+            {
+                apply_claim.disarmed = true;
+                handoff_to_process_reaper(
+                    apply_proc,
+                    Some(Box::new((
+                        Arc::clone(&exec_lease),
+                        Arc::clone(&repo_apply_lease),
+                    ))),
+                );
+            }
+            return Err(anyhow!(
+                "Recusado: Work Order `{wo_id}` perdeu o estado `applying_pre` antes de enviar o patch para `git apply`."
+            ));
+        }
+        Err(e) => {
+            drop(apply_stdin);
+            if !apply_proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true)
+            {
+                apply_claim.disarmed = true;
+                handoff_to_process_reaper(
+                    apply_proc,
+                    Some(Box::new((
+                        Arc::clone(&exec_lease),
+                        Arc::clone(&repo_apply_lease),
+                    ))),
+                );
+            }
+            return Err(e).context(format!(
+                "Failed advancing Work Order `{wo_id}` to `applying_post` before piping patch"
+            ));
+        }
+    }
+
+    let write_res = if let Some(mut stdin) = apply_stdin.take() {
+        stdin.write_all(&raw_diff)
+    } else {
+        Ok(())
+    };
+    let wait_res = apply_proc.wait_blocking();
+    // Confirm ZERO lingering descendants (e.g. Git smudge/clean filters) remain before releasing
+    // checkout leases! If any descendant refuses to die in 2s, hand off to unbounded reaper holding BOTH leases.
+    let tree_clean = apply_proc.confirm_empty_or_terminate(
+        Instant::now() + Duration::from_secs(2),
+        write_res.is_err() || wait_res.is_err(),
+    );
+    if !tree_clean {
+        handoff_to_process_reaper(
+            apply_proc,
+            Some(Box::new((
+                Arc::clone(&exec_lease),
+                Arc::clone(&repo_apply_lease),
+            ))),
+        );
+        let _ = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease);
+        return Err(anyhow!(
+            "git apply deixou processo(s) descendente(s) ativo(s); reaper mantendo locks até encerramento completo."
+        ));
+    }
+    let stderr_bytes = err_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
+    let exit_code = match (write_res, wait_res) {
+        (Ok(()), Ok(code)) => code,
+        (Err(we), Ok(code)) if code != 0 => {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let _ = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease);
+            return Err(anyhow!("git apply failed ({we}): {stderr}"));
+        }
+        (Err(we), _) => {
+            let _ = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease);
+            return Err(anyhow!("Failed piping verified patch bytes to git apply stdin: {we}"));
+        }
+        (Ok(()), Err(e)) => {
+            let _ = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease);
+            return Err(anyhow!("Failed waiting for git apply: {e}"));
+        }
+    };
+
+    if exit_code != 0 {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let _ = db.reconcile_abandoned_apply_under_lease(wo_id, &exec_lease);
+        return Err(anyhow!("git apply failed: {stderr}"));
+    }
+
+    // Codex R37 P1 #5 + R38 P1 #4 + R39 P1 #1 + R42 P1 #1/#2:
+    // Re-verify working-tree diff, Git index, `HEAD`, index flags, and raw file digests read-only
+    // AFTER `git apply` against `certified_wt_fp`, THEN atomically quarantine-rename `wt` to a
+    // private sibling directory and re-verify ONE FINAL TIME inside the quarantined directory
+    // before deleting! Any late file written during hashing is caught inside the quarantine and
+    // atomically restored back to `wt` with ZERO data loss!
+    let post_apply_wt_fp = capture_worktree_diff_bytes_readonly_with_mode(wt, true)
+        .ok()
+        .and_then(|after_bytes| {
+            let after_sha = sha256_bytes(&after_bytes);
+            if after_sha != live_sha {
+                return None;
+            }
+            capture_worktree_cleanup_fingerprint(wt, &after_sha)
+                .ok()
+                .and_then(|o| o.into_fingerprint_hash())
+        });
+    // Codex R52 P2 #4: Commit `applying_post -> applied` durably in SQLite STRICTLY BEFORE
+    // deleting the worktree! If `finalize_applied_work_order` fails (e.g., SQLite error/trigger),
+    // the worktree stays 100% intact on disk so subsequent reconciliation never points at a
+    // deleted directory!
     wo.status = "applied".to_string();
-    db.update_work_order(&wo)?;
+    wo.worktree_path = Some(wt_str.clone());
+    if !db.finalize_applied_work_order(&wo)? {
+        return Err(anyhow!(
+            "Falha ao finalizar estado `applied` para `{wo_id}` após aplicação do patch."
+        ));
+    }
+
+    let mut cleanup_outcome = WorktreeCleanupOutcome::PreservedAt {
+        path: wt.to_path_buf(),
+        reason: if certified_wt_fp.is_none() {
+            "worktree ineligible for automatic cleanup (unchanged submodule, special index flag, or missing cert fingerprint)".to_string()
+        } else {
+            "post-certification worktree change detected before cleanup".to_string()
+        },
+    };
+    if let Some(ref cert_fp) = certified_wt_fp {
+        if pre_apply_wt_fp.as_deref() == Some(cert_fp.as_str())
+            && post_apply_wt_fp.as_deref() == Some(cert_fp.as_str())
+        {
+            cleanup_outcome = try_atomic_quarantine_cleanup_worktree(
+                repo,
+                wt,
+                wo.branch_name.as_deref(),
+                &live_sha,
+                cert_fp,
+            );
+        }
+    }
+    let (final_wt_path, final_branch, event_detail) = match &cleanup_outcome {
+        WorktreeCleanupOutcome::Cleaned => (
+            None,
+            None,
+            format!("Applied cleanly to {}", wo.repo_path),
+        ),
+        WorktreeCleanupOutcome::PreservedAt { path, reason } => {
+            tracing::warn!(
+                work_order_id = %wo.id,
+                worktree = %path.display(),
+                reason = %reason,
+                "Worktree preservada intacta"
+            );
+            (
+                Some(path.to_string_lossy().to_string()),
+                wo.branch_name.clone(),
+                format!(
+                    "Applied certified patch to {} (preserved worktree intact at {}: {reason})",
+                    wo.repo_path,
+                    path.display()
+                ),
+            )
+        }
+        WorktreeCleanupOutcome::Incomplete {
+            remaining_worktree,
+            remaining_admin_dir,
+            remaining_branch,
+            reason,
+        } => {
+            tracing::warn!(
+                work_order_id = %wo.id,
+                remaining_worktree = ?remaining_worktree,
+                remaining_admin_dir = ?remaining_admin_dir,
+                remaining_branch = ?remaining_branch,
+                reason = %reason,
+                "Limpeza da worktree incompleta após Apply"
+            );
+            (
+                remaining_worktree
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                remaining_branch.clone(),
+                format!(
+                    "Applied certified patch to {} (cleanup incomplete: {reason}; remaining worktree={:?}, admin={:?}, branch={:?})",
+                    wo.repo_path, remaining_worktree, remaining_admin_dir, remaining_branch
+                ),
+            )
+        }
+    };
+    if final_wt_path != wo.worktree_path || final_branch != wo.branch_name {
+        if let Err(e) = db.update_work_order_worktree_path_if_owned(
+            &wo.id,
+            "applied",
+            &wo.assigned_engine,
+            wo.started_at.as_deref(),
+            final_wt_path.as_deref(),
+            final_branch.as_deref(),
+        ) {
+            tracing::warn!(
+                work_order_id = %wo.id,
+                error = %e,
+                "WorkOrder já finalizado como `applied`, mas falhou atualização pós-limpeza de worktree_path"
+            );
+        }
+    }
+    // Codex R45 P2 #5: Reload the authoritative WorkOrder immediately AFTER `finalize_applied_work_order`
+    // (while `wo` loaded during `applying_pre` had `tokens_saved = 0` from the row mapper!) so BOTH
+    // `record_work_order_applied` AND the returned `WorkOrder` retain the real verified `tokens_saved`!
+    let wo = db
+        .get_work_order(wo_id)?
+        .ok_or_else(|| anyhow!("Work order `{wo_id}` not found after finalizing `applied`"))?;
     if let Ok(cfg_live) = EquinoxConfig::load_or_init() {
         crate::adaptive::record_work_order_applied(db, &cfg_live, &wo);
     }
@@ -4633,12 +8495,15 @@ pub fn apply_worktree_to_repo(db: &Db, wo_id: &str) -> Result<WorkOrder> {
         "offload",
         "equinox",
         &format!("Applied worktree diff: {}", wo.title),
-        &format!("Applied cleanly to {}", wo.repo_path),
+        &event_detail,
         0,
         0,
         Some(&wo.id),
     );
-    Ok(wo)
+    Ok(ApplyWorktreeReport {
+        work_order: wo,
+        cleanup: cleanup_outcome,
+    })
 }
 
 /// Deterministic task category classifier for per-category benchmarks across Work Orders and sessions.
@@ -4788,9 +8653,16 @@ pub fn backfill_historical_work_orders(db: &Db, default_model: &str) -> Result<u
     let all = db.list_work_orders(500)?;
     let mut updated = 0usize;
     for mut wo in all {
-        if wo.status == "running" || wo.status == "queued" {
+        if matches!(
+            wo.status.as_str(),
+            "running" | "queued" | "applying" | "applying_pre" | "applying_post"
+        ) {
             continue;
         }
+        let orig_status = wo.status.clone();
+        let orig_engine = wo.assigned_engine.clone();
+        let orig_started_at = wo.started_at.clone();
+        let orig_quality_score = wo.quality_score;
         let inflated_unverified = wo.verify_passed.is_none() && wo.quality_score > 75;
         let inflated_failed = (matches!(wo.verify_passed, Some(false)) || wo.status == "failed")
             && wo.quality_score > 38;
@@ -4823,17 +8695,41 @@ pub fn backfill_historical_work_orders(db: &Db, default_model: &str) -> Result<u
                 }
             }
         }
-        wo.quality_score = compute_work_order_quality_score(
-            &wo.status,
-            wo.verify_passed,
-            wo.diff_lines_added + wo.diff_lines_removed,
-            wo.steps_taken,
-            wo.max_steps,
-            wo.tool_errors,
-            !wo.files_hint.is_empty(),
-        );
-        db.update_work_order(&wo)?;
-        updated += 1;
+        // Codex R32 P2 #8: ONLY recompute `quality_score` when `needs_score` is true (preserving
+        // any existing score/rework penalty when only category or model repair is needed), AND
+        // respect persisted adaptive rework penalties during recomputation!
+        if needs_score {
+            let mut recomputed = compute_work_order_quality_score(
+                &wo.status,
+                wo.verify_passed,
+                wo.diff_lines_added + wo.diff_lines_removed,
+                wo.steps_taken,
+                wo.max_steps,
+                wo.tool_errors,
+                !wo.files_hint.is_empty(),
+            );
+            if db
+                .get_adaptive_trajectory_by_wo(&wo.id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.rework_detected)
+            {
+                recomputed = recomputed.saturating_sub(28).min(55);
+            }
+            wo.quality_score = recomputed;
+        }
+        // Codex R31 P1 #1 + R32 P2 #8: Narrow CAS metric update conditioned on unchanged
+        // `(status, assigned_engine, started_at, quality_score)` so concurrent Apply/Escalate OR
+        // adaptive rework penalties are NEVER overwritten!
+        if db.update_work_order_backfill_metrics(
+            &wo,
+            &orig_status,
+            &orig_engine,
+            orig_started_at.as_deref(),
+            orig_quality_score,
+        )? {
+            updated += 1;
+        }
     }
     Ok(updated)
 }
@@ -5312,11 +9208,48 @@ fn execute_worker_tool_with_deadline(
             if start > lines.len() {
                 return (true, "(empty or beyond EOF)".to_string());
             }
-            let out: Vec<String> = lines[start - 1..end]
-                .iter()
-                .enumerate()
-                .map(|(i, l)| format!("{}: {}", start + i, l))
-                .collect();
+            if end < start {
+                return (true, "(empty range: end_line < start_line)".to_string());
+            }
+            const MAX_READ_CHARS: usize = 16_000;
+            let mut out: Vec<String> = Vec::new();
+            let mut total_bytes = 0usize;
+            let mut last_included = start.saturating_sub(1);
+            let mut truncated = false;
+            for (i, l) in lines[start - 1..end].iter().enumerate() {
+                let mut formatted = format!("{}: {}", start + i, l);
+                if formatted.len() > MAX_READ_CHARS {
+                    let mut cap = MAX_READ_CHARS;
+                    while cap > 0 && !formatted.is_char_boundary(cap) {
+                        cap -= 1;
+                    }
+                    formatted.truncate(cap);
+                    formatted.push_str("...[line truncated]");
+                    if out.is_empty() {
+                        last_included = start + i;
+                        out.push(formatted);
+                        truncated = true;
+                        break;
+                    } else {
+                        truncated = true;
+                        break;
+                    }
+                }
+                let add_len = formatted.len() + usize::from(!out.is_empty());
+                if !out.is_empty() && total_bytes + add_len > MAX_READ_CHARS {
+                    truncated = true;
+                    break;
+                }
+                total_bytes += add_len;
+                last_included = start + i;
+                out.push(formatted);
+            }
+            if truncated {
+                out.push(format!(
+                    "... [output capped at 16KB after line {last_included} of {}; pass narrower start_line/end_line or use search_text]",
+                    lines.len()
+                ));
+            }
             (true, out.join("\n"))
         }
         "replace_lines" => {
@@ -5705,12 +9638,14 @@ fn extract_verify_error_context_snippet(
 }
 
 /// M19-03: Typed verification runner for mid-loop `run_verify` preserving timeout/spawn/infra provenance!
-fn execute_run_verify_typed(
+fn execute_run_verify_typed_cancellable(
     workspace: &Path,
     repo_root: &Path,
     args: &Value,
     default_verify_cmd: Option<&str>,
     verify_deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    hold_for_reaper: Option<VerifyHoldHandles>,
 ) -> ShellRunOutcome {
     let override_cmd = args
         .get("command")
@@ -5719,7 +9654,14 @@ fn execute_run_verify_typed(
         .filter(|s| !s.is_empty());
     let default_cmd = default_verify_cmd.map(|s| s.trim()).filter(|s| !s.is_empty());
     let run_with_win_py_fallback = |cmd_str: &str| -> ShellRunOutcome {
-        let out = run_shell_in_dir_with_deadline_typed(workspace, Some(repo_root), cmd_str, verify_deadline);
+        let out = run_shell_in_dir_with_deadline_cancellable(
+            workspace,
+            Some(repo_root),
+            cmd_str,
+            verify_deadline,
+            cancel.clone(),
+            hold_for_reaper.clone(),
+        );
         let lower = cmd_str.to_ascii_lowercase();
         let py_rest = if lower.starts_with("python3 ") {
             Some(&cmd_str[8..])
@@ -5734,11 +9676,13 @@ fn execute_run_verify_typed(
             if let Some(rest) = py_rest {
                 if let Some(py_path) = resolve_python_executable(workspace) {
                     let resolved_cmd = format!("\"{}\" {}", py_path.display(), rest);
-                    let py_out = run_shell_in_dir_with_deadline_typed(
+                    let py_out = run_shell_in_dir_with_deadline_cancellable(
                         workspace,
                         Some(repo_root),
                         &resolved_cmd,
                         verify_deadline,
+                        cancel.clone(),
+                        hold_for_reaper.clone(),
                     );
                     if py_out.ok || !is_command_not_found_output(&py_out.output) {
                         return py_out;
@@ -5746,11 +9690,13 @@ fn execute_run_verify_typed(
                 }
                 if crate::config::which_binary("uv").is_some() {
                     let uv_cmd = format!("uv run --no-project python {rest}");
-                    let uv_out = run_shell_in_dir_with_deadline_typed(
+                    let uv_out = run_shell_in_dir_with_deadline_cancellable(
                         workspace,
                         Some(repo_root),
                         &uv_cmd,
                         verify_deadline,
+                        cancel.clone(),
+                        hold_for_reaper.clone(),
                     );
                     if uv_out.ok || !is_command_not_found_output(&uv_out.output) {
                         return uv_out;
@@ -5832,7 +9778,29 @@ pub fn run_shell_in_dir_with_deadline_typed(
     command: &str,
     deadline: Instant,
 ) -> ShellRunOutcome {
+    run_shell_in_dir_with_deadline_cancellable(dir, repo_root, command, deadline, None, None)
+}
+
+fn run_shell_in_dir_with_deadline_cancellable(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    command: &str,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    hold_for_reaper: Option<VerifyHoldHandles>,
+) -> ShellRunOutcome {
     let now = Instant::now();
+    if cancel
+        .as_deref()
+        .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+    {
+        return ShellRunOutcome {
+            ok: false,
+            output: "Verificação cancelada porque o Work Order pai foi cancelado.".to_string(),
+            timed_out: false,
+            infra_error: true,
+        };
+    }
     let effective_deadline = deadline.min(now + Duration::from_secs(90));
     if now >= effective_deadline {
         return ShellRunOutcome {
@@ -5842,43 +9810,27 @@ pub fn run_shell_in_dir_with_deadline_typed(
             infra_error: true,
         };
     }
-    let mut cmd = if cfg!(windows) {
-        if let Some(pwsh) = crate::config::which_binary("pwsh") {
-            let mut c = Command::new(pwsh);
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            c
-        } else {
-            let mut c = Command::new("cmd");
-            c.args(["/C", command]);
-            c
-        }
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-lc", command]);
-        c
-    };
-    cmd.current_dir(dir);
-    cmd.env("VITEST_MAX_WORKERS", "2");
-    cmd.env("VITEST_MIN_WORKERS", "1");
-    cmd.env("JEST_WORKERS", "2");
-    cmd.env("UV_THREADPOOL_SIZE", "2");
+    let mut env_overrides: Vec<(String, std::ffi::OsString)> = vec![
+        ("VITEST_MAX_WORKERS".into(), "2".into()),
+        ("VITEST_MIN_WORKERS".into(), "1".into()),
+        ("JEST_WORKERS".into(), "2".into()),
+        ("UV_THREADPOOL_SIZE".into(), "2".into()),
+    ];
     if std::env::var_os("NODE_OPTIONS").is_none() {
-        cmd.env("NODE_OPTIONS", "--max-old-space-size=2048");
+        env_overrides.push(("NODE_OPTIONS".into(), "--max-old-space-size=2048".into()));
     }
     if let Some(root) = repo_root {
-        if root != dir && root.join("Cargo.toml").is_file() && std::env::var_os("CARGO_TARGET_DIR").is_none() {
-            cmd.env("CARGO_TARGET_DIR", root.join("target"));
+        if root != dir
+            && root.join("Cargo.toml").is_file()
+            && std::env::var_os("CARGO_TARGET_DIR").is_none()
+        {
+            env_overrides.push(("CARGO_TARGET_DIR".into(), root.join("target").into_os_string()));
         }
     }
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    // H17-01: Place verify child in its own Unix process group so timeout termination reliably
-    // kills all spawned descendants (`-pgid`) instead of only the immediate shell!
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    let env_refs: Vec<(&str, &std::ffi::OsStr)> = env_overrides
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
 
     let started = Instant::now();
     // H17-01: Reserve cleanup time strictly INSIDE `effective_deadline` so process-tree termination
@@ -5890,8 +9842,44 @@ pub fn run_shell_in_dir_with_deadline_typed(
         .filter(|&d| d > started)
         .unwrap_or(started);
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let spawn_res = {
+        #[cfg(windows)]
+        {
+            if let Some(pwsh) = crate::config::which_binary("pwsh") {
+                let pwsh_s = pwsh.to_string_lossy().to_string();
+                spawn_windows_process_in_job(
+                    &pwsh_s,
+                    &["-NoProfile", "-NonInteractive", "-Command", command],
+                    Some(dir),
+                    &env_refs,
+                    None,
+                    false,
+                    None,
+                )
+            } else {
+                spawn_windows_process_in_job(
+                    "cmd.exe",
+                    &[],
+                    Some(dir),
+                    &env_refs,
+                    Some(&format!("/C {command}")),
+                    false,
+                    None,
+                )
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let lease_fds: Vec<libc::c_int> = hold_for_reaper
+                .as_ref()
+                .map(|h| h.raw_fds())
+                .unwrap_or_default();
+            spawn_supervised_process("sh", &["-lc", command], Some(dir), &env_refs, &lease_fds)
+        }
+    };
+
+    let mut proc = match spawn_res {
+        Ok(p) => p,
         Err(e) => {
             return ShellRunOutcome {
                 ok: false,
@@ -5901,39 +9889,78 @@ pub fn run_shell_in_dir_with_deadline_typed(
             };
         }
     };
-    let pid = child.id();
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = proc.take_stdout();
+    let stderr_pipe = proc.take_stderr();
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(r) = stdout_pipe {
-            let _ = r.take(512 * 1024).read_to_end(&mut buf);
-        }
+    // Codex R46 P2 #7: Use fallible `thread::Builder::spawn` so PID/thread exhaustion NEVER
+    // panics past supervisor reaping and lease handoff!
+    let reader_err = spawn_supervised_io_thread("eqx-verify-stdout", move || {
+        let buf = stdout_pipe
+            .map(|r| read_pipe_capped_and_drain(r, 512 * 1024))
+            .unwrap_or_default();
         let _ = out_tx.send(buf);
+    })
+    .err()
+    .or_else(|| {
+        spawn_supervised_io_thread("eqx-verify-stderr", move || {
+            let buf = stderr_pipe
+                .map(|r| read_pipe_capped_and_drain(r, 512 * 1024))
+                .unwrap_or_default();
+            let _ = err_tx.send(buf);
+        })
+        .err()
     });
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(r) = stderr_pipe {
-            let _ = r.take(512 * 1024).read_to_end(&mut buf);
+    if let Some(io_err) = reader_err {
+        let clean = proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true);
+        if !clean {
+            handoff_to_process_reaper(proc, hold_for_reaper.map(|h| Box::new(h) as _));
         }
-        let _ = err_tx.send(buf);
-    });
+        return ShellRunOutcome {
+            ok: false,
+            output: format!("Command I/O reader thread spawn error: {io_err}"),
+            timed_out: false,
+            infra_error: true,
+        };
+    }
 
-    // Poll strictly against `wait_deadline` (reserving cleanup budget inside `effective_deadline`)!
+    // Codex R34 P1 #3 + R35 P1 #3/#4 & P2 #6: Check cancellation FIRST, poll child exit, then
+    // confirm the ENTIRE process tree (Windows atomic Job Object / Linux PR_SET_CHILD_SUBREAPER
+    // ECHILD / Unix process group) is 100% EMPTY BEFORE releasing verification holds!
     let mut timed_out = false;
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
+    let mut cancelled = false;
+    let mut exit_code_res: Result<i32, String> = loop {
+        if cancel
+            .as_deref()
+            .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+        {
+            cancelled = true;
+            timed_out = true;
+            break Err(
+                "Verificação cancelada porque o Work Order pai foi cancelado e sua árvore de processos foi encerrada."
+                    .to_string(),
+            );
+        }
+        match proc.try_wait_child() {
+            Ok(Some(code)) => {
+                if cancel
+                    .as_deref()
+                    .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+                {
+                    cancelled = true;
+                    timed_out = true;
+                    break Err(
+                        "Verificação cancelada porque o Work Order pai foi cancelado e sua árvore de processos foi encerrada."
+                            .to_string(),
+                    );
+                }
+                break Ok(code);
+            }
             Ok(None) => {
                 let rem = wait_deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     timed_out = true;
-                    kill_process_tree(pid, &mut child, effective_deadline);
                     break Err(format!(
                         "verify_cmd timed out after {:.1}s (absolute SLA deadline) and its process tree was terminated to protect host RAM.",
                         started.elapsed().as_secs_f32()
@@ -5942,19 +9969,50 @@ pub fn run_shell_in_dir_with_deadline_typed(
                 std::thread::sleep(rem.min(Duration::from_millis(40)));
             }
             Err(e) => {
-                kill_process_tree(pid, &mut child, effective_deadline);
                 break Err(format!("Command wait error: {e}"));
             }
         }
     };
 
-    if timed_out {
+    let cleanup_deadline = if cancelled {
+        Instant::now() + Duration::from_millis(350)
+    } else {
+        effective_deadline
+    };
+    let force_kill = timed_out || exit_code_res.is_err();
+    let tree_empty = proc.confirm_empty_or_terminate(cleanup_deadline, force_kill);
+    if !tree_empty {
+        let boxed_hold: Option<Box<dyn std::any::Any + Send + 'static>> =
+            hold_for_reaper.map(|h| Box::new(h) as Box<dyn std::any::Any + Send + 'static>);
+        handoff_to_process_reaper(proc, boxed_hold);
+        let msg = match exit_code_res {
+            Err(e) => e,
+            Ok(_) => "verify_cmd deixou processo(s) descendente(s) em segundo plano; reaper persistente mantendo leases e gate de verificação até confirmação de encerramento.".to_string(),
+        };
         return ShellRunOutcome {
             ok: false,
-            output: exit_status.unwrap_err(),
+            output: msg,
             timed_out: true,
             infra_error: true,
         };
+    }
+
+    if timed_out {
+        return ShellRunOutcome {
+            ok: false,
+            output: exit_code_res.unwrap_err(),
+            timed_out: true,
+            infra_error: true,
+        };
+    }
+    if cancel
+        .as_deref()
+        .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+    {
+        exit_code_res = Err(
+            "Verificação cancelada porque o Work Order pai foi cancelado e sua árvore de processos foi encerrada."
+                .to_string(),
+        );
     }
     // H16-01 + H17-01: Recompute exact remaining deadline budget BEFORE EACH pipe drain (zero overshoot!)
     let rem_out = effective_deadline.saturating_duration_since(Instant::now());
@@ -5969,13 +10027,13 @@ pub fn run_shell_in_dir_with_deadline_typed(
     } else {
         err_rx.recv_timeout(rem_err.min(Duration::from_millis(250))).unwrap_or_default()
     };
-    match exit_status {
-        Ok(status) => {
+    match exit_code_res {
+        Ok(code) => {
             let stdout = String::from_utf8_lossy(&stdout_bytes);
             let stderr = String::from_utf8_lossy(&stderr_bytes);
             let combined = format!(
                 "exit={} ({:.1}s)\n{}{}",
-                status.code().unwrap_or(-1),
+                code,
                 started.elapsed().as_secs_f32(),
                 stdout,
                 if stderr.trim().is_empty() {
@@ -5985,7 +10043,7 @@ pub fn run_shell_in_dir_with_deadline_typed(
                 }
             );
             ShellRunOutcome {
-                ok: status.success(),
+                ok: code == 0,
                 output: truncate(&combined, 12000),
                 timed_out: false,
                 infra_error: false,
@@ -6000,53 +10058,2211 @@ pub fn run_shell_in_dir_with_deadline_typed(
     }
 }
 
-/// H16-01 + H17-01: Strictly deadline-bounded process-tree termination (Unix kills `-pgid` process
-/// group via `SIGKILL`, Windows runs deadline-bounded `taskkill /T /F`; NEVER exceeds `cleanup_deadline`!).
-fn kill_process_tree(pid: u32, child: &mut std::process::Child, cleanup_deadline: Instant) {
-    #[cfg(unix)]
-    {
-        if pid > 0 && pid <= i32::MAX as u32 {
+/// Codex R34 P1 #3 & #4 + R35 P1 #3/#4 & P2 #6: Cross-platform kernel-enforced supervised process
+/// runner with mandatory descendant containment:
+/// - Windows: `CreateProcessW` with `CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT` + explicit
+///   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, atomic `AssignProcessToJobObject(KILL_ON_JOB_CLOSE)` BEFORE
+///   `ResumeThread`, and `JobObjectBasicAccountingInformation::ActiveProcesses == 0` confirmation.
+///   NEVER falls back to an unsupervised process!
+/// - Linux: unprivileged `fork()` supervisor with `PR_SET_CHILD_SUBREAPER`, second `fork()` + `execve`,
+///   async-signal-safe `/proc` fixed-point descendant sweep, and kernel `waitpid(-1) == ECHILD`
+///   confirmation covering `setsid()` / `start_new_session=True` / double-forked descendants!
+/// - Other Unix (macOS): dedicated process group (`-pgid`) + `kill(-pgid, 0) == ESRCH`.
+#[cfg(windows)]
+struct WinJobObject(usize);
+
+#[cfg(windows)]
+impl WinJobObject {
+    fn new_kill_on_close() -> Result<Self> {
+        use std::ffi::c_void;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: i32,
+                lp_job_object_information: *const c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(anyhow!(
+                "CreateJobObjectW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
             unsafe {
-                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                CloseHandle(handle);
+            }
+            return Err(anyhow!("SetInformationJobObject failed: {err}"));
+        }
+        Ok(Self(handle as usize))
+    }
+
+    fn raw_handle(&self) -> *mut std::ffi::c_void {
+        self.0 as *mut std::ffi::c_void
+    }
+
+    #[cfg(test)]
+    fn assign_process(&self, child: &std::process::Child) -> Result<()> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        }
+        let ok = unsafe { AssignProcessToJobObject(self.0 as *mut c_void, child.as_raw_handle()) };
+        if ok == 0 {
+            return Err(anyhow!(
+                "AssignProcessToJobObject failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        }
+        unsafe {
+            let _ = TerminateJobObject(self.0 as *mut c_void, 1);
+        }
+    }
+
+    fn active_processes(&self) -> Option<u32> {
+        use std::ffi::c_void;
+        const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: i32 = 1;
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicAccountingInformation {
+            total_user_time: i64,
+            total_kernel_time: i64,
+            this_period_total_user_time: i64,
+            this_period_total_kernel_time: i64,
+            total_page_fault_count: u32,
+            total_processes: u32,
+            active_processes: u32,
+            total_terminated_processes: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: i32,
+                lp_job_object_information: *mut c_void,
+                cb_job_object_information_length: u32,
+                lp_return_length: *mut u32,
+            ) -> i32;
+        }
+        let mut acct = JobObjectBasicAccountingInformation::default();
+        let mut ret_len = 0u32;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0 as *mut c_void,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                (&mut acct as *mut JobObjectBasicAccountingInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(acct.active_processes)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.0 as *mut c_void);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinProcessHandle(usize);
+
+#[cfg(windows)]
+impl WinProcessHandle {
+    fn try_wait(&self) -> std::io::Result<Option<i32>> {
+        use std::ffi::c_void;
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        }
+        let w = unsafe { WaitForSingleObject(self.0 as *mut c_void, 0) };
+        if w == WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        if w != WAIT_OBJECT_0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(self.0 as *mut c_void, &mut code) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Some(code as i32))
+    }
+
+    fn wait_blocking(&self) -> std::io::Result<i32> {
+        use std::ffi::c_void;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        }
+        let w = unsafe { WaitForSingleObject(self.0 as *mut c_void, INFINITE) };
+        if w != WAIT_OBJECT_0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(self.0 as *mut c_void, &mut code) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(code as i32)
+    }
+
+    fn terminate(&self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        }
+        unsafe {
+            let _ = TerminateProcess(self.0 as *mut c_void, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinProcessHandle {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.0 as *mut c_void);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn append_win_cmdline_arg(out: &mut Vec<u16>, arg: &str, for_cmd_batch: bool) {
+    // Codex R37 P2 #6: When invoking `.cmd`/`.bat` via `cmd.exe /C`, quote ANY argument containing
+    // Windows shell metacharacters (`&`, `|`, `<`, `>`, `^`, `(`, `)`, `;`, `,`, `=`, `!`, `%`) so
+    // valid workspace paths like `D:\Dev\R&D` NEVER split into separate `cmd.exe` commands!
+    let needs_quotes = arg.is_empty()
+        || arg.bytes().any(|b| {
+            b == b' '
+                || b == b'\t'
+                || b == b'"'
+                || (for_cmd_batch
+                    && matches!(
+                        b,
+                        b'&' | b'|' | b'<' | b'>' | b'^' | b'(' | b')' | b';' | b',' | b'=' | b'!' | b'%'
+                    ))
+        });
+    if !needs_quotes {
+        out.extend(arg.encode_utf16());
+        return;
+    }
+    out.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push(b'\\' as u16);
+            }
+            out.push(b'"' as u16);
+            backslashes = 0;
+        } else if for_cmd_batch && ch == '%' {
+            // Codex R38 P2 #6: `cmd.exe /C` expands `%VAR%` even inside double quotes! Break out
+            // of quotes (doubling any immediately preceding backslashes for `CommandLineToArgvW`),
+            // emit `^%` so `cmd.exe` outputs a literal `%` without env expansion, and reopen `"`.
+            for _ in 0..(backslashes * 2) {
+                out.push(b'\\' as u16);
+            }
+            backslashes = 0;
+            out.push(b'"' as u16);
+            out.push(b'^' as u16);
+            out.push(b'%' as u16);
+            out.push(b'"' as u16);
+        } else {
+            for _ in 0..backslashes {
+                out.push(b'\\' as u16);
+            }
+            backslashes = 0;
+            let mut buf = [0u16; 2];
+            out.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push(b'\\' as u16);
+    }
+    out.push(b'"' as u16);
+}
+
+/// Codex R35 P1 #3 + R36 P1 #3: Spawns a Windows process ATOMICALLY inside a
+/// `WinJobObject(KILL_ON_JOB_CLOSE)` using BOTH `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` AND
+/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` in `STARTUPINFOEXW` — the Windows kernel binds the child to the
+/// Job Object DURING `CreateProcessW` itself, eliminating any suspended-process crash window!
+#[cfg(windows)]
+fn spawn_windows_process_in_job(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+    raw_tail: Option<&str>,
+    pipe_stdin: bool,
+    stdout_override: Option<std::fs::File>,
+) -> std::io::Result<SupervisedProcess> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    type Handle = *mut c_void;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            h_read_pipe: *mut Handle,
+            h_write_pipe: *mut Handle,
+            lp_pipe_attributes: *mut c_void,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(h_object: Handle, dw_mask: u32, dw_flags: u32) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *mut c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    struct RawHandleGuard(Handle);
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
             }
         }
     }
-    #[cfg(windows)]
-    {
-        if Instant::now() < cleanup_deadline {
-            if let Ok(mut tk) = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
+
+    struct AttrListGuard(*mut c_void);
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.0);
+                }
+            }
+        }
+    }
+
+    // Resolve program path & apply Windows extensionless-shim + `.ps1` / `.cmd` / `.bat` resolution
+    // identically to `providers::resolve_windows_cli_invocation` (Codex R37 P2 #6 + #7).
+    let raw_prog: PathBuf = if program.contains('\\') || program.contains('/') {
+        let p = PathBuf::from(program);
+        if p.is_file() {
+            p
+        } else if p.extension().is_none() {
+            [".exe", ".cmd", ".bat", ".ps1"]
+                .iter()
+                .map(|e| PathBuf::from(format!("{}{e}", p.to_string_lossy())))
+                .find(|cand| cand.is_file())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Executable not found: {program}"),
+                    )
+                })?
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Executable not found: {program}"),
+            ));
+        }
+    } else if let Some(found) = crate::config::which_binary(program) {
+        found
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Executable not found on PATH: {program}"),
+        ));
+    };
+    let (resolved_prog, effective_args): (PathBuf, Vec<String>) = if raw_tail.is_none() {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        crate::providers::resolve_windows_cli_invocation(&raw_prog, &owned)
+    } else {
+        (raw_prog, Vec::new())
+    };
+
+    let is_batch = resolved_prog
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+
+    let strip_win_verbatim = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(plain) = s.strip_prefix(r"\\?\") {
+            if plain.len() <= 240 {
+                plain.to_string()
+            } else {
+                s.into_owned()
+            }
+        } else {
+            s.into_owned()
+        }
+    };
+    let prog_display = strip_win_verbatim(&resolved_prog);
+
+    let mut cmdline: Vec<u16> = Vec::new();
+    if let Some(tail) = raw_tail {
+        append_win_cmdline_arg(&mut cmdline, &prog_display, false);
+        cmdline.push(b' ' as u16);
+        cmdline.extend(tail.encode_utf16());
+    } else if is_batch {
+        let cmd_exe = crate::config::which_binary("cmd.exe")
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        append_win_cmdline_arg(&mut cmdline, &strip_win_verbatim(&cmd_exe), false);
+        cmdline.extend(" /C \"".encode_utf16());
+        append_win_cmdline_arg(&mut cmdline, &prog_display, true);
+        for a in &effective_args {
+            cmdline.push(b' ' as u16);
+            append_win_cmdline_arg(&mut cmdline, a, true);
+        }
+        cmdline.push(b'"' as u16);
+    } else {
+        append_win_cmdline_arg(&mut cmdline, &prog_display, false);
+        for a in &effective_args {
+            cmdline.push(b' ' as u16);
+            append_win_cmdline_arg(&mut cmdline, a, false);
+        }
+    }
+    cmdline.push(0);
+
+    // Create mandatory WinJobObject FIRST (fail closed if unavailable!).
+    let job = WinJobObject::new_kill_on_close()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+    let create_pipe_pair = |child_is_writer: bool| -> std::io::Result<(std::fs::File, RawHandleGuard)> {
+        let mut r: Handle = std::ptr::null_mut();
+        let mut w: Handle = std::ptr::null_mut();
+        if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null_mut(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (parent_h, child_h) = if child_is_writer { (r, w) } else { (w, r) };
+        let child_guard = RawHandleGuard(child_h);
+        let parent_file = unsafe { std::fs::File::from_raw_handle(parent_h) };
+        if unsafe { SetHandleInformation(child_guard.0, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((parent_file, child_guard))
+    };
+
+    let (parent_stdin, _stdin_nul_keep, child_stdin_raw, _child_stdin_guard) = if pipe_stdin {
+        let (pf, cg) = create_pipe_pair(false)?;
+        let raw = cg.0;
+        (Some(pf), None, raw, Some(cg))
+    } else {
+        let nul = std::fs::OpenOptions::new().read(true).open("NUL")?;
+        let raw = nul.as_raw_handle();
+        if unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        (None, Some(nul), raw, None)
+    };
+
+    let (parent_stdout, _stdout_ov_keep, child_stdout_raw, _child_stdout_guard) =
+        if let Some(ov_file) = stdout_override {
+            let raw = ov_file.as_raw_handle();
+            if unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
             {
-                while Instant::now() < cleanup_deadline {
-                    match tk.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) => {
-                            let rem = cleanup_deadline.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                break;
-                            }
-                            std::thread::sleep(rem.min(Duration::from_millis(15)));
+                return Err(std::io::Error::last_os_error());
+            }
+            (None, Some(ov_file), raw, None)
+        } else {
+            let (pf, cg) = create_pipe_pair(true)?;
+            let raw = cg.0;
+            (Some(pf), None, raw, Some(cg))
+        };
+
+    let (parent_stderr, child_stderr_guard) = create_pipe_pair(true)?;
+    let child_stderr_raw = child_stderr_guard.0;
+
+    // Build explicit 2-attribute list: PROC_THREAD_ATTRIBUTE_HANDLE_LIST + PROC_THREAD_ATTRIBUTE_JOB_LIST!
+    let mut attr_size: usize = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut attr_size);
+    }
+    if attr_size == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let word_count = (attr_size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
+    let mut attr_buf: Vec<usize> = vec![0usize; word_count.max(1)];
+    if unsafe {
+        InitializeProcThreadAttributeList(attr_buf.as_mut_ptr().cast::<c_void>(), 2, 0, &mut attr_size)
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _attr_guard = AttrListGuard(attr_buf.as_mut_ptr().cast::<c_void>());
+    let mut inherit_handles: [Handle; 3] = [child_stdin_raw, child_stdout_raw, child_stderr_raw];
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_buf.as_mut_ptr().cast::<c_void>(),
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit_handles.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&inherit_handles),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut job_handles: [Handle; 1] = [job.raw_handle()];
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_buf.as_mut_ptr().cast::<c_void>(),
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            job_handles.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&job_handles),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // Build optional UTF-16 environment block when overrides are supplied.
+    let env_block: Option<Vec<u16>> = if env_overrides.is_empty() {
+        None
+    } else {
+        let mut map: std::collections::BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> =
+            std::collections::BTreeMap::new();
+        for (k, v) in std::env::vars_os() {
+            map.insert(k.to_string_lossy().to_ascii_uppercase(), (k, v));
+        }
+        for (k, v) in env_overrides {
+            map.insert(
+                k.to_ascii_uppercase(),
+                (std::ffi::OsString::from(k), (*v).to_os_string()),
+            );
+        }
+        let mut block: Vec<u16> = Vec::new();
+        for (_, (k, v)) in map {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        Some(block)
+    };
+    let cwd_wide: Option<Vec<u16>> = cwd.map(|p| {
+        let normalized = strip_win_verbatim(p);
+        let mut v: Vec<u16> = normalized.encode_utf16().collect();
+        v.push(0);
+        v
+    });
+
+    let mut si_ex = StartupInfoExW {
+        startup_info: StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoExW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: std::ptr::null_mut(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: STARTF_USESTDHANDLES,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: child_stdin_raw,
+            h_std_output: child_stdout_raw,
+            h_std_error: child_stderr_raw,
+        },
+        lp_attribute_list: attr_buf.as_mut_ptr().cast::<c_void>(),
+    };
+    let mut pi = ProcessInformation::default();
+    let mut flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+    if env_block.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
+    let created = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1, // bInheritHandles = TRUE (filtered strictly to PROC_THREAD_ATTRIBUTE_HANDLE_LIST!)
+            flags,
+            env_block
+                .as_ref()
+                .map(|b| b.as_ptr().cast::<c_void>())
+                .unwrap_or(std::ptr::null()),
+            cwd_wide
+                .as_ref()
+                .map(|w| w.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            &mut si_ex.startup_info as *mut StartupInfoW,
+            &mut pi,
+        )
+    };
+    // Close parent's copies of child-end handles IMMEDIATELY so EOF works cleanly!
+    drop(_attr_guard);
+    drop(_child_stdin_guard);
+    drop(_stdin_nul_keep);
+    drop(_child_stdout_guard);
+    drop(_stdout_ov_keep);
+    drop(child_stderr_guard);
+
+    if created == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let proc_handle = WinProcessHandle(pi.h_process as usize);
+    let _thread_guard = RawHandleGuard(pi.h_thread);
+
+    Ok(SupervisedProcess {
+        inner: SupervisedInner::Windows {
+            proc: proc_handle,
+            job,
+        },
+        stdin: parent_stdin,
+        stdout: parent_stdout,
+        stderr: Some(parent_stderr),
+    })
+}
+
+/// Codex R35 P1 #4: Async-signal-safe `/proc/<pid>/stat` PPid reader (ZERO heap allocations).
+#[cfg(target_os = "linux")]
+fn linux_read_ppid_noalloc(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let mut path = [0u8; 48];
+    let mut pos = 0usize;
+    for &b in b"/proc/" {
+        path[pos] = b;
+        pos += 1;
+    }
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    let mut v = pid as u32;
+    if v == 0 {
+        return None;
+    }
+    while v > 0 && dlen < digits.len() {
+        digits[dlen] = b'0' + (v % 10) as u8;
+        v /= 10;
+        dlen += 1;
+    }
+    for i in (0..dlen).rev() {
+        path[pos] = digits[i];
+        pos += 1;
+    }
+    for &b in b"/stat\0" {
+        path[pos] = b;
+        pos += 1;
+    }
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    unsafe {
+        libc::close(fd);
+    }
+    if n <= 0 {
+        return None;
+    }
+    let slice = &buf[..n as usize];
+    let mut rparen = None;
+    for i in (0..slice.len()).rev() {
+        if slice[i] == b')' {
+            rparen = Some(i);
+            break;
+        }
+    }
+    let mut idx = rparen? + 1;
+    while idx < slice.len() && slice[idx] == b' ' {
+        idx += 1;
+    }
+    while idx < slice.len() && slice[idx] != b' ' {
+        idx += 1;
+    }
+    while idx < slice.len() && slice[idx] == b' ' {
+        idx += 1;
+    }
+    let mut ppid: i64 = 0;
+    let mut any_digit = false;
+    while idx < slice.len() && slice[idx].is_ascii_digit() {
+        ppid = ppid
+            .saturating_mul(10)
+            .saturating_add((slice[idx] - b'0') as i64);
+        any_digit = true;
+        idx += 1;
+    }
+    if any_digit && ppid > 0 && ppid <= i32::MAX as i64 {
+        Some(ppid as libc::pid_t)
+    } else {
+        None
+    }
+}
+
+/// Codex R36 P2 #6: Async-signal-safe close of ALL inherited open file descriptors except an
+/// explicit keep-list inside the forked Linux supervisor (which never calls `execve`), so the
+/// supervisor NEVER retains unrelated `flock` execution/Apply leases, SQLite fds, or sockets!
+#[cfg(target_os = "linux")]
+fn linux_close_fds_except(keep: &[libc::c_int]) {
+    let is_kept = |fd: libc::c_int| -> bool { keep.iter().any(|&k| k >= 0 && k == fd) };
+    // Repeat passes closing up to 128 fds per batch so we never mutate the open dir stream mid-read
+    // and never depend on any upper limit on open fds!
+    loop {
+        let dir_fd = unsafe {
+            libc::open(
+                b"/proc/self/fd\0".as_ptr().cast::<libc::c_char>(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            for fd in 3..4096 {
+                if !is_kept(fd) {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+            }
+            return;
+        }
+        let mut to_close = [-1 as libc::c_int; 128];
+        let mut close_count = 0usize;
+        let mut dir_buf = [0u8; 4096];
+        loop {
+            let nread = unsafe {
+                libc::syscall(
+                    libc::SYS_getdents64,
+                    dir_fd,
+                    dir_buf.as_mut_ptr(),
+                    dir_buf.len(),
+                )
+            };
+            if nread <= 0 {
+                break;
+            }
+            let mut bpos = 0usize;
+            let nread_u = nread as usize;
+            while bpos + 19 <= nread_u {
+                let reclen = u16::from_ne_bytes([dir_buf[bpos + 16], dir_buf[bpos + 17]]) as usize;
+                if reclen < 19 || bpos + reclen > nread_u {
+                    break;
+                }
+                let name_start = bpos + 19;
+                let mut name_end = name_start;
+                while name_end < bpos + reclen && dir_buf[name_end] != 0 {
+                    name_end += 1;
+                }
+                let name = &dir_buf[name_start..name_end];
+                if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
+                    let mut v: i64 = 0;
+                    for &b in name {
+                        v = v.saturating_mul(10).saturating_add((b - b'0') as i64);
+                    }
+                    if v >= 0 && v <= i32::MAX as i64 {
+                        let fd = v as libc::c_int;
+                        if fd != dir_fd && !is_kept(fd) && close_count < to_close.len() {
+                            to_close[close_count] = fd;
+                            close_count += 1;
                         }
                     }
                 }
-                let _ = tk.kill();
-                let _ = tk.try_wait();
+                bpos += reclen;
+            }
+        }
+        unsafe {
+            libc::close(dir_fd);
+        }
+        if close_count == 0 {
+            break;
+        }
+        for i in 0..close_count {
+            unsafe {
+                libc::close(to_close[i]);
             }
         }
     }
-    let _ = child.kill();
-    while Instant::now() < cleanup_deadline {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
-            Ok(None) => {
-                let rem = cleanup_deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
+}
+
+/// Codex R35 P1 #4 + R36 P2 #5: Unbounded streaming `/proc` direct-children sweep (ZERO fixed-size
+/// host process-list cap, ZERO heap allocations!). Kills EVERY direct child whose `PPid == sup_pid`;
+/// because `sup_pid` is a `PR_SET_CHILD_SUBREAPER`, killing direct children causes the kernel to
+/// atomically reparent deeper/detached (`setsid()`) descendants directly to `sup_pid`, where the
+/// very next sweep terminates them until `waitpid(-1)` returns `ECHILD`!
+#[cfg(target_os = "linux")]
+fn linux_kill_subreaper_descendants(sup_pid: libc::pid_t) {
+    let proc_fd = unsafe {
+        libc::open(
+            b"/proc\0".as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if proc_fd < 0 {
+        return;
+    }
+    let mut dir_buf = [0u8; 4096];
+    loop {
+        let nread = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                proc_fd,
+                dir_buf.as_mut_ptr(),
+                dir_buf.len(),
+            )
+        };
+        if nread <= 0 {
+            break;
+        }
+        let mut bpos = 0usize;
+        let nread_u = nread as usize;
+        while bpos + 19 <= nread_u {
+            let reclen = u16::from_ne_bytes([dir_buf[bpos + 16], dir_buf[bpos + 17]]) as usize;
+            if reclen < 19 || bpos + reclen > nread_u {
+                break;
+            }
+            let name_start = bpos + 19;
+            let mut name_end = name_start;
+            while name_end < bpos + reclen && dir_buf[name_end] != 0 {
+                name_end += 1;
+            }
+            let name = &dir_buf[name_start..name_end];
+            if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
+                let mut p: i64 = 0;
+                for &b in name {
+                    p = p.saturating_mul(10).saturating_add((b - b'0') as i64);
+                }
+                if p > 1 && p <= i32::MAX as i64 && (p as libc::pid_t) != sup_pid {
+                    let pid = p as libc::pid_t;
+                    if linux_read_ppid_noalloc(pid) == Some(sup_pid) {
+                        unsafe {
+                            let _ = libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            bpos += reclen;
+        }
+    }
+    unsafe {
+        libc::close(proc_fd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_supervised_process(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+    keep_lease_fds: &[libc::c_int],
+) -> std::io::Result<SupervisedProcess> {
+    spawn_supervised_process_with_stdin(program, args, cwd, env_overrides, false, keep_lease_fds)
+}
+
+/// Codex R35 P1 #4 + R36 P1 #2/#4 & P2 #5/#6 + R37 P1 #4: Unprivileged Linux
+/// `PR_SET_CHILD_SUBREAPER` process tree launcher. Retains ONLY the caller's explicit `keep_lease_fds`
+/// inside the supervisor (closing them in the grandchild BEFORE `execve`!) so `flock` execution &
+/// verification leases survive daemon `SIGKILL` until every single descendant exits (`ECHILD`),
+/// while immediately closing all unrelated fds (SQLite, sockets, sibling leases)!
+#[cfg(target_os = "linux")]
+fn spawn_supervised_process_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+    pipe_stdin: bool,
+    keep_lease_fds: &[libc::c_int],
+) -> std::io::Result<SupervisedProcess> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let resolved_exe: PathBuf = if program.contains('/') {
+        let p = PathBuf::from(program);
+        if p.is_file() {
+            p
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Executable not found: {program}"),
+            ));
+        }
+    } else if let Some(found) = crate::config::which_binary(program) {
+        found
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Executable not found on PATH: {program}"),
+        ));
+    };
+    // Codex R50 P2 #3: Canonicalize/absolutize relative executable paths (e.g. `PATH=usr/bin:...`)
+    // BEFORE the grandchild calls `chdir(cwd)`, preventing spurious `ENOENT` in `execve`!
+    let resolved_exe = if resolved_exe.is_relative() {
+        std::env::current_dir()?.join(&resolved_exe)
+    } else {
+        resolved_exe
+    };
+
+    let exe_c = CString::new(resolved_exe.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut argv_c: Vec<CString> = Vec::with_capacity(args.len() + 1);
+    argv_c.push(exe_c.clone());
+    for a in args {
+        argv_c.push(
+            CString::new(*a)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+        );
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let mut env_map: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+        std::env::vars_os().collect();
+    for (k, v) in env_overrides {
+        env_map.insert(std::ffi::OsString::from(k), (*v).to_os_string());
+    }
+    let mut envp_c: Vec<CString> = Vec::with_capacity(env_map.len());
+    for (k, v) in env_map {
+        let mut bytes = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+        bytes.extend_from_slice(k.as_bytes());
+        bytes.push(b'=');
+        bytes.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(bytes) {
+            envp_c.push(cs);
+        }
+    }
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp_c.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    let cwd_c: Option<CString> = match cwd {
+        Some(p) => Some(
+            CString::new(p.as_os_str().as_bytes())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+        ),
+        None => None,
+    };
+
+    let make_pipe = || -> std::io::Result<[libc::c_int; 2]> {
+        let mut fds = [-1i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fds)
+    };
+    let in_fds = if pipe_stdin { make_pipe()? } else { [-1i32, -1i32] };
+    let close_all = |fds_list: &[[libc::c_int; 2]]| unsafe {
+        for pair in fds_list {
+            if pair[0] >= 0 {
+                libc::close(pair[0]);
+            }
+            if pair[1] >= 0 {
+                libc::close(pair[1]);
+            }
+        }
+    };
+    let out_fds = match make_pipe() {
+        Ok(f) => f,
+        Err(e) => {
+            close_all(&[in_fds]);
+            return Err(e);
+        }
+    };
+    let err_fds = match make_pipe() {
+        Ok(f) => f,
+        Err(e) => {
+            close_all(&[in_fds, out_fds]);
+            return Err(e);
+        }
+    };
+    let ctl_fds = match make_pipe() {
+        Ok(f) => f,
+        Err(e) => {
+            close_all(&[in_fds, out_fds, err_fds]);
+            return Err(e);
+        }
+    };
+    let st_fds = match make_pipe() {
+        Ok(f) => f,
+        Err(e) => {
+            close_all(&[in_fds, out_fds, err_fds, ctl_fds]);
+            return Err(e);
+        }
+    };
+
+    // Build fixed stack keep-lists BEFORE `fork()` (zero heap allocs in forked supervisor!).
+    let mut keep_arr = [-1 as libc::c_int; 16];
+    let mut keep_len = 0usize;
+    for &fd in &[in_fds[0], out_fds[1], err_fds[1], ctl_fds[0], st_fds[1]] {
+        if fd >= 0 && keep_len < keep_arr.len() {
+            keep_arr[keep_len] = fd;
+            keep_len += 1;
+        }
+    }
+    let mut lease_arr = [-1 as libc::c_int; 8];
+    let mut lease_len = 0usize;
+    for &lfd in keep_lease_fds {
+        if lfd > 2 && lease_len < lease_arr.len() && keep_len < keep_arr.len() {
+            lease_arr[lease_len] = lfd;
+            lease_len += 1;
+            keep_arr[keep_len] = lfd;
+            keep_len += 1;
+        }
+    }
+
+    let parent_pid = std::process::id() as libc::pid_t;
+    let sup_pid = unsafe { libc::fork() };
+    if sup_pid < 0 {
+        let e = std::io::Error::last_os_error();
+        close_all(&[in_fds, out_fds, err_fds, ctl_fds, st_fds]);
+        return Err(e);
+    }
+
+    if sup_pid == 0 {
+        // --- Forked supervisor process: ZERO heap allocations, pure async-signal-safe syscalls! ---
+        // Codex R36 P2 #6 + R37 P1 #4: Close ALL unrelated fds while KEEPING THIS run's explicit
+        // `flock` lease fds open in the supervisor so they survive daemon death until `ECHILD`!
+        linux_close_fds_except(&keep_arr[..keep_len]);
+        unsafe {
+            let write_pkt = |tag: i32, payload: i32| {
+                let mut pkt = [0u8; 8];
+                pkt[..4].copy_from_slice(&tag.to_ne_bytes());
+                pkt[4..8].copy_from_slice(&payload.to_ne_bytes());
+                let _ = libc::write(st_fds[1], pkt.as_ptr().cast::<libc::c_void>(), pkt.len());
+            };
+            if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong, 0, 0, 0) != 0 {
+                let err = *libc::__errno_location();
+                // Codex R45 P1 #4: Certify explicitly (tag=3) that NO command child was ever
+                // created so the parent reaps the supervisor and releases verification leases
+                // cleanly instead of parking holds permanently!
+                write_pkt(3, err);
+                libc::close(st_fds[1]);
+                libc::_exit(126);
+            }
+            // Codex R50 P2 #3: Create an `O_CLOEXEC` exec-error pipe inside the supervisor BEFORE
+            // forking the grandchild so `dup2`/`chdir`/`execve` failures report exact kernel errno
+            // synchronously back to the supervisor (sending `tag=3` instead of `tag=0`!) and NEVER
+            // advance callers like Apply to `applying_post` when the target binary never started!
+            let mut exec_fds = [-1i32; 2];
+            if libc::pipe2(exec_fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                let err = *libc::__errno_location();
+                write_pkt(3, err);
+                libc::close(st_fds[1]);
+                libc::_exit(126);
+            }
+            let sup_self = libc::getpid();
+            let child_pid = libc::fork();
+            if child_pid < 0 {
+                let err = *libc::__errno_location();
+                libc::close(exec_fds[0]);
+                libc::close(exec_fds[1]);
+                write_pkt(3, err);
+                libc::close(st_fds[1]);
+                libc::_exit(126);
+            }
+            if child_pid == 0 {
+                libc::close(exec_fds[0]);
+                libc::close(st_fds[1]);
+                libc::close(ctl_fds[0]);
+                let mut exec_wr = exec_fds[1];
+                if exec_wr <= 2 {
+                    let moved = libc::fcntl(exec_wr, libc::F_DUPFD_CLOEXEC, 3);
+                    if moved >= 0 {
+                        libc::close(exec_wr);
+                        exec_wr = moved;
+                    }
+                }
+                // Untrusted grandchild command MUST NEVER inherit Equinox's lease fds!
+                for &lfd in &lease_arr[..lease_len] {
+                    if lfd > 2 {
+                        libc::close(lfd);
+                    }
+                }
+                let report_exec_err_and_exit = |err: i32| -> ! {
+                    let buf = err.to_ne_bytes();
+                    let _ = libc::write(
+                        exec_wr,
+                        buf.as_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    );
+                    libc::close(exec_wr);
+                    libc::_exit(127);
+                };
+                let _ = libc::setpgid(0, 0);
+                if in_fds[0] >= 0 {
+                    if libc::dup2(in_fds[0], 0) < 0 {
+                        report_exec_err_and_exit(*libc::__errno_location());
+                    }
+                    if in_fds[0] > 2 {
+                        libc::close(in_fds[0]);
+                    }
+                } else {
+                    let devnull = libc::open(
+                        b"/dev/null\0".as_ptr().cast::<libc::c_char>(),
+                        libc::O_RDONLY,
+                    );
+                    if devnull < 0 {
+                        report_exec_err_and_exit(*libc::__errno_location());
+                    }
+                    if libc::dup2(devnull, 0) < 0 {
+                        report_exec_err_and_exit(*libc::__errno_location());
+                    }
+                    if devnull > 2 {
+                        libc::close(devnull);
+                    }
+                }
+                if libc::dup2(out_fds[1], 1) < 0 {
+                    report_exec_err_and_exit(*libc::__errno_location());
+                }
+                if out_fds[1] > 2 {
+                    libc::close(out_fds[1]);
+                }
+                if libc::dup2(err_fds[1], 2) < 0 {
+                    report_exec_err_and_exit(*libc::__errno_location());
+                }
+                if err_fds[1] > 2 {
+                    libc::close(err_fds[1]);
+                }
+                if let Some(ref c) = cwd_c {
+                    if libc::chdir(c.as_ptr()) != 0 {
+                        report_exec_err_and_exit(*libc::__errno_location());
+                    }
+                }
+                libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                report_exec_err_and_exit(*libc::__errno_location());
+            }
+
+            // Supervisor closes grandchild's stdio pipe ends AND exec_fds write end immediately.
+            libc::close(exec_fds[1]);
+            if in_fds[0] >= 0 {
+                libc::close(in_fds[0]);
+            }
+            libc::close(out_fds[1]);
+            libc::close(err_fds[1]);
+
+            // Codex R51 P2 #5 & #6 + R52 P1 #3 & P2 #6: Poll BOTH `exec_fds[0]` AND `ctl_fds[0]`
+            // in 25ms ticks (aborting IMMEDIATELY on parent `ctl_fds[0]` cancel/EOF or parent exit)
+            // so verification callers enforce their EXACT absolute deadline (`timed_out: true`!)
+            // with ZERO arbitrary startup delay!
+            let mut exec_err_buf = [0u8; 4];
+            let mut exec_err_read = 0usize;
+            let mut exec_aborted_errno: i32 = 0;
+            while exec_err_read < exec_err_buf.len() {
+                if libc::getppid() != parent_pid {
+                    exec_aborted_errno = libc::ECANCELED;
                     break;
                 }
-                std::thread::sleep(rem.min(Duration::from_millis(15)));
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: exec_fds[0],
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: ctl_fds[0],
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let prc = libc::poll(pfds.as_mut_ptr(), 2, 25);
+                if prc < 0 {
+                    if *libc::__errno_location() == libc::EINTR {
+                        continue;
+                    }
+                    exec_aborted_errno = *libc::__errno_location();
+                    break;
+                }
+                if prc == 0 {
+                    continue;
+                }
+                if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    exec_aborted_errno = libc::ECANCELED;
+                    break;
+                }
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    let n = libc::read(
+                        exec_fds[0],
+                        exec_err_buf[exec_err_read..]
+                            .as_mut_ptr()
+                            .cast::<libc::c_void>(),
+                        exec_err_buf.len() - exec_err_read,
+                    );
+                    if n > 0 {
+                        exec_err_read += n as usize;
+                    } else if n == 0 {
+                        break;
+                    } else if *libc::__errno_location() == libc::EINTR {
+                        continue;
+                    } else {
+                        exec_aborted_errno = *libc::__errno_location();
+                        break;
+                    }
+                }
+            }
+            libc::close(exec_fds[0]);
+
+            // Codex R51 P2 #5: On 0-byte EOF, verify kernel `PF_FORKNOEXEC` (`0x40`) in
+            // `/proc/<child_pid>/stat` field 9 (`flags`) BEFORE reaping! Every newly forked task
+            // keeps `PF_FORKNOEXEC` set until `execve()` actually succeeds (even as a zombie after
+            // pre-exec `SIGKILL`!), cleanly distinguishing `SIGKILL` before `execve` from real exec!
+            if exec_err_read == 0 && exec_aborted_errno == 0 {
+                match linux_proc_pid_has_forknoexec(child_pid) {
+                    Some(false) => {}
+                    Some(true) => exec_aborted_errno = libc::ESRCH,
+                    None => exec_aborted_errno = libc::EIO,
+                }
+            }
+
+            if exec_err_read > 0 || exec_aborted_errno != 0 {
+                let fail_errno = if exec_err_read > 0 {
+                    if exec_err_read == 4 {
+                        i32::from_ne_bytes(exec_err_buf)
+                    } else {
+                        libc::ENOEXEC
+                    }
+                } else {
+                    exec_aborted_errno
+                };
+                let _ = libc::kill(-child_pid, libc::SIGKILL);
+                let _ = libc::kill(child_pid, libc::SIGKILL);
+                linux_kill_subreaper_descendants(sup_self);
+                let mut ws: libc::c_int = 0;
+                loop {
+                    let w = libc::waitpid(-1, &mut ws, 0);
+                    if w < 0 {
+                        let e = *libc::__errno_location();
+                        if e == libc::EINTR {
+                            continue;
+                        }
+                        if e == libc::ECHILD {
+                            break;
+                        }
+                        break;
+                    }
+                }
+                write_pkt(3, fail_errno);
+                libc::close(st_fds[1]);
+                libc::close(ctl_fds[0]);
+                libc::_exit(126);
+            }
+            // Report grandchild PID (tag=0) ONLY AFTER `prctl`, `fork`, `chdir`, AND `execve` ALL succeeded!
+            write_pkt(0, child_pid as i32);
+
+            let mut child_reported = false;
+            let mut killing = false;
+            let mut ctl_fd: libc::c_int = ctl_fds[0];
+            loop {
+                loop {
+                    let mut wstatus: libc::c_int = 0;
+                    let w = libc::waitpid(-1, &mut wstatus, libc::WNOHANG);
+                    if w > 0 {
+                        if w == child_pid && !child_reported {
+                            child_reported = true;
+                            let code: i32 = if libc::WIFEXITED(wstatus) {
+                                libc::WEXITSTATUS(wstatus)
+                            } else if libc::WIFSIGNALED(wstatus) {
+                                128 + libc::WTERMSIG(wstatus)
+                            } else {
+                                -1
+                            };
+                            write_pkt(1, code);
+                            // Direct child exited: immediately kill any lingering detached descendants!
+                            killing = true;
+                        }
+                        continue;
+                    }
+                    if w == -1 && *libc::__errno_location() == libc::ECHILD {
+                        // Codex R36 P1 #2: Emit explicit ECHILD ack (tag=2) EXCLUSIVELY after
+                        // kernel confirms ZERO descendants remain in the subreaper tree!
+                        write_pkt(2, 0);
+                        libc::close(st_fds[1]);
+                        if ctl_fd >= 0 {
+                            libc::close(ctl_fd);
+                        }
+                        libc::_exit(0);
+                    }
+                    break;
+                }
+
+                if killing {
+                    // Codex R38 P1 #3: ONLY signal `-child_pid` while `child_pid` has NOT yet been
+                    // reaped (so the kernel guarantees its PID/PGID cannot be recycled!). Once
+                    // `child_pid` is reaped, orphaned descendants are reparented directly to this
+                    // `PR_SET_CHILD_SUBREAPER` and killed strictly by live `ppid == sup_self`!
+                    if !child_reported {
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                    }
+                    linux_kill_subreaper_descendants(sup_self);
+                }
+
+                // Codex R38 P2 #5: Close `ctl_fd` once EOF/`POLLHUP`/`POLLERR` is observed and fall
+                // back to bounded `nanosleep(15ms)` instead of busy-spinning on a HUP descriptor!
+                if ctl_fd >= 0 {
+                    let mut pfd = libc::pollfd {
+                        fd: ctl_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let prc = libc::poll(&mut pfd, 1, if killing { 15 } else { 25 });
+                    if prc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        let mut drain = [0u8; 16];
+                        let n = libc::read(
+                            ctl_fd,
+                            drain.as_mut_ptr().cast::<libc::c_void>(),
+                            drain.len(),
+                        );
+                        killing = true;
+                        if n <= 0 || (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                            libc::close(ctl_fd);
+                            ctl_fd = -1;
+                        }
+                    }
+                } else {
+                    let ts = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 15_000_000,
+                    };
+                    let _ = libc::nanosleep(&ts, std::ptr::null_mut());
+                }
+                if libc::getppid() != parent_pid {
+                    killing = true;
+                }
+            }
+        }
+    }
+
+    // Parent closes supervisor-side pipe ends and immediately sets `O_NONBLOCK` on `st_fds[0]`.
+    // Codex R52 P2 #6: Non-blocking spawn returns IMMEDIATELY so verification callers enforce their
+    // exact absolute deadline (e.g., 1,100ms -> `timed_out: true`!) while `apply_worktree_to_repo_detailed`
+    // explicitly calls `spawn_supervised_process_with_exec_handshake` below!
+    unsafe {
+        if in_fds[0] >= 0 {
+            libc::close(in_fds[0]);
+        }
+        libc::close(out_fds[1]);
+        libc::close(err_fds[1]);
+        libc::close(ctl_fds[0]);
+        libc::close(st_fds[1]);
+        let fl = libc::fcntl(st_fds[0], libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(st_fds[0], libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+
+    let stdin_file = if in_fds[1] >= 0 {
+        Some(unsafe { std::fs::File::from_raw_fd(in_fds[1]) })
+    } else {
+        None
+    };
+    let stdout_file = unsafe { std::fs::File::from_raw_fd(out_fds[0]) };
+    let stderr_file = unsafe { std::fs::File::from_raw_fd(err_fds[0]) };
+    let ctl_file = unsafe { std::fs::File::from_raw_fd(ctl_fds[1]) };
+    let st_file = unsafe { std::fs::File::from_raw_fd(st_fds[0]) };
+
+    Ok(SupervisedProcess {
+        inner: SupervisedInner::LinuxSubreaper {
+            sup_pid,
+            ctl_write: Some(ctl_file),
+            status_read: st_file,
+            status_partial: [0u8; 8],
+            status_partial_len: 0,
+            exec_ready: false,
+            cached_child_exit: None,
+            echild_acked: false,
+            init_failed_no_child: None,
+            sup_reaped: false,
+            sup_exit_ok: false,
+        },
+        stdin: stdin_file,
+        stdout: Some(stdout_file),
+        stderr: Some(stderr_file),
+    })
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxSpawnHandshakeOutcome {
+    Ready(SupervisedProcess),
+    FailedClean(std::io::Error),
+    StillLive(SupervisedProcess, std::io::Error),
+}
+
+/// Codex R49 P2 #2 + R51 P2 #5/#6 + R52 P1 #3: Spawns under the Linux subreaper supervisor and
+/// waits up to `handshake_deadline` for `tag=0` (`execve` + `PF_FORKNOEXEC == 0` confirmed!) or
+/// `tag=3` (clean pre-exec failure). On timeout while supervisor is still alive/suspended, NEVER
+/// `SIGKILL`s `sup_pid` alone and NEVER drops leases — returns `StillLive(proc, err)` so the caller
+/// hands `proc` + leases directly to `handoff_to_process_reaper`!
+#[cfg(target_os = "linux")]
+fn spawn_supervised_process_with_exec_handshake(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+    pipe_stdin: bool,
+    keep_lease_fds: &[libc::c_int],
+    handshake_deadline: Instant,
+) -> LinuxSpawnHandshakeOutcome {
+    use std::os::unix::io::AsRawFd;
+    let mut proc = match spawn_supervised_process_with_stdin(
+        program,
+        args,
+        cwd,
+        env_overrides,
+        pipe_stdin,
+        keep_lease_fds,
+    ) {
+        Ok(p) => p,
+        Err(e) => return LinuxSpawnHandshakeOutcome::FailedClean(e),
+    };
+    loop {
+        let saw_eof = proc.drain_linux_status_packets();
+        let (exec_ready, init_failed, st_fd) = {
+            let SupervisedInner::LinuxSubreaper {
+                exec_ready,
+                init_failed_no_child,
+                status_read,
+                ..
+            } = &proc.inner;
+            (*exec_ready, *init_failed_no_child, status_read.as_raw_fd())
+        };
+        if exec_ready {
+            return LinuxSpawnHandshakeOutcome::Ready(proc);
+        }
+        if let Some(errno) = init_failed {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!(
+                    "Linux subreaper supervisor failed during startup before target execution (errno={errno})"
+                ),
+            );
+            if proc.confirm_empty_or_terminate(Instant::now() + Duration::from_millis(250), false) {
+                return LinuxSpawnHandshakeOutcome::FailedClean(err);
+            }
+            return LinuxSpawnHandshakeOutcome::StillLive(proc, err);
+        }
+        if saw_eof {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Linux subreaper supervisor exited before confirming target exec",
+            );
+            if proc.confirm_empty_or_terminate(Instant::now() + Duration::from_millis(250), true) {
+                return LinuxSpawnHandshakeOutcome::FailedClean(err);
+            }
+            return LinuxSpawnHandshakeOutcome::StillLive(proc, err);
+        }
+        let rem_ms = handshake_deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        if rem_ms <= 0 {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Timed out waiting for Linux subreaper supervisor startup handshake",
+            );
+            // Signal supervisor cleanly via `ctl_write` (NEVER `SIGKILL` `sup_pid` alone!)
+            if proc.confirm_empty_or_terminate(Instant::now() + Duration::from_millis(250), true) {
+                return LinuxSpawnHandshakeOutcome::FailedClean(err);
+            }
+            return LinuxSpawnHandshakeOutcome::StillLive(proc, err);
+        }
+        let mut pfd = libc::pollfd {
+            fd: st_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pfd, 1, rem_ms.min(50)) };
+    }
+}
+
+/// Pure byte-level `/proc/<pid>/stat` parser (ZERO heap allocations — async-signal-safe!).
+/// Extracts field 9 (`flags`, index 6 after the closing `)` of `comm`) and checks `PF_FORKNOEXEC`
+/// (`0x40`), which the Linux kernel keeps set on every forked task until `execve()` succeeds.
+#[cfg(any(target_os = "linux", test))]
+fn linux_parse_proc_stat_forknoexec(stat_bytes: &[u8]) -> Option<bool> {
+    let rparen = stat_bytes.iter().rposition(|&b| b == b')')?;
+    let mut i = rparen + 1;
+    let mut field_idx = 0usize;
+    while i < stat_bytes.len() {
+        while i < stat_bytes.len() && matches!(stat_bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= stat_bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < stat_bytes.len() && !matches!(stat_bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if field_idx == 6 {
+            let mut flags: u64 = 0;
+            if start == i {
+                return None;
+            }
+            for &b in &stat_bytes[start..i] {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                flags = flags.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+            }
+            const PF_FORKNOEXEC: u64 = 0x0000_0040;
+            return Some((flags & PF_FORKNOEXEC) != 0);
+        }
+        field_idx += 1;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn linux_proc_pid_has_forknoexec(pid: libc::pid_t) -> Option<bool> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut path_buf = [0u8; 40];
+    let prefix = b"/proc/";
+    let suffix = b"/stat\0";
+    let mut pos = 0usize;
+    path_buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    let mut v = pid as u64;
+    while v > 0 {
+        digits[dlen] = b'0' + (v % 10) as u8;
+        dlen += 1;
+        v /= 10;
+    }
+    for k in (0..dlen).rev() {
+        path_buf[pos] = digits[k];
+        pos += 1;
+    }
+    path_buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+    let fd = libc::open(
+        path_buf.as_ptr().cast::<libc::c_char>(),
+        libc::O_RDONLY | libc::O_CLOEXEC,
+    );
+    if fd < 0 {
+        return None;
+    }
+    let mut stat_buf = [0u8; 512];
+    let mut total = 0usize;
+    while total < stat_buf.len() {
+        let n = libc::read(
+            fd,
+            stat_buf[total..].as_mut_ptr().cast::<libc::c_void>(),
+            stat_buf.len() - total,
+        );
+        if n > 0 {
+            total += n as usize;
+        } else if n == 0 {
+            break;
+        } else if *libc::__errno_location() == libc::EINTR {
+            continue;
+        } else {
+            libc::close(fd);
+            return None;
+        }
+    }
+    libc::close(fd);
+    linux_parse_proc_stat_forknoexec(&stat_buf[..total])
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn spawn_supervised_process(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+    keep_lease_fds: &[libc::c_int],
+) -> std::io::Result<SupervisedProcess> {
+    spawn_supervised_process_with_stdin(program, args, cwd, env_overrides, false, keep_lease_fds)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn spawn_supervised_process_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+    pipe_stdin: bool,
+    _keep_lease_fds: &[libc::c_int],
+) -> std::io::Result<SupervisedProcess> {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(if pipe_stdin { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn()?;
+    let stdin_f = child
+        .stdin
+        .take()
+        .map(|s| unsafe { std::fs::File::from_raw_fd(s.into_raw_fd()) });
+    let stdout_f = child
+        .stdout
+        .take()
+        .map(|s| unsafe { std::fs::File::from_raw_fd(s.into_raw_fd()) });
+    let stderr_f = child
+        .stderr
+        .take()
+        .map(|s| unsafe { std::fs::File::from_raw_fd(s.into_raw_fd()) });
+    let mut proc = SupervisedProcess::from_unix_pgid_child(child);
+    proc.stdin = stdin_f;
+    proc.stdout = stdout_f;
+    proc.stderr = stderr_f;
+    Ok(proc)
+}
+
+enum SupervisedInner {
+    #[cfg(windows)]
+    Windows {
+        proc: WinProcessHandle,
+        job: WinJobObject,
+    },
+    #[cfg(target_os = "linux")]
+    LinuxSubreaper {
+        sup_pid: libc::pid_t,
+        ctl_write: Option<std::fs::File>,
+        status_read: std::fs::File,
+        status_partial: [u8; 8],
+        status_partial_len: usize,
+        exec_ready: bool,
+        cached_child_exit: Option<i32>,
+        echild_acked: bool,
+        init_failed_no_child: Option<i32>,
+        sup_reaped: bool,
+        sup_exit_ok: bool,
+    },
+    #[cfg(all(unix, not(target_os = "linux")))]
+    UnixPgid {
+        pid: u32,
+        child: std::process::Child,
+        cached_child_exit: Option<i32>,
+    },
+}
+
+struct SupervisedProcess {
+    inner: SupervisedInner,
+    stdin: Option<std::fs::File>,
+    stdout: Option<std::fs::File>,
+    stderr: Option<std::fs::File>,
+}
+
+impl SupervisedProcess {
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn from_unix_pgid_child(child: std::process::Child) -> Self {
+        let pid = child.id();
+        Self {
+            inner: SupervisedInner::UnixPgid {
+                pid,
+                child,
+                cached_child_exit: None,
+            },
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    fn take_stdin(&mut self) -> Option<std::fs::File> {
+        self.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::fs::File> {
+        self.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<std::fs::File> {
+        self.stderr.take()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_linux_status_packets(&mut self) -> bool {
+        use std::io::Read;
+        let SupervisedInner::LinuxSubreaper {
+            status_read,
+            status_partial,
+            status_partial_len,
+            exec_ready,
+            cached_child_exit,
+            echild_acked,
+            init_failed_no_child,
+            ..
+        } = &mut self.inner;
+        let mut saw_eof = false;
+        loop {
+            match status_read.read(&mut status_partial[*status_partial_len..8]) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    *status_partial_len += n;
+                    if *status_partial_len == 8 {
+                        let tag = i32::from_ne_bytes([
+                            status_partial[0],
+                            status_partial[1],
+                            status_partial[2],
+                            status_partial[3],
+                        ]);
+                        let payload = i32::from_ne_bytes([
+                            status_partial[4],
+                            status_partial[5],
+                            status_partial[6],
+                            status_partial[7],
+                        ]);
+                        *status_partial_len = 0;
+                        match tag {
+                            0 => *exec_ready = true,
+                            1 => *cached_child_exit = Some(payload),
+                            2 => *echild_acked = true,
+                            3 => *init_failed_no_child = Some(payload),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        saw_eof
+    }
+
+    fn try_wait_child(&mut self) -> std::io::Result<Option<i32>> {
+        match &mut self.inner {
+            #[cfg(windows)]
+            SupervisedInner::Windows { proc, .. } => proc.try_wait(),
+            #[cfg(target_os = "linux")]
+            SupervisedInner::LinuxSubreaper { .. } => {
+                let saw_eof = self.drain_linux_status_packets();
+                let SupervisedInner::LinuxSubreaper {
+                    cached_child_exit,
+                    init_failed_no_child,
+                    ..
+                } = &mut self.inner;
+                if let Some(c) = *cached_child_exit {
+                    return Ok(Some(c));
+                }
+                if let Some(errno) = *init_failed_no_child {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("Linux subreaper supervisor failed during initialization before spawning child (errno={errno})"),
+                    ));
+                }
+                if saw_eof {
+                    // Supervisor terminated unexpectedly before child reported exit!
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "Linux subreaper supervisor terminated unexpectedly before reporting child exit",
+                    ));
+                }
+                Ok(None)
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            SupervisedInner::UnixPgid {
+                child,
+                cached_child_exit,
+                ..
+            } => {
+                if let Some(c) = *cached_child_exit {
+                    return Ok(Some(c));
+                }
+                match child.try_wait()? {
+                    Some(st) => {
+                        let code = st.code().unwrap_or(-1);
+                        *cached_child_exit = Some(code);
+                        Ok(Some(code))
+                    }
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
+    fn wait_blocking(&mut self) -> std::io::Result<i32> {
+        match &mut self.inner {
+            #[cfg(windows)]
+            SupervisedInner::Windows { proc, .. } => proc.wait_blocking(),
+            #[cfg(all(unix, not(target_os = "linux")))]
+            SupervisedInner::UnixPgid {
+                child,
+                cached_child_exit,
+                ..
+            } => {
+                if let Some(c) = *cached_child_exit {
+                    return Ok(c);
+                }
+                let st = child.wait()?;
+                let code = st.code().unwrap_or(-1);
+                *cached_child_exit = Some(code);
+                Ok(code)
+            }
+            #[cfg(target_os = "linux")]
+            SupervisedInner::LinuxSubreaper { .. } => loop {
+                if let Some(c) = self.try_wait_child()? {
+                    return Ok(c);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            },
+        }
+    }
+
+    fn signal_terminate_all(&mut self) {
+        match &mut self.inner {
+            #[cfg(windows)]
+            SupervisedInner::Windows { proc, job } => {
+                job.terminate();
+                proc.terminate();
+            }
+            #[cfg(target_os = "linux")]
+            SupervisedInner::LinuxSubreaper { ctl_write, .. } => {
+                use std::io::Write;
+                // Codex R39 P1 #2: Signal ONLY the live subreaper via `ctl_write`. If the
+                // subreaper itself died unexpectedly without `ECHILD` ack, we NEVER send numeric
+                // `kill(-grandchild_pid, SIGKILL)` (which could hit a recycled PGID!) — instead we
+                // fail closed and park leases permanently in `ReaperSupervisor.parked_holds`.
+                if let Some(mut f) = ctl_write.take() {
+                    let _ = f.write_all(b"K");
+                }
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            SupervisedInner::UnixPgid { pid, child, .. } => {
+                if *pid > 0 && *pid <= i32::MAX as u32 {
+                    unsafe {
+                        let _ = libc::kill(-(*pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+            }
+        }
+    }
+
+    fn is_finished_and_empty(&mut self) -> bool {
+        match &mut self.inner {
+            #[cfg(windows)]
+            SupervisedInner::Windows { proc, job } => {
+                let child_done = matches!(proc.try_wait(), Ok(Some(_)) | Err(_));
+                child_done && job.active_processes() == Some(0)
+            }
+            #[cfg(target_os = "linux")]
+            SupervisedInner::LinuxSubreaper { .. } => {
+                let _ = self.drain_linux_status_packets();
+                let mut newly_reaped = false;
+                {
+                    let SupervisedInner::LinuxSubreaper {
+                        sup_pid,
+                        sup_reaped,
+                        sup_exit_ok,
+                        ..
+                    } = &mut self.inner;
+                    if !*sup_reaped {
+                        let mut st: libc::c_int = 0;
+                        let w = unsafe { libc::waitpid(*sup_pid, &mut st, libc::WNOHANG) };
+                        if w == *sup_pid {
+                            *sup_reaped = true;
+                            *sup_exit_ok = libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+                            newly_reaped = true;
+                        } else if w == -1
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+                        {
+                            *sup_reaped = true;
+                            newly_reaped = true;
+                            // Cannot confirm exit status 0 when waitpid already lost child -> keep false unless acked!
+                        }
+                    }
+                }
+                // Codex R40 P1 #2: ALWAYS drain the status pipe AGAIN after observing supervisor
+                // exit (`waitpid`), before inspecting `echild_acked`/`init_failed_no_child` or
+                // classifying permanent orphanhood!
+                if newly_reaped {
+                    let _ = self.drain_linux_status_packets();
+                }
+                let SupervisedInner::LinuxSubreaper {
+                    echild_acked,
+                    init_failed_no_child,
+                    sup_reaped,
+                    sup_exit_ok,
+                    ..
+                } = &self.inner;
+                // Codex R36 P1 #2 + R39 P1 #2 + R45 P1 #4: Tree is confirmed empty ONLY when:
+                // (a) supervisor emitted explicit `ECHILD` ack (tag=2) AND exited with code 0, OR
+                // (b) supervisor certified init failure BEFORE any child existed (tag=3) AND has been reaped!
+                (*echild_acked && *sup_exit_ok) || (*sup_reaped && init_failed_no_child.is_some())
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            SupervisedInner::UnixPgid {
+                pid,
+                child,
+                cached_child_exit,
+            } => {
+                let child_done = if cached_child_exit.is_some() {
+                    true
+                } else {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            *cached_child_exit = Some(st.code().unwrap_or(-1));
+                            true
+                        }
+                        Err(_) => true,
+                        Ok(None) => false,
+                    }
+                };
+                if !child_done {
+                    return false;
+                }
+                if *pid == 0 || *pid > i32::MAX as u32 {
+                    return true;
+                }
+                let rc = unsafe { libc::kill(-(*pid as libc::pid_t), 0) };
+                rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            }
+        }
+    }
+
+    fn is_permanently_orphaned(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let SupervisedInner::LinuxSubreaper {
+                sup_reaped,
+                echild_acked,
+                init_failed_no_child,
+                ..
+            } = &self.inner;
+            return *sup_reaped && !*echild_acked && init_failed_no_child.is_none();
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    fn confirm_empty_or_terminate(
+        &mut self,
+        cleanup_deadline: Instant,
+        force_kill_now: bool,
+    ) -> bool {
+        if !force_kill_now && self.is_finished_and_empty() {
+            return true;
+        }
+        self.signal_terminate_all();
+        loop {
+            if self.is_finished_and_empty() {
+                return true;
+            }
+            let rem = cleanup_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            std::thread::sleep(rem.min(Duration::from_millis(15)));
+            self.signal_terminate_all();
+        }
+    }
+}
+
+/// Codex R35 P2 #6: Persistent singleton background reaper supervisor.
+/// NEVER drops lease/gate holds until `proc.is_finished_and_empty()` is positively confirmed!
+/// Uses ONE shared background supervisor thread (never spawning unbounded threads); if thread
+/// creation ever fails, executes the synchronous reaping loop inline so holds NEVER release early!
+struct PendingReapJob {
+    proc: SupervisedProcess,
+    _holds: Option<Box<dyn std::any::Any + Send + 'static>>,
+}
+
+struct ReaperSupervisor {
+    pending: StdMutex<Vec<PendingReapJob>>,
+    /// Codex R37 P1 #3: Fail-closed permanent lease parking for unexpected Linux supervisor deaths
+    /// after the single fallback PGID kill has already fired (zero repeated kills & zero busy spin!).
+    parked_holds: StdMutex<Vec<Box<dyn std::any::Any + Send + 'static>>>,
+    started: AtomicBool,
+}
+
+fn reaper_supervisor() -> &'static ReaperSupervisor {
+    static SUP: OnceLock<ReaperSupervisor> = OnceLock::new();
+    SUP.get_or_init(|| ReaperSupervisor {
+        pending: StdMutex::new(Vec::new()),
+        parked_holds: StdMutex::new(Vec::new()),
+        started: AtomicBool::new(false),
+    })
+}
+
+fn handoff_to_process_reaper(
+    mut proc: SupervisedProcess,
+    holds: Option<Box<dyn std::any::Any + Send + 'static>>,
+) {
+    proc.signal_terminate_all();
+    if proc.is_finished_and_empty() {
+        return;
+    }
+    let sup = reaper_supervisor();
+    if proc.is_permanently_orphaned() {
+        if let Some(h) = holds {
+            sup.parked_holds.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        }
+        return;
+    }
+    {
+        let mut q = sup.pending.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(PendingReapJob {
+            proc,
+            _holds: holds,
+        });
+    }
+    if sup
+        .started
+        .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+        .is_ok()
+    {
+        let spawn_res = std::thread::Builder::new()
+            .name("equinox-proc-reaper".to_string())
+            .spawn(|| {
+                let sup = reaper_supervisor();
+                let mut idle_ticks = 0u32;
+                loop {
+                    let has_active = {
+                        let mut q = sup.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut idx = 0usize;
+                        while idx < q.len() {
+                            q[idx].proc.signal_terminate_all();
+                            if q[idx].proc.is_finished_and_empty() {
+                                let _done = q.swap_remove(idx);
+                            } else if q[idx].proc.is_permanently_orphaned() {
+                                let orphaned = q.swap_remove(idx);
+                                if let Some(h) = orphaned._holds {
+                                    sup.parked_holds
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(h);
+                                }
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        !q.is_empty()
+                    };
+                    if has_active {
+                        idle_ticks = 0;
+                        std::thread::sleep(Duration::from_millis(50));
+                    } else {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        let sleep_ms = if idle_ticks < 20 { 100 } else { 500 };
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                }
+            });
+        if spawn_res.is_err() {
+            // Thread creation failed: drain synchronously inline until confirmed empty so holds
+            // NEVER drop while descendants remain alive!
+            sup.started.store(false, AtomicOrdering::SeqCst);
+            loop {
+                let done = {
+                    let mut q = sup.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut idx = 0usize;
+                    while idx < q.len() {
+                        q[idx].proc.signal_terminate_all();
+                        if q[idx].proc.is_finished_and_empty() {
+                            let _finished = q.swap_remove(idx);
+                        } else if q[idx].proc.is_permanently_orphaned() {
+                            let orphaned = q.swap_remove(idx);
+                            if let Some(h) = orphaned._holds {
+                                sup.parked_holds
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(h);
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    q.is_empty()
+                };
+                if done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -6066,13 +12282,91 @@ fn capture_peer_in_place_snapshot(
     files_hint: &[String],
     is_git: bool,
 ) -> Result<PeerInPlaceCertSnapshot> {
-    // H18-02: Separate user/LLM hint normalization from Git-discovered path handling!
-    // Hints may normalize separators/whitespace, whereas discovered Git `-z` paths MUST retain
-    // their exact verbatim bytes (including leading/trailing spaces and backslashes) so a dirty
-    // file like ` a.ts` can NEVER collide with or be certified against `a.ts`.
+    // H18-02 + Codex R37 P2 #9: Separate user/LLM hint normalization from Git-discovered path handling!
+    // Hints may normalize separators/whitespace AND convert valid in-workspace absolute paths into
+    // canonical workspace-relative paths (rejecting escaping/out-of-workspace absolute paths fail-closed
+    // in `resolve_safe_path_verbatim`), whereas discovered Git `-z` paths retain exact verbatim bytes!
+    let canon_ws = std::fs::canonicalize(workspace).ok();
+    let normalize_hint_to_rel = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        let bytes = trimmed.as_bytes();
+        let looks_abs = Path::new(trimmed).is_absolute()
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'/' || bytes[2] == b'\\'));
+        if looks_abs {
+            if let Some(ref cws) = canon_ws {
+                let p = Path::new(trimmed);
+                let resolved = if let Ok(c) = std::fs::canonicalize(p) {
+                    c
+                } else {
+                    let mut cur = p.to_path_buf();
+                    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+                    loop {
+                        if let Ok(c) = std::fs::canonicalize(&cur) {
+                            let mut rebuilt = c;
+                            for seg in tail.into_iter().rev() {
+                                rebuilt.push(seg);
+                            }
+                            break rebuilt;
+                        }
+                        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                            break p.to_path_buf();
+                        };
+                        tail.push(name);
+                        if !cur.pop() {
+                            break p.to_path_buf();
+                        }
+                    }
+                };
+                if let Ok(rel) = resolved.strip_prefix(cws) {
+                    #[cfg(windows)]
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    #[cfg(not(windows))]
+                    let s = rel.to_string_lossy().into_owned();
+                    let clean = s.trim_start_matches("./").trim_start_matches('/').to_string();
+                    if !clean.is_empty() {
+                        return clean;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let ws_s = cws
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_start_matches("//?/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase();
+                    let res_s = resolved.to_string_lossy().replace('\\', "/");
+                    let res_clean = res_s.strip_prefix("//?/").unwrap_or(&res_s);
+                    let res_low = res_clean.to_ascii_lowercase();
+                    let pref = format!("{ws_s}/");
+                    if res_low.starts_with(&pref) {
+                        let tail = res_clean[pref.len()..].trim_start_matches('/').to_string();
+                        if !tail.is_empty() {
+                            return tail;
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            return trimmed.replace('\\', "/");
+            #[cfg(not(windows))]
+            return trimmed.to_string();
+        }
+        #[cfg(windows)]
+        {
+            trimmed.replace('\\', "/").trim_start_matches("./").to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            trimmed.trim_start_matches("./").to_string()
+        }
+    };
     let mut scope_set: HashSet<String> = files_hint
         .iter()
-        .map(|s| s.trim().replace('\\', "/").trim_start_matches("./").to_string())
+        .map(|s| normalize_hint_to_rel(s))
         .filter(|s| !s.is_empty())
         .collect();
     if is_git {
@@ -6678,8 +12972,26 @@ fn read_file_contained_bounded_outcome(
     raw_path: &str,
     max_bytes: usize,
 ) -> Result<ContainedReadOutcome> {
+    read_file_contained_bounded_outcome_mode(workspace, repo_root, raw_path, max_bytes, false)
+}
+
+fn read_file_contained_bounded_outcome_verbatim(
+    workspace: &Path,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<ContainedReadOutcome> {
+    read_file_contained_bounded_outcome_mode(workspace, None, raw_path, max_bytes, true)
+}
+
+fn read_file_contained_bounded_outcome_mode(
+    workspace: &Path,
+    repo_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+    verbatim: bool,
+) -> Result<ContainedReadOutcome> {
     use std::io::Read;
-    let file = match open_contained_file_outcome(workspace, repo_root, raw_path, false)? {
+    let file = match open_contained_file_outcome(workspace, repo_root, raw_path, verbatim)? {
         ContainedFileOutcome::File(f) => f,
         ContainedFileOutcome::NotFound => return Ok(ContainedReadOutcome::NotFound),
         ContainedFileOutcome::Blocked => return Ok(ContainedReadOutcome::Blocked),
@@ -6936,7 +13248,7 @@ pub fn worktree_matches_work_order_snapshot(wo: &WorkOrder, wt_path: &Path) -> b
     ) else {
         return false;
     };
-    let Ok(bytes) = capture_worktree_diff_bytes_readonly(&canon_wt) else {
+    let Ok(bytes) = capture_worktree_diff_bytes_readonly_with_mode(&canon_wt, true) else {
         return false;
     };
     if let Some(expected_sha) = wo.verified_patch_sha256.as_deref().filter(|s| !s.is_empty()) {
@@ -6966,7 +13278,7 @@ pub fn read_full_work_order_diff(db: &Db, wo_id: &str) -> Result<Value> {
                 Path::new(wt),
                 wo.branch_name.as_deref(),
             ) {
-                if let Ok(bytes) = capture_worktree_diff_bytes_readonly(&canon_wt) {
+                if let Ok(bytes) = capture_worktree_diff_bytes_readonly_with_mode(&canon_wt, true) {
                     let live_sha = sha256_bytes(&bytes);
                     let hash_matches = wo
                         .verified_patch_sha256
@@ -7006,10 +13318,17 @@ fn strip_allowed_abs_prefix(
     repo_root: Option<&Path>,
 ) -> String {
     let norm = |s: &str| {
-        s.replace('\\', "/")
-            .trim_start_matches("//?/")
-            .trim_end_matches('/')
-            .to_string()
+        #[cfg(windows)]
+        {
+            s.replace('\\', "/")
+                .trim_start_matches("//?/")
+                .trim_end_matches('/')
+                .to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            s.trim_end_matches('/').to_string()
+        }
     };
     let candidate = norm(raw);
     let cand_cmp = if cfg!(windows) {
@@ -7129,7 +13448,7 @@ fn detect_git_toplevel(dir: &Path) -> Result<GitRepoState> {
     )
 }
 
-fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, String)> {
+fn create_git_worktree(repo: &Path, wo_id: &str) -> Result<(PathBuf, Option<String>)> {
     // Store temporary worktrees under ~/.equinox/worktrees/<wo_id> so we never leave
     // untracked `.equinox-worktrees/` folders inside user repositories.
     let wt_root = crate::config::EquinoxConfig::home_dir().join("worktrees");
@@ -7140,21 +13459,21 @@ fn create_git_worktree_in_root(
     repo: &Path,
     wt_root: &Path,
     wo_id: &str,
-) -> Result<(PathBuf, String)> {
+) -> Result<(PathBuf, Option<String>)> {
     std::fs::create_dir_all(wt_root)?;
     let wt_path = wt_root.join(wo_id);
-    let branch = format!("equinox/{wo_id}");
+    // Codex R47 P1 #1: Create temporary worktrees DETACHED (`--detach`) so Equinox NEVER creates
+    // named `refs/heads/equinox/*` branches that could race concurrent `git worktree add` at cleanup!
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
         .arg("worktree")
         .arg("add")
+        .arg("--detach")
         .arg(&wt_path)
-        .arg("-b")
-        .arg(&branch)
         .arg("HEAD")
         .output()
-        .context("Failed to execute git worktree add")?;
+        .context("Failed to execute git worktree add --detach")?;
     if !out.status.success() {
         return Err(anyhow!(
             "{}",
@@ -7164,7 +13483,1744 @@ fn create_git_worktree_in_root(
 
     // Hydrate gitignored dependency/asset folders cleanly so JS/TS (`tsc`/`vitest`) & RustEmbed verify immediately
     hydrate_worktree_deps(repo, &wt_path);
-    Ok((wt_path, branch))
+    // Codex R18/R20 P1+P2: Record immutable base commit OID so peer commits are NEVER lost, and
+    // clean up the registered worktree immediately if recording fails (zero leaks!).
+    if let Err(e) = record_worktree_base_head(&wt_path) {
+        cleanup_git_worktree(repo, &wt_path, None);
+        return Err(e);
+    }
+    Ok((wt_path, None))
+}
+
+/// Strict secret/credential path detector applied to BOTH explicit `files_hint` AND automatic
+/// dirty-workspace baseline sync so sensitive files are NEVER committed into shared Git objects!
+fn is_sensitive_secret_path(rel: &str) -> bool {
+    let norm = if cfg!(windows) {
+        rel.replace('\\', "/")
+    } else {
+        rel.to_string()
+    };
+    let lower = norm.to_ascii_lowercase();
+    for seg in lower.split('/').filter(|s| !s.is_empty()) {
+        if matches!(
+            seg,
+            "secrets"
+                | "secret"
+                | ".secrets"
+                | "credentials"
+                | ".aws"
+                | ".ssh"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".gcp"
+                | ".gcloud"
+                | ".azure"
+                | ".terraform"
+                | ".config"
+                | ".npm"
+                | ".cargo"
+                | ".gem"
+                | ".m2"
+                | ".gradle"
+                | ".vscode"
+                | ".equinox"
+                | "private_keys"
+                | "private-keys"
+        ) {
+            return true;
+        }
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    if file_name.is_empty() {
+        return false;
+    }
+    let is_safe_env_template = file_name.ends_with(".example")
+        || file_name.ends_with(".sample")
+        || file_name.ends_with(".template");
+    if (file_name == ".env"
+        || file_name == ".envrc"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".env"))
+        && !is_safe_env_template
+    {
+        return true;
+    }
+    matches!(
+        file_name,
+        "auth.json"
+            | "token.json"
+            | "tokens.json"
+            | "oauth.json"
+            | "hosts.yml"
+            | "hosts.yaml"
+            | "sftp.json"
+            | ".mcp.json"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | ".yarnrc.yaml"
+            | "cookies.json"
+            | "cookie.json"
+            | "session.json"
+            | "sessions.json"
+            | ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | "_netrc"
+            | ".pgpass"
+            | ".htpasswd"
+            | ".git-credentials"
+            | "my.cnf"
+            | "master.key"
+    ) || file_name.starts_with("auth.")
+        || file_name.starts_with("kubeconfig")
+        || file_name.starts_with("oauth") && file_name.ends_with(".json")
+        || file_name.contains(".tfvars")
+        || file_name.contains("serviceaccount")
+        || file_name.contains("service_account")
+        || file_name.contains("service-account")
+        || file_name.starts_with("id_rsa")
+        || file_name.starts_with("id_ed25519")
+        || file_name.starts_with("id_ecdsa")
+        || file_name.starts_with("id_dsa")
+        || file_name.contains("secret")
+        || file_name.contains("credential")
+        || file_name.contains("password")
+        || file_name.contains("passwd")
+        || file_name.contains("keychain")
+        || file_name.contains("keystore")
+        || file_name.contains("truststore")
+        || file_name.contains("api_key")
+        || file_name.contains("apikey")
+        || file_name.contains("access_token")
+        || file_name.contains("refresh_token")
+        || file_name.contains("auth_token")
+        || file_name.contains("authtoken")
+        || file_name.contains("private_key")
+        || file_name.contains("private-key")
+        || file_name.contains("privatekey")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".crt")
+        || file_name.ends_with(".cer")
+        || file_name.ends_with(".der")
+        || file_name.ends_with(".ovpn")
+        || file_name.ends_with(".age")
+        || file_name.ends_with(".gpg")
+        || file_name.ends_with(".asc")
+        || file_name.ends_with(".ppk")
+        || file_name.ends_with(".jwk")
+        || file_name.ends_with(".jwks")
+        || file_name.ends_with(".token")
+        || file_name.ends_with(".tok")
+        || file_name.ends_with(".auth")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".jks")
+        || file_name.ends_with(".kdbx")
+}
+
+fn is_safe_baseline_text_rel_path(rel: &str) -> bool {
+    let norm = if cfg!(windows) {
+        rel.replace('\\', "/")
+    } else {
+        rel.to_string()
+    };
+    let lower = norm.to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with('/') || lower.split('/').any(|s| s == "..") {
+        return false;
+    }
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return false;
+    }
+    let file_name = *segments.last().unwrap();
+    // Structurally block ALL hidden dot-directories (`.vscode/*`, `.equinox/*`, `.docker/*`,
+    // `.config/*`, `.git/*`, `.godot/*`, etc.) and hidden dotfiles (`.yarnrc.yml`, `.mcp.json`,
+    // `.env*`, etc.) — allowing ONLY exact `.gitignore` outside dot-directories (still subject to
+    // blocked_dir, size cap, symlink guard, and content secret scanning!) so live `.gitignore`
+    // rule edits stay in parity inside isolated worktrees (Codex R16 P1)!
+    for seg in &segments[..segments.len() - 1] {
+        if seg.starts_with('.') {
+            return false;
+        }
+    }
+    if file_name.starts_with('.') && file_name != ".gitignore" {
+        return false;
+    }
+    // Never sync build outputs, caches, or dependency directories.
+    for blocked_dir in [
+        "node_modules/",
+        "target/",
+        "dist/",
+        "build/",
+        "venv/",
+    ] {
+        if lower.starts_with(blocked_dir) || lower.contains(&format!("/{blocked_dir}")) {
+            return false;
+        }
+    }
+    if is_sensitive_secret_path(&norm) {
+        return false;
+    }
+    if file_name == ".gitignore" {
+        return true;
+    }
+    let ext = file_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    matches!(
+        ext,
+        "gd" | "gdshader"
+            | "gdshaderinc"
+            | "tscn"
+            | "tres"
+            | "godot"
+            | "cfg"
+            | "uid"
+            | "import"
+            | "json"
+            | "toml"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "py"
+            | "h"
+            | "hpp"
+            | "hh"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "cs"
+            | "go"
+            | "yaml"
+            | "yml"
+            | "css"
+            | "scss"
+            | "html"
+            | "xml"
+            | "sql"
+            | "sh"
+            | "ps1"
+            | "md"
+            | "txt"
+    )
+}
+
+/// Restricts automatic synchronization of UNTRACKED (`??`) configuration/script/prose files so
+/// arbitrary local untracked `.toml`/`.yml`/`.yaml`/`.cfg`/`.xml`/`.sh`/`.ps1`/`.md`/`.txt` files
+/// never auto-stage into shared Git objects unless they are known build/project manifests or
+/// source code/data fixtures (and even then, every file still passes content-level secret scanning!).
+fn is_allowed_auto_untracked_baseline_path(rel: &str) -> bool {
+    if !is_safe_baseline_text_rel_path(rel) {
+        return false;
+    }
+    let norm = if cfg!(windows) {
+        rel.replace('\\', "/")
+    } else {
+        rel.to_string()
+    };
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    let ext = file_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if matches!(
+        ext,
+        "gd" | "gdshader"
+            | "gdshaderinc"
+            | "tscn"
+            | "tres"
+            | "godot"
+            | "uid"
+            | "import"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "py"
+            | "h"
+            | "hpp"
+            | "hh"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "cs"
+            | "go"
+            | "css"
+            | "scss"
+            | "html"
+            | "sql"
+            | "json"
+    ) {
+        return true;
+    }
+    matches!(
+        file_name,
+        ".gitignore"
+            | "cargo.toml"
+            | "pyproject.toml"
+            | "export_presets.cfg"
+            | "cmakelists.txt"
+            | "requirements.txt"
+    )
+}
+
+/// Content-level credential scanner applied BEFORE writing or staging ANY baseline file into the
+/// ephemeral worktree branch so credential-bearing files (even under innocuous names!) NEVER enter
+/// shared Git objects. Reuses `crate::review::redact_secrets_in_diff` (PEM keys, Bearer/Basic auth,
+/// provider API keys, DB URLs with passwords, JSON/JS/TOML/YAML/ENV credential assignments).
+/// Codex R17 P1: Normalizes CRLF/CR line endings to LF BEFORE comparing because `redact_secrets_in_diff`
+/// reconstructs lines with `\n` (otherwise EVERY ordinary Windows CRLF file would look modified!).
+fn contains_probable_baseline_secret(content: &str) -> bool {
+    let normalized = if content.contains("\r\n") {
+        content.replace("\r\n", "\n")
+    } else if content.contains('\r') {
+        content.replace('\r', "\n")
+    } else {
+        content.to_string()
+    };
+    crate::review::redact_secrets_in_diff(&normalized) != normalized
+}
+
+/// Lists `(modified_or_added, removed, explicitly_staged_updates)` paths in `repo_root` relative to `repo_root`.
+/// Propagates Git execution errors fail-closed instead of silently pretending the working tree is clean!
+fn list_dirty_baseline_changes(repo_root: &Path) -> Result<(Vec<String>, Vec<String>, HashSet<String>)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .context("Failed executing `git status --porcelain=v1 -z -uall` for worktree baseline sync")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "`git status` failed during worktree baseline discovery: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut updated = Vec::new();
+    let mut removed = Vec::new();
+    let mut staged_updates = HashSet::new();
+    let mut parts = out.stdout.split(|&b| b == 0).peekable();
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let orig_entry = if x == 'R' || x == 'C' {
+            parts.next()
+        } else {
+            None
+        };
+        if x == '!' || y == '!' {
+            continue;
+        }
+        // Always process staged rename origin BEFORE the deletion branch so `RD` (staged rename
+        // followed by working-tree deletion) removes BOTH the original tracked path AND target!
+        // Preserve exact literal Git paths from `-z` output (NEVER `.trim()`, and normalize `\`
+        // to `/` ONLY on Windows so Unix literal backslashes stay intact!).
+        let norm_git_path = |raw: &str| -> String {
+            #[cfg(windows)]
+            {
+                raw.replace('\\', "/")
+            }
+            #[cfg(not(windows))]
+            {
+                raw.to_string()
+            }
+        };
+        if x == 'R' {
+            if let Some(orig_bytes) = orig_entry {
+                if let Ok(orig_rel) = std::str::from_utf8(orig_bytes) {
+                    let orig_norm = norm_git_path(orig_rel);
+                    if is_safe_baseline_text_rel_path(&orig_norm) {
+                        removed.push(orig_norm);
+                    }
+                }
+            }
+        }
+        let Ok(rel) = std::str::from_utf8(&entry[3..]) else {
+            continue;
+        };
+        let norm = norm_git_path(rel);
+        if x == 'D' || y == 'D' {
+            if is_safe_baseline_text_rel_path(&norm) {
+                removed.push(norm);
+            }
+            continue;
+        }
+        let is_untracked = x == '?' && y == '?';
+        let allowed = if is_untracked {
+            is_allowed_auto_untracked_baseline_path(&norm)
+        } else {
+            is_safe_baseline_text_rel_path(&norm)
+        };
+        if allowed {
+            if !is_untracked && x != ' ' {
+                staged_updates.insert(norm.clone());
+            }
+            updated.push(norm);
+        }
+    }
+    Ok((updated, removed, staged_updates))
+}
+
+/// Returns `true` if `rel` (verbatim) or any ancestor component inside `root` is a symlink/reparse
+/// point, or escapes via `..`/absolute path — allowing automatic baseline sync to skip unrelated
+/// dirty symlinks cleanly as intentional exclusions without aborting the work order!
+fn is_verbatim_path_symlink_or_uncontained(root: &Path, rel: &str) -> bool {
+    let rel_p = Path::new(rel);
+    if rel.is_empty() || rel_p.is_absolute() {
+        return true;
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel_p.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                if is_windows_reserved_name(seg) {
+                    return true;
+                }
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if is_symlink_or_reparse(&meta) {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Checks whether a `ContainedReadOutcome::Blocked` result on an allowlisted source file was an
+/// intentional safety exclusion (symlink/reparse point, directory, hardlink, oversized, or binary/non-UTF-8)
+/// versus a genuine operational I/O failure (e.g. `PermissionDenied` / Windows sharing violation).
+fn verify_baseline_blocked_is_intentional_exclusion(
+    base_dir: &Path,
+    repo_root: &Path,
+    rel: &str,
+    max_bytes: usize,
+    verbatim: bool,
+) -> Result<()> {
+    let src_res = if verbatim {
+        resolve_safe_path_verbatim(base_dir, rel, false)
+    } else {
+        resolve_safe_path_with_repo(base_dir, Some(repo_root), rel, false)
+    };
+    let Ok(src_path) = src_res else {
+        return Ok(()); // Outside containment / traversal / symlink -> intentional exclusion
+    };
+    let meta = match std::fs::symlink_metadata(&src_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(anyhow!(
+                "Operational metadata error reading dirty baseline file `{rel}`: {e}"
+            ));
+        }
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > max_bytes as u64 {
+        return Ok(()); // Symlink/dir/oversized -> intentional exclusion
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Ok(());
+        }
+    }
+    match std::fs::File::open(&src_path) {
+        Ok(mut f) => {
+            use std::io::Read;
+            #[cfg(windows)]
+            if let Ok(hid) = win_handle::inspect_handle(&f) {
+                if hid.number_of_links > 1 {
+                    return Ok(());
+                }
+            }
+            let mut buf = Vec::new();
+            let _ = f.by_ref().take((max_bytes as u64) + 1).read_to_end(&mut buf);
+            if buf.len() > max_bytes || buf.contains(&0) || std::str::from_utf8(&buf).is_err() {
+                return Ok(()); // Oversized/binary/non-UTF-8 -> intentional exclusion
+            }
+            Err(anyhow!(
+                "Baseline file `{rel}` was blocked unexpectedly despite being a valid regular UTF-8 source file"
+            ))
+        }
+        Err(e) => Err(anyhow!(
+            "Operational I/O error opening dirty baseline file `{rel}` (permission/lock): {e}"
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn is_path_executable_unix(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o100) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn sync_unix_executable_bit(src_path: &Path, dst_path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let src_exec = is_path_executable_unix(src_path);
+    let dst_meta = std::fs::symlink_metadata(dst_path)?;
+    if is_symlink_or_reparse(&dst_meta) || !dst_meta.is_file() {
+        return Ok(());
+    }
+    let mut mode = dst_meta.permissions().mode();
+    let dst_exec = (mode & 0o100) != 0;
+    if src_exec != dst_exec {
+        if src_exec {
+            mode |= 0o111;
+        } else {
+            mode &= !0o111;
+        }
+        std::fs::set_permissions(dst_path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// Codex R16 P2: Clears a tracked non-symlink file in `wt_root` when an ancestor component of a
+/// validated baseline target `rel` was replaced by a real directory in `repo_root` (e.g. tracked
+/// `widget.js` or `data.bin` replaced by `widget.js/index.js`), AND clears a replaced non-symlink
+/// directory at `wt_root/rel` when `repo_root/rel` is now a regular file!
+fn clear_replaced_file_dir_conflicts_in_worktree(
+    repo_root: &Path,
+    wt_root: &Path,
+    rel: &str,
+    removed_git_rels: &mut Vec<String>,
+) -> Result<()> {
+    if is_verbatim_path_symlink_or_uncontained(repo_root, rel)
+        || is_verbatim_path_symlink_or_uncontained(wt_root, rel)
+    {
+        return Ok(());
+    }
+    let rel_p = Path::new(rel);
+    let mut prefix = PathBuf::new();
+    let comps: Vec<_> = rel_p
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return Ok(());
+    }
+    // 1. File -> Directory replacement on any strict ancestor (e.g. `widget.js` -> `widget.js/index.js`)
+    for seg in &comps[..comps.len() - 1] {
+        prefix.push(seg);
+        let wt_anc = wt_root.join(&prefix);
+        let src_anc = repo_root.join(&prefix);
+        let wt_is_plain_file = std::fs::symlink_metadata(&wt_anc)
+            .map(|m| m.is_file() && !is_symlink_or_reparse(&m))
+            .unwrap_or(false);
+        let src_is_plain_dir = std::fs::symlink_metadata(&src_anc)
+            .map(|m| m.is_dir() && !is_symlink_or_reparse(&m))
+            .unwrap_or(false);
+        if wt_is_plain_file && src_is_plain_dir {
+            let anc_git = if cfg!(windows) {
+                prefix.to_string_lossy().replace('\\', "/")
+            } else {
+                prefix.to_string_lossy().to_string()
+            };
+            let rm_out = Command::new("git")
+                .arg("-C")
+                .arg(wt_root)
+                .args(["--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--", &anc_git])
+                .output()
+                .context("Failed removing replaced file ancestor in worktree")?;
+            if !rm_out.status.success() {
+                return Err(anyhow!(
+                    "git rm replaced file ancestor `{anc_git}` failed: {}",
+                    String::from_utf8_lossy(&rm_out.stderr).trim()
+                ));
+            }
+            if wt_anc.is_file() {
+                std::fs::remove_file(&wt_anc)
+                    .with_context(|| format!("Failed deleting replaced file `{anc_git}` in worktree"))?;
+            }
+            if !removed_git_rels.iter().any(|r| r == &anc_git) {
+                removed_git_rels.push(anc_git);
+            }
+        }
+    }
+    // 2. Directory -> File replacement at target path (e.g. `dirmod.js/index.js` -> `dirmod.js`)
+    let wt_target = wt_root.join(rel_p);
+    let src_target = repo_root.join(rel_p);
+    let wt_is_plain_dir = std::fs::symlink_metadata(&wt_target)
+        .map(|m| m.is_dir() && !is_symlink_or_reparse(&m))
+        .unwrap_or(false);
+    let src_is_plain_file = std::fs::symlink_metadata(&src_target)
+        .map(|m| m.is_file() && !is_symlink_or_reparse(&m))
+        .unwrap_or(false);
+    if wt_is_plain_dir && src_is_plain_file {
+        let tgt_git = if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel.to_string()
+        };
+        let rm_out = Command::new("git")
+            .arg("-C")
+            .arg(wt_root)
+            .args(["--literal-pathspecs", "rm", "-r", "-f", "--ignore-unmatch", "--", &tgt_git])
+            .output()
+            .context("Failed removing replaced directory target in worktree")?;
+        if !rm_out.status.success() {
+            return Err(anyhow!(
+                "git rm -r replaced directory `{tgt_git}` failed: {}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            ));
+        }
+        if std::fs::symlink_metadata(&wt_target)
+            .map(|m| m.is_dir() && !is_symlink_or_reparse(&m))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(&wt_target);
+        }
+        if !removed_git_rels.iter().any(|r| r == &tgt_git) {
+            removed_git_rels.push(tgt_git);
+        }
+    }
+    Ok(())
+}
+
+/// Safely syncs dirty/untracked `files_hint` AND dirty working-tree source/config text files
+/// (including deletions, renames, file/dir replacements, `.gitignore`, and Unix executable bits!)
+/// from the main repo into the isolated worktree and commits them as ONE ephemeral baseline commit
+/// on `equinox/<wo_id>`. BOTH discovery paths enforce the exact same source-file allowlist +
+/// secret-exclusion policy (`is_safe_baseline_text_rel_path` + `contains_probable_baseline_secret`),
+/// propagate operational read/write/git failures fail-closed, and verify `git diff HEAD` is empty!
+fn overlay_dirty_workspace_baseline_into_worktree(
+    repo_root: &Path,
+    repo_dir: &Path,
+    wt_root: &Path,
+    effective_ws: &Path,
+    files_hint: &[String],
+) -> Result<Vec<String>> {
+    const MAX_HINT_FILES: usize = 24;
+    const MAX_BASELINE_FILES: usize = 600;
+    const MAX_HINT_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_DIRTY_FILE_BYTES: usize = 512 * 1024;
+    const MAX_TOTAL_BASELINE_BYTES: usize = 16 * 1024 * 1024;
+
+    let canon_wt_root = std::fs::canonicalize(wt_root)?;
+    let canon_repo_dir = std::fs::canonicalize(repo_dir)?;
+    let canon_repo_root = std::fs::canonicalize(repo_root)?;
+    let ws_prefix_in_repo = canon_repo_dir
+        .strip_prefix(&canon_repo_root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| {
+            if cfg!(windows) {
+                p.to_string_lossy().replace('\\', "/").trim_matches('/').to_string()
+            } else {
+                p.to_string_lossy().trim_matches('/').to_string()
+            }
+        });
+    let mut overlaid_git_rels = Vec::new();
+    let mut removed_git_rels = Vec::new();
+    let mut removed_seen = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0usize;
+
+    // 0. Discover dirty working-tree changes upfront and apply tracked removals FIRST (Codex R16 P2)
+    //    so file->directory (`widget.js` -> `widget.js/index.js`) and directory->file replacements
+    //    clear conflicting entries in the worktree BEFORE Phase 1/2 write new/modified files!
+    let (dirty_updated, dirty_removed, staged_source_updates) =
+        list_dirty_baseline_changes(repo_root)?;
+    for rel in dirty_removed {
+        if removed_git_rels.len() >= MAX_BASELINE_FILES {
+            break;
+        }
+        // Codex R5 P2 #1 + R16 P2: NEVER remove a path if it still exists as a regular file or
+        // symlink in `repo_root` (e.g. staged `git rm` + recreated >512 KiB / binary / secret file),
+        // while DO removing it when absent (`NotFound`/`NotADirectory`) OR replaced by a directory!
+        let src_still_file_or_link = if !is_verbatim_path_symlink_or_uncontained(repo_root, &rel) {
+            if let Ok(src_path) = resolve_safe_path_verbatim(repo_root, &rel, false) {
+                match std::fs::symlink_metadata(&src_path) {
+                    Ok(meta) => meta.is_file() || is_symlink_or_reparse(&meta),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(_) => true,
+                }
+            } else {
+                false
+            }
+        } else {
+            std::fs::symlink_metadata(repo_root.join(&rel))
+                .map(|m| m.is_file() || is_symlink_or_reparse(&m))
+                .unwrap_or(false)
+        };
+        if src_still_file_or_link {
+            continue;
+        }
+        if is_verbatim_path_symlink_or_uncontained(wt_root, &rel) {
+            continue;
+        }
+        let dst_path = resolve_safe_path_verbatim(wt_root, &rel, false)
+            .with_context(|| format!("Failed resolving worktree destination for removed baseline file `{rel}`"))?;
+        let Ok(rel_from_wt) = dst_path.strip_prefix(&canon_wt_root) else {
+            continue;
+        };
+        let git_rel = if cfg!(windows) {
+            rel_from_wt.to_string_lossy().replace('\\', "/")
+        } else {
+            rel_from_wt.to_string_lossy().to_string()
+        };
+        if git_rel.is_empty() || !dst_path.is_file() || !removed_seen.insert(git_rel.clone()) {
+            continue;
+        }
+        removed_git_rels.push(git_rel);
+    }
+    for chunk in removed_git_rels.chunks(80) {
+        let mut rm_cmd = Command::new("git");
+        rm_cmd
+            .arg("-C")
+            .arg(wt_root)
+            .args(["--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--"]);
+        for rel in chunk {
+            rm_cmd.arg(rel);
+        }
+        let rm_out = rm_cmd
+            .output()
+            .context("Failed staging baseline removals in worktree")?;
+        if !rm_out.status.success() {
+            return Err(anyhow!(
+                "git rm baseline overlay failed: {}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            ));
+        }
+    }
+
+    // 1. Prioritize explicit `files_hint` targets first (strictly enforcing the SAME allowlist & secret policy!).
+    //    Resolve each hint relative to `repo_dir` (or `repo_root` for repo-sibling absolute hints) ONCE
+    //    and reuse that exact relative path on both source and destination so nested workspaces (e.g.
+    //    `/repo/game` -> `/wt/game`) NEVER duplicate directory prefixes (`/wt/game/game/...`)!
+    for raw_hint in files_hint.iter().take(MAX_HINT_FILES) {
+        let hint = raw_hint.trim();
+        if hint.is_empty() || is_sensitive_secret_path(hint) {
+            continue;
+        }
+        let rel_in_ws = strip_allowed_abs_prefix(hint, repo_dir, &canon_repo_dir, None);
+        let (src_base, dst_base, rel_hint, root_rel_hint) = if !Path::new(&rel_in_ws).is_absolute() {
+            let rr = match ws_prefix_in_repo.as_deref() {
+                Some(pref) => format!("{pref}/{}", rel_in_ws.trim_start_matches("./")),
+                None => rel_in_ws.trim_start_matches("./").to_string(),
+            };
+            (repo_dir, effective_ws, rel_in_ws, rr)
+        } else {
+            let rel_in_root = strip_allowed_abs_prefix(hint, repo_root, &canon_repo_root, None);
+            if !Path::new(&rel_in_root).is_absolute() {
+                let rr = rel_in_root.trim_start_matches("./").to_string();
+                (repo_root, wt_root, rel_in_root, rr)
+            } else {
+                continue;
+            }
+        };
+        if is_safe_baseline_text_rel_path(&root_rel_hint) {
+            clear_replaced_file_dir_conflicts_in_worktree(
+                repo_root,
+                wt_root,
+                &root_rel_hint,
+                &mut removed_git_rels,
+            )?;
+        }
+        let dst_path = match resolve_safe_path_with_repo(dst_base, None, &rel_hint, false) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let Ok(rel_from_wt) = dst_path.strip_prefix(&canon_wt_root) else {
+            continue;
+        };
+        let git_rel = if cfg!(windows) {
+            rel_from_wt.to_string_lossy().replace('\\', "/")
+        } else {
+            rel_from_wt.to_string_lossy().to_string()
+        };
+        if git_rel.is_empty() || !is_safe_baseline_text_rel_path(&git_rel) {
+            continue;
+        }
+        let src_text = match read_file_contained_bounded_outcome(
+            src_base,
+            None,
+            &rel_hint,
+            MAX_HINT_BYTES,
+        ) {
+            Ok(ContainedReadOutcome::Text(t)) => t,
+            Ok(ContainedReadOutcome::NotFound) => continue,
+            Ok(ContainedReadOutcome::Blocked) => {
+                verify_baseline_blocked_is_intentional_exclusion(
+                    src_base,
+                    repo_root,
+                    &rel_hint,
+                    MAX_HINT_BYTES,
+                    false,
+                )?;
+                continue;
+            }
+            Err(e) => {
+                if is_verbatim_path_symlink_or_uncontained(src_base, &rel_hint) {
+                    continue;
+                }
+                return Err(e).with_context(|| format!("Failed reading hinted baseline file `{hint}`"));
+            }
+        };
+        if contains_probable_baseline_secret(&src_text) {
+            continue;
+        }
+        #[cfg(unix)]
+        let src_path_unix = resolve_safe_path_with_repo(src_base, None, &rel_hint, false).ok();
+        if let Ok(Some(existing)) =
+            read_file_contained_bounded(dst_base, None, &rel_hint, MAX_HINT_BYTES)
+        {
+            if existing == src_text {
+                #[cfg(unix)]
+                let mode_matches = src_path_unix
+                    .as_deref()
+                    .map(|sp| is_path_executable_unix(sp) == is_path_executable_unix(&dst_path))
+                    .unwrap_or(true);
+                #[cfg(not(unix))]
+                let mode_matches = true;
+                if mode_matches {
+                    seen.insert(git_rel);
+                    continue;
+                }
+                if !seen.insert(git_rel.clone()) {
+                    continue;
+                }
+                #[cfg(unix)]
+                if let Some(ref sp) = src_path_unix {
+                    sync_unix_executable_bit(sp, &dst_path).with_context(|| {
+                        format!("Failed syncing executable bit for hinted baseline file `{git_rel}`")
+                    })?;
+                }
+                overlaid_git_rels.push(git_rel);
+                continue;
+            }
+        }
+        if !seen.insert(git_rel.clone()) {
+            continue;
+        }
+        write_file_contained(dst_base, &dst_path, &src_text)
+            .with_context(|| format!("Failed writing hinted baseline file `{git_rel}` into worktree"))?;
+        #[cfg(unix)]
+        if let Some(ref sp) = src_path_unix {
+            sync_unix_executable_bit(sp, &dst_path).with_context(|| {
+                format!("Failed syncing executable bit for hinted baseline file `{git_rel}`")
+            })?;
+        }
+        total_bytes = total_bytes.saturating_add(src_text.len());
+        overlaid_git_rels.push(git_rel);
+    }
+
+    // 2. Also sync dirty/untracked non-secret source/config text files (plus `.gitignore` and exec bits)
+    //    across the working tree using VERBATIM path resolution (never trimming whitespace or
+    //    rewriting Unix backslashes!). Unrelated symlinks are skipped cleanly as intentional exclusions.
+    for rel in dirty_updated {
+        if overlaid_git_rels.len() >= MAX_BASELINE_FILES || total_bytes >= MAX_TOTAL_BASELINE_BYTES {
+            break;
+        }
+        if seen.contains(&rel) || !is_safe_baseline_text_rel_path(&rel) {
+            continue;
+        }
+        if is_verbatim_path_symlink_or_uncontained(repo_root, &rel)
+            || is_verbatim_path_symlink_or_uncontained(wt_root, &rel)
+        {
+            continue;
+        }
+        let src_text = match read_file_contained_bounded_outcome_verbatim(
+            repo_root,
+            &rel,
+            MAX_DIRTY_FILE_BYTES,
+        ) {
+            Ok(ContainedReadOutcome::Text(t)) => t,
+            Ok(ContainedReadOutcome::NotFound) => continue,
+            Ok(ContainedReadOutcome::Blocked) => {
+                verify_baseline_blocked_is_intentional_exclusion(
+                    repo_root,
+                    repo_root,
+                    &rel,
+                    MAX_DIRTY_FILE_BYTES,
+                    true,
+                )?;
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed reading dirty baseline file `{rel}`")),
+        };
+        if contains_probable_baseline_secret(&src_text) {
+            continue;
+        }
+        if total_bytes.saturating_add(src_text.len()) > MAX_TOTAL_BASELINE_BYTES {
+            continue;
+        }
+        clear_replaced_file_dir_conflicts_in_worktree(
+            repo_root,
+            wt_root,
+            &rel,
+            &mut removed_git_rels,
+        )?;
+        let dst_path = resolve_safe_path_verbatim(wt_root, &rel, false)
+            .with_context(|| format!("Failed resolving worktree destination for dirty baseline file `{rel}`"))?;
+        let Ok(rel_from_wt) = dst_path.strip_prefix(&canon_wt_root) else {
+            continue;
+        };
+        let git_rel = if cfg!(windows) {
+            rel_from_wt.to_string_lossy().replace('\\', "/")
+        } else {
+            rel_from_wt.to_string_lossy().to_string()
+        };
+        if git_rel.is_empty() || !is_safe_baseline_text_rel_path(&git_rel) {
+            continue;
+        }
+        #[cfg(unix)]
+        let src_path_unix = resolve_safe_path_verbatim(repo_root, &rel, false).ok();
+        if let Ok(ContainedReadOutcome::Text(existing)) =
+            read_file_contained_bounded_outcome_verbatim(wt_root, &rel, MAX_DIRTY_FILE_BYTES)
+        {
+            if existing == src_text {
+                #[cfg(unix)]
+                let mode_matches = src_path_unix
+                    .as_deref()
+                    .map(|sp| is_path_executable_unix(sp) == is_path_executable_unix(&dst_path))
+                    .unwrap_or(true);
+                #[cfg(not(unix))]
+                let mode_matches = true;
+                if mode_matches {
+                    seen.insert(git_rel);
+                    continue;
+                }
+                if !seen.insert(git_rel.clone()) {
+                    continue;
+                }
+                #[cfg(unix)]
+                if let Some(ref sp) = src_path_unix {
+                    sync_unix_executable_bit(sp, &dst_path).with_context(|| {
+                        format!("Failed syncing executable bit for dirty baseline file `{git_rel}`")
+                    })?;
+                }
+                overlaid_git_rels.push(git_rel);
+                continue;
+            }
+        }
+        if !seen.insert(git_rel.clone()) {
+            continue;
+        }
+        write_file_contained(wt_root, &dst_path, &src_text)
+            .with_context(|| format!("Failed writing dirty baseline file `{git_rel}` into worktree"))?;
+        #[cfg(unix)]
+        if let Some(ref sp) = src_path_unix {
+            sync_unix_executable_bit(sp, &dst_path).with_context(|| {
+                format!("Failed syncing executable bit for dirty baseline file `{git_rel}`")
+            })?;
+        }
+        total_bytes = total_bytes.saturating_add(src_text.len());
+        overlaid_git_rels.push(git_rel);
+    }
+
+    if !overlaid_git_rels.is_empty() || !removed_git_rels.is_empty() {
+        // Codex R14/R15/R16 P2: Stage paths that are either explicitly staged in the source checkout
+        // (`git add -f`) OR not ignored by the source checkout's live `.gitignore` (handling both
+        // synced `.gitignore` and skipped large `.gitignore` cases!) using `add -f`, while keeping
+        // ordinary `add` for any hinted path ignored in `repo_root`!
+        let is_force_allowed = |rel: &str| -> bool {
+            if staged_source_updates.contains(rel) {
+                return true;
+            }
+            let ignored_in_source = Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["check-ignore", "-q", "--", rel])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(true);
+            !ignored_in_source
+        };
+        let (forced_overlaid, normal_overlaid): (Vec<&String>, Vec<&String>) = overlaid_git_rels
+            .iter()
+            .partition(|rel| is_force_allowed(rel));
+        for chunk in normal_overlaid.chunks(80) {
+            let mut add_cmd = Command::new("git");
+            add_cmd
+                .arg("-C")
+                .arg(wt_root)
+                .args(["--literal-pathspecs", "add", "--"]);
+            for rel in chunk {
+                add_cmd.arg(rel);
+            }
+            let add_out = add_cmd
+                .output()
+                .context("Failed staging baseline overlay in worktree")?;
+            if !add_out.status.success() {
+                return Err(anyhow!(
+                    "git add baseline overlay failed: {}",
+                    String::from_utf8_lossy(&add_out.stderr).trim()
+                ));
+            }
+        }
+        for chunk in forced_overlaid.chunks(80) {
+            let mut add_cmd = Command::new("git");
+            add_cmd
+                .arg("-C")
+                .arg(wt_root)
+                .args(["--literal-pathspecs", "add", "-f", "--"]);
+            for rel in chunk {
+                add_cmd.arg(rel);
+            }
+            let add_out = add_cmd
+                .output()
+                .context("Failed force-staging staged baseline overlay in worktree")?;
+            if !add_out.status.success() {
+                return Err(anyhow!(
+                    "git add -f baseline overlay failed: {}",
+                    String::from_utf8_lossy(&add_out.stderr).trim()
+                ));
+            }
+        }
+        let commit_out = Command::new("git")
+            .arg("-C")
+            .arg(wt_root)
+            .args([
+                "-c",
+                "user.name=Equinox",
+                "-c",
+                "user.email=equinox@local",
+                "commit",
+                "--no-verify",
+                "--no-gpg-sign",
+                "-m",
+                "equinox: sync working-tree baseline",
+            ])
+            .output()
+            .context("Failed committing baseline overlay in worktree")?;
+        if !commit_out.status.success() {
+            let stdout = String::from_utf8_lossy(&commit_out.stdout);
+            let stderr = String::from_utf8_lossy(&commit_out.stderr);
+            let combined_lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+            // R7-WT (wo_463cda05f2): Git prints "nothing to commit" to STDOUT, not stderr!
+            if !combined_lower.contains("nothing to commit")
+                && !combined_lower.contains("nothing added to commit")
+            {
+                return Err(anyhow!(
+                    "git commit baseline overlay failed: {} {}",
+                    stderr.trim(),
+                    stdout.trim()
+                ));
+            }
+            overlaid_git_rels.clear();
+            removed_git_rels.clear();
+        }
+        // Codex R52 live smoke fix: Remove Equinox's own synthetic `COMMIT_EDITMSG` written by
+        // `git commit -m "equinox: sync working-tree baseline"` so the strict `<wt-admin-dir>`
+        // allowlist only rejects user/unexpected commit drafts (never our own baseline sync!).
+        if let Some(msg_path) = worktree_admin_manifest_path(wt_root, "COMMIT_EDITMSG") {
+            if std::fs::read_to_string(&msg_path)
+                .ok()
+                .is_some_and(|s| s.trim() == "equinox: sync working-tree baseline")
+            {
+                let _ = std::fs::remove_file(&msg_path);
+            }
+        }
+    }
+
+    // Codex R18 P1: Update recorded worktree base commit OID AFTER committing the baseline overlay
+    // so diff capture & Apply compare strictly against the baseline commit (capturing any commits a
+    // peer makes on top while excluding the baseline itself!).
+    record_worktree_base_head(wt_root)?;
+
+    // Mandatory post-baseline hygiene check: guarantee ZERO residual dirty diff before worker runs!
+    let residual = capture_full_worktree_diff_bytes(wt_root)
+        .context("Failed verifying clean post-baseline worktree state")?;
+    if !residual.is_empty() {
+        return Err(anyhow!(
+            "Worktree baseline remained dirty after commit ({} residual diff bytes) — aborting fail-closed",
+            residual.len()
+        ));
+    }
+
+    overlaid_git_rels.extend(removed_git_rels);
+    Ok(overlaid_git_rels)
+}
+
+/// Strips Windows extended-length verbatim path prefix (`\\?\`) before passing paths to external CLIs
+/// like Godot (`--path`) which may not accept `\\?\` prefixed paths.
+fn strip_windows_verbatim_prefix(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    s
+}
+
+/// Quotes a filesystem path safely for the shell used by `run_shell_in_dir_with_deadline_typed`:
+/// - PowerShell (`pwsh`): single quotes (`'...'`, doubling `'`), rejecting Unicode smart quotes
+///   (`U+2018..U+201F`, which PowerShell's parser also treats as string delimiters!).
+/// - Unix `sh`: POSIX single quotes (`'...'`, escaping `'` as `'\''`) disable ALL expansion.
+/// - Windows `cmd.exe` fallback: rejects unsafe shell metacharacters fail-closed (returns `None`).
+fn shell_quote_path_for_verify(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('\0') || path.contains('\r') || path.contains('\n') {
+        return None;
+    }
+    let needs_quoting = path.bytes().any(|b| {
+        if cfg!(windows) {
+            !(b.is_ascii_alphanumeric() || matches!(b, b':' | b'\\' | b'/' | b'.' | b'-' | b'_'))
+        } else {
+            // On Unix `sh`, `\` is an escape metacharacter — MUST quote any path containing `\`!
+            !(b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        }
+    });
+    if !needs_quoting {
+        return Some(path.to_string());
+    }
+    if cfg!(windows) {
+        if crate::config::which_binary("pwsh").is_some() {
+            // PowerShell parser recognizes Unicode smart single/double quotes (U+2018..U+201F) as
+            // string delimiters! Fail closed if any appear in a workspace path.
+            if path.chars().any(|c| {
+                matches!(
+                    c,
+                    '\u{2018}'
+                        | '\u{2019}'
+                        | '\u{201A}'
+                        | '\u{201B}'
+                        | '\u{201C}'
+                        | '\u{201D}'
+                        | '\u{201E}'
+                        | '\u{201F}'
+                )
+            }) {
+                return None;
+            }
+            Some(format!("'{}'", path.replace('\'', "''")))
+        } else {
+            // `cmd.exe` fallback cannot safely neutralize `&`, `|`, `%`, `^`, `!`, `<`, `>`, `"`.
+            if path
+                .chars()
+                .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"'))
+            {
+                return None;
+            }
+            Some(format!("\"{path}\""))
+        }
+    } else {
+        Some(format!("'{}'", path.replace('\'', "'\\''")))
+    }
+}
+
+/// Normalizes a path string for `--path` prefix matching while recording the exact original byte
+/// end-offset of every normalized char so `&raw_val[orig_prefix_end..]` is always a valid UTF-8 slice:
+/// - On Windows: maps `\` -> `/`, ASCII-lowercases, collapses repeated separators, and strips
+///   standalone `.` components (`D:\Dev\.\games\Hearthbar\game` -> `d:/dev/games/hearthbar/game`).
+/// - On Unix: preserves `\` literally, collapses repeated `/`, and strips standalone `.` components
+///   (`/work/./games/Hearthbar/game` -> `/work/games/Hearthbar/game`).
+fn normalize_verify_path_with_end_offsets(s: &str) -> (String, Vec<usize>) {
+    let is_sep = |ch: char| ch == '/' || (cfg!(windows) && ch == '\\');
+    let mut norm = String::with_capacity(s.len());
+    let mut end_offsets = Vec::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+
+    if let Some(&(_, ch)) = chars.peek() {
+        if is_sep(ch) {
+            let mut sep_end = 0usize;
+            while let Some(&(idx, c)) = chars.peek() {
+                if !is_sep(c) {
+                    break;
+                }
+                sep_end = idx + c.len_utf8();
+                chars.next();
+            }
+            norm.push('/');
+            end_offsets.push(sep_end);
+        }
+    }
+
+    while let Some(&(seg_start, _)) = chars.peek() {
+        let mut seg_end = seg_start;
+        while let Some(&(idx, c)) = chars.peek() {
+            if is_sep(c) {
+                break;
+            }
+            seg_end = idx + c.len_utf8();
+            chars.next();
+        }
+        let seg = &s[seg_start..seg_end];
+        while let Some(&(_, c)) = chars.peek() {
+            if !is_sep(c) {
+                break;
+            }
+            chars.next();
+        }
+        if seg == "." {
+            if let Some(last) = end_offsets.last_mut() {
+                *last = seg_end;
+            }
+            continue;
+        }
+        if !norm.is_empty() && !norm.ends_with('/') {
+            norm.push('/');
+            end_offsets.push(seg_start);
+        }
+        for (rel_idx, c) in seg.char_indices() {
+            let mapped = if cfg!(windows) {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            };
+            norm.push(mapped);
+            end_offsets.push(seg_start + rel_idx + c.len_utf8());
+        }
+    }
+    (norm, end_offsets)
+}
+
+/// Rewrites ALL `--path <repo_dir>` AND contained subpath occurrences (including quoted flags like
+/// `"--path"` / `'--path'` / `"--path=<repo>/game"`, `<repo>/game`, `<repo>/.`, mixed Windows
+/// separators like `D:\Dev/outfight/Equinox`, supporting spaces/tabs, `=`, quotes, and trailing
+/// separators) in a verification command to the corresponding path inside `workspace_dir` using
+/// shell-safe quoting so hardcoded Godot/CLI project paths verify the isolated worktree instead of
+/// the main checkout.
+/// Returns `Err` (fail-closed!) whenever ANY `--path` argument uses `..` parent traversal,
+/// shell escapes/expansions/embedded quotes, unterminated quotes, glued tokens after quotes,
+/// or an unquotable workspace path!
+/// Checks whether `cmd` contains any plausible `--path` flag token (even obfuscated via ASCII/Unicode
+/// quotes, PowerShell backticks, POSIX backslashes, line continuations, or Unicode dashes
+/// `U+2013..U+2015`!). Distinguishes flag tokens (`--path`, `"--pat`h"`, `—path`, `--pa\<NL>th`)
+/// from ordinary words/filenames like `tests/test_path.py` or `"it’s a path"`.
+fn cmd_may_reference_path_flag(cmd: &str) -> bool {
+    let mut normalized = String::with_capacity(cmd.len());
+    for c in cmd.chars() {
+        match c {
+            '"' | '\'' | '`' | '\\' | '\r' | '\n' | '\u{2018}'..='\u{201F}' | '\u{200B}' | '\u{FEFF}' => {}
+            '\u{2013}' | '\u{2014}' | '\u{2015}' => normalized.push_str("--"),
+            c if c.is_ascii_alphabetic() => normalized.push(c.to_ascii_lowercase()),
+            '-' | '=' => normalized.push(c),
+            c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '/' | '_') => {
+                normalized.push(' ');
+            }
+            _ => normalized.push(c),
+        }
+    }
+    normalized.split_whitespace().any(|tok| {
+        tok == "--path"
+            || tok.starts_with("--path=")
+            || tok == "-path"
+            || tok.starts_with("-path=")
+    })
+}
+
+/// Canonicalizes `probe` (or its deepest existing ancestor + remaining tail) so symlink/junction
+/// aliases pointing at the original repository checkout are resolved before deciding whether a
+/// `--path` argument requires remapping into the isolated worktree.
+fn canonicalize_path_or_existing_ancestor(probe: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(probe) {
+        return Some(c);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = probe;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut canon_parent) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon_parent.push(seg);
+            }
+            return Some(canon_parent);
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn rewrite_worktree_verify_cmd(cmd: &str, repo_dir: &Path, workspace_dir: &Path) -> Result<String> {
+    // Codex R14 P2: Legitimate commands without any `--path` flag (e.g. `cargo test -- "it’s ok"`,
+    // multiline `pytest \\\n tests/a.py`) must NOT be rejected for harmless Unicode punctuation
+    // or shell line continuations!
+    if !cmd_may_reference_path_flag(cmd) {
+        return Ok(cmd.to_string());
+    }
+    // Codex R10/R11/R12 P1: When a command may contain a `--path` flag, reject Unicode smart
+    // quotes, Unicode dashes, non-ASCII Unicode whitespace, non-standard ASCII control chars,
+    // AND shell line continuations (`\` or `` ` `` before `\n`/`\r\n`) fail-closed!
+    if cmd.contains("\\\n")
+        || cmd.contains("\\\r\n")
+        || cmd.contains("`\n")
+        || cmd.contains("`\r\n")
+        || cmd.chars().any(|c| {
+            matches!(
+                c,
+                '\u{2018}'..='\u{201F}'
+                    | '\u{2013}'
+                    | '\u{2014}'
+                    | '\u{2015}'
+                    | '\u{200B}'
+                    | '\u{FEFF}'
+                    | '\u{0085}'
+            ) || (c.is_whitespace() && !c.is_ascii())
+                || (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        })
+    {
+        return Err(anyhow!(
+            "Verification command contains shell line continuations, Unicode smart quotes/dashes, non-ASCII whitespace, or control delimiters which are ambiguous in isolated worktree verification"
+        ));
+    }
+    let repo_clean = strip_windows_verbatim_prefix(repo_dir);
+    let ws_clean = strip_windows_verbatim_prefix(workspace_dir);
+    fn trim_seps(s: &str) -> &str {
+        if cfg!(windows) {
+            s.trim_end_matches(['\\', '/'])
+        } else {
+            s.trim_end_matches('/')
+        }
+    }
+    let repo_trim = trim_seps(&repo_clean);
+    let ws_trim = trim_seps(&ws_clean);
+    if repo_trim.is_empty() || ws_trim.is_empty() {
+        return Ok(cmd.to_string());
+    }
+    let (repo_norm_self, _) = normalize_verify_path_with_end_offsets(repo_trim);
+    let (ws_norm_self, _) = normalize_verify_path_with_end_offsets(ws_trim);
+    if repo_norm_self == ws_norm_self {
+        return Ok(cmd.to_string());
+    }
+    let has_win_drive_context = cfg!(windows)
+        && ((ws_trim.len() >= 2
+            && ws_trim.as_bytes()[0].is_ascii_alphabetic()
+            && ws_trim.as_bytes()[1] == b':')
+            || (repo_trim.len() >= 2
+                && repo_trim.as_bytes()[0].is_ascii_alphabetic()
+                && repo_trim.as_bytes()[1] == b':'));
+    let ws_sep = if ws_trim.contains('\\') && !ws_trim.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+
+    let mut variants_norm: Vec<String> = Vec::new();
+    let mut push_variant = |raw_v: &str| {
+        let t = trim_seps(raw_v);
+        if t.is_empty() {
+            return;
+        }
+        let (n, _) = normalize_verify_path_with_end_offsets(t);
+        let nt = n.trim_end_matches('/').to_string();
+        if !nt.is_empty() {
+            variants_norm.push(nt);
+        }
+        #[cfg(windows)]
+        {
+            let (vn, _) = normalize_verify_path_with_end_offsets(&format!("//?/{t}"));
+            let vnt = vn.trim_end_matches('/').to_string();
+            if !vnt.is_empty() {
+                variants_norm.push(vnt);
+            }
+        }
+    };
+    push_variant(repo_trim);
+    if let Ok(canon) = std::fs::canonicalize(repo_dir) {
+        let c = strip_windows_verbatim_prefix(&canon);
+        push_variant(&c);
+    }
+    variants_norm.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    variants_norm.dedup();
+
+    let mut out = String::with_capacity(cmd.len() + 64);
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_tok_boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'('
+            );
+        // Recognize bare `--path`, quoted `"--path"` / `'--path'`, AND whole-quoted `"--path=..."` / `'--path=...'`!
+        let parsed_flag: Option<(bool, usize, Option<u8>)> = if at_tok_boundary {
+            if cmd[i..].starts_with("--path") {
+                let after = i + 6;
+                if bytes.get(after) == Some(&b'=') {
+                    Some((true, after + 1, None))
+                } else if bytes.get(after).map(|&b| b == b' ' || b == b'\t').unwrap_or(false) {
+                    let mut s = after;
+                    while s < bytes.len() && (bytes[s] == b' ' || bytes[s] == b'\t') {
+                        s += 1;
+                    }
+                    Some((false, s, None))
+                } else {
+                    None
+                }
+            } else if cmd[i..].starts_with("\"--path\"") || cmd[i..].starts_with("'--path'") {
+                let after = i + 8;
+                if bytes.get(after) == Some(&b'=') {
+                    Some((true, after + 1, None))
+                } else if bytes.get(after).map(|&b| b == b' ' || b == b'\t').unwrap_or(false) {
+                    let mut s = after;
+                    while s < bytes.len() && (bytes[s] == b' ' || bytes[s] == b'\t') {
+                        s += 1;
+                    }
+                    Some((false, s, None))
+                } else {
+                    None
+                }
+            } else if cmd[i..].starts_with("\"--path=") || cmd[i..].starts_with("'--path=") {
+                Some((true, i + 8, Some(bytes[i])))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if parsed_flag.is_none() && at_tok_boundary {
+            // Codex R10 P1: Detect obfuscated / partially-quoted / escaped `--path` flag tokens
+            // such as `--pa"th"`, `--'path'`, ``--pa`th``, or `-\-path` and fail CLOSED!
+            let mut e = i;
+            let mut active_q: Option<u8> = None;
+            let mut saw_quote_or_esc = false;
+            let mut stripped = String::new();
+            while e < bytes.len() {
+                let b = bytes[e];
+                if let Some(q) = active_q {
+                    if b == q {
+                        active_q = None;
+                        e += 1;
+                        continue;
+                    }
+                    // Codex R11 P1: Handle PowerShell backtick escapes inside `"..."` (e.g.
+                    // `"--pat`h"` -> `--path`) and POSIX backslash escapes inside `"..."`!
+                    if q == b'"' && cfg!(windows) && b == b'`' {
+                        saw_quote_or_esc = true;
+                        e += 1;
+                        if e < bytes.len() {
+                            stripped.push(bytes[e] as char);
+                            e += 1;
+                        }
+                        continue;
+                    }
+                    if q == b'"'
+                        && !cfg!(windows)
+                        && b == b'\\'
+                        && matches!(
+                            bytes.get(e + 1).copied(),
+                            Some(b'"' | b'\\' | b'$' | b'`')
+                        )
+                    {
+                        saw_quote_or_esc = true;
+                        e += 1;
+                        stripped.push(bytes[e] as char);
+                        e += 1;
+                        continue;
+                    }
+                    stripped.push(b as char);
+                    e += 1;
+                    continue;
+                }
+                if matches!(
+                    b,
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'<' | b'>'
+                ) {
+                    break;
+                }
+                if b == b'"' || b == b'\'' {
+                    saw_quote_or_esc = true;
+                    active_q = Some(b);
+                    e += 1;
+                    continue;
+                }
+                if (cfg!(windows) && b == b'`') || (!cfg!(windows) && b == b'\\') {
+                    saw_quote_or_esc = true;
+                    e += 1;
+                    if e < bytes.len() {
+                        stripped.push(bytes[e] as char);
+                        e += 1;
+                    }
+                    continue;
+                }
+                stripped.push(b as char);
+                e += 1;
+            }
+            if saw_quote_or_esc {
+                let low = stripped.to_ascii_lowercase();
+                if low == "--path" || low.starts_with("--path=") {
+                    return Err(anyhow!(
+                        "Ambiguous obfuscated `--path` flag `{}` cannot be safely verified in isolated worktree",
+                        &cmd[i..e]
+                    ));
+                }
+            }
+        }
+
+        if let Some((sep_is_eq, mut val_start, forced_quote)) = parsed_flag {
+            let quote_char = if forced_quote.is_some() {
+                forced_quote
+            } else {
+                let q = bytes
+                    .get(val_start)
+                    .copied()
+                    .filter(|&b| b == b'"' || b == b'\'');
+                if q.is_some() {
+                    val_start += 1;
+                }
+                q
+            };
+            // Extract the full argument span (either up to closing quote or next shell boundary).
+            let (raw_val, tok_consume_end, unterminated_quote) = if let Some(q) = quote_char {
+                let mut e = val_start;
+                while e < bytes.len() && bytes[e] != q {
+                    e += 1;
+                }
+                if e < bytes.len() {
+                    (&cmd[val_start..e], e + 1, false)
+                } else {
+                    (&cmd[val_start..], bytes.len(), true)
+                }
+            } else {
+                let mut e = val_start;
+                while e < bytes.len()
+                    && !matches!(
+                        bytes[e],
+                        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'<' | b'>'
+                    )
+                {
+                    e += 1;
+                }
+                (&cmd[val_start..e], e, false)
+            };
+            // Codex R9 P1: Validate EVERY `--path` argument fail-closed BEFORE accepting it as
+            // unmatched! Reject unterminated quotes, glued tokens after closing quotes, shell
+            // escapes (`\ ` on Unix, `` ` `` on PowerShell), embedded quotes, variable expansions
+            // (`$`, `%`, `` ` ``), AND ANY `..` parent-directory component (which could resolve to
+            // the main checkout from `workspace_dir`, e.g. `../../../games/Hearthbar`!).
+            if unterminated_quote {
+                return Err(anyhow!(
+                    "Ambiguous unterminated quote in `--path` argument cannot be safely verified in isolated worktree"
+                ));
+            }
+            if quote_char.is_some() {
+                let post_quote_boundary_ok = bytes
+                    .get(tok_consume_end)
+                    .map(|&b| {
+                        matches!(
+                            b,
+                            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'<' | b'>'
+                        )
+                    })
+                    .unwrap_or(true);
+                if !post_quote_boundary_ok {
+                    return Err(anyhow!(
+                        "Ambiguous concatenated token following quoted `--path` argument cannot be safely verified in isolated worktree"
+                    ));
+                }
+            }
+            let arg_has_ambiguous_shell = match quote_char {
+                Some(b'\'') => {
+                    raw_val.contains('\0') || raw_val.contains('\r') || raw_val.contains('\n')
+                }
+                Some(b'"') => {
+                    (!cfg!(windows) && raw_val.contains('\\'))
+                        || raw_val
+                            .chars()
+                            .any(|c| matches!(c, '\0' | '\r' | '\n' | '$' | '`' | '%'))
+                }
+                None => {
+                    (!cfg!(windows) && raw_val.contains('\\'))
+                        || raw_val.chars().any(|c| {
+                            matches!(
+                                c,
+                                '\0' | '\r'
+                                    | '\n'
+                                    | '"'
+                                    | '\''
+                                    | '$'
+                                    | '`'
+                                    | '%'
+                                    | '!'
+                                    | '*'
+                                    | '?'
+                                    | '['
+                                    | ']'
+                                    | '~'
+                            )
+                        })
+                }
+                _ => true,
+            };
+            if arg_has_ambiguous_shell {
+                return Err(anyhow!(
+                    "Ambiguous shell escape/quoting/expansion in `--path` argument `{raw_val}` cannot be safely verified in isolated worktree"
+                ));
+            }
+            // Codex R10 P1: On Windows with a drive-letter repository/worktree, reject drive-rooted
+            // (`\Dev\...`, `/Dev/...` excluding `\\?\`/`//?/`) AND drive-relative (`D:games\...`)
+            // `--path` arguments fail-closed so drive-current-directory or drive-root resolution can
+            // NEVER silently select the main checkout!
+            if has_win_drive_context {
+                let is_verbatim_drive = raw_val.starts_with(r"\\?\") || raw_val.starts_with("//?/");
+                let is_drive_rooted =
+                    !is_verbatim_drive && (raw_val.starts_with('\\') || raw_val.starts_with('/'));
+                let is_drive_relative = raw_val.len() >= 2
+                    && raw_val.as_bytes()[0].is_ascii_alphabetic()
+                    && raw_val.as_bytes()[1] == b':'
+                    && !matches!(raw_val.as_bytes().get(2).copied(), Some(b'\\') | Some(b'/'));
+                if is_drive_rooted || is_drive_relative {
+                    return Err(anyhow!(
+                        "Ambiguous Windows drive-rooted/drive-relative `--path` argument `{raw_val}` cannot be safely verified in isolated worktree"
+                    ));
+                }
+            }
+            let (norm_raw, norm_end_offsets) = normalize_verify_path_with_end_offsets(raw_val);
+            if norm_raw.split('/').any(|s| s == "..") {
+                return Err(anyhow!(
+                    "Ambiguous `..` parent traversal in `--path` argument `{raw_val}` cannot be safely verified in isolated worktree"
+                ));
+            }
+            let mut matched_suffix_owned: Option<String> = None;
+            for v_norm in &variants_norm {
+                if v_norm.is_empty() || !norm_raw.starts_with(v_norm) {
+                    continue;
+                }
+                let next_b = norm_raw.as_bytes().get(v_norm.len()).copied();
+                if matches!(next_b, None | Some(b'/')) {
+                    let v_chars = v_norm.chars().count();
+                    if v_chars > 0 && v_chars <= norm_end_offsets.len() {
+                        matched_suffix_owned =
+                            Some(raw_val[norm_end_offsets[v_chars - 1]..].to_string());
+                        break;
+                    }
+                }
+            }
+            // Codex R14 P1: If lexical prefix matching missed, canonicalize existing filesystem
+            // paths (and deepest existing ancestors) so symlink/junction aliases pointing to the
+            // original repository checkout are ALWAYS detected and remapped into the worktree!
+            if matched_suffix_owned.is_none() {
+                let raw_p = Path::new(raw_val);
+                let probe_p = if raw_p.is_absolute() {
+                    raw_p.to_path_buf()
+                } else {
+                    workspace_dir.join(raw_p)
+                };
+                if let Some(canon_arg) = canonicalize_path_or_existing_ancestor(&probe_p) {
+                    let canon_clean = strip_windows_verbatim_prefix(&canon_arg);
+                    let (canon_norm, canon_end_offsets) =
+                        normalize_verify_path_with_end_offsets(&canon_clean);
+                    for v_norm in &variants_norm {
+                        if v_norm.is_empty() || !canon_norm.starts_with(v_norm) {
+                            continue;
+                        }
+                        let next_b = canon_norm.as_bytes().get(v_norm.len()).copied();
+                        if matches!(next_b, None | Some(b'/')) {
+                            let v_chars = v_norm.chars().count();
+                            if v_chars > 0 && v_chars <= canon_end_offsets.len() {
+                                matched_suffix_owned = Some(
+                                    canon_clean[canon_end_offsets[v_chars - 1]..].to_string(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref raw_suffix) = matched_suffix_owned {
+                // Reject ambiguous shell expansions / escaping / nested quotes inside remapped suffixes!
+                let suffix_has_ambiguous_shell = if quote_char == Some(b'\'') {
+                    raw_suffix.contains('\0') || raw_suffix.contains('\r') || raw_suffix.contains('\n')
+                } else {
+                    let bad_unix_esc = !cfg!(windows) && raw_suffix.contains('\\');
+                    let bad_unquoted_quote = quote_char.is_none()
+                        && (raw_suffix.contains('"') || raw_suffix.contains('\''));
+                    bad_unix_esc
+                        || bad_unquoted_quote
+                        || raw_suffix.chars().any(|c| {
+                            matches!(
+                                c,
+                                '\0' | '\r' | '\n' | '$' | '`' | '%' | '!' | '*' | '?' | '[' | ']' | '~'
+                            )
+                        })
+                };
+                if suffix_has_ambiguous_shell {
+                    return Err(anyhow!(
+                        "Ambiguous shell characters in `--path` subpath `{raw_suffix}` cannot be safely remapped into isolated worktree"
+                    ));
+                }
+                let mut rel_segs: Vec<&str> = Vec::new();
+                let seg_parts: Vec<&str> = if cfg!(windows) {
+                    raw_suffix.split(['/', '\\']).collect()
+                } else {
+                    raw_suffix.split('/').collect()
+                };
+                for seg in seg_parts {
+                    if seg.is_empty() || seg == "." {
+                        continue;
+                    }
+                    if seg == ".." {
+                        return Err(anyhow!(
+                            "Ambiguous `..` traversal in `--path` subpath `{raw_suffix}` cannot be safely remapped into isolated worktree"
+                        ));
+                    }
+                    rel_segs.push(seg);
+                }
+                let mut mapped_str = ws_trim.to_string();
+                for seg in rel_segs {
+                    mapped_str.push(ws_sep);
+                    mapped_str.push_str(seg);
+                }
+                // Codex R15 P1: Canonicalize the MAPPED destination as well so a tracked absolute
+                // symlink inside the worktree (e.g. `/wt/current` -> `/repo/game`) can NEVER
+                // silently resolve back to the main repository checkout during verification!
+                if let Some(canon_mapped) = canonicalize_path_or_existing_ancestor(Path::new(&mapped_str)) {
+                    let cm_clean = strip_windows_verbatim_prefix(&canon_mapped);
+                    let (cm_norm, _) = normalize_verify_path_with_end_offsets(&cm_clean);
+                    let resolves_to_repo = variants_norm.iter().any(|v_norm| {
+                        !v_norm.is_empty()
+                            && cm_norm.starts_with(v_norm)
+                            && matches!(cm_norm.as_bytes().get(v_norm.len()).copied(), None | Some(b'/'))
+                    });
+                    if resolves_to_repo {
+                        return Err(anyhow!(
+                            "Mapped worktree `--path` `{mapped_str}` resolves back to main repository checkout via symlink/junction and cannot be safely verified"
+                        ));
+                    }
+                }
+                let Some(mapped_quoted) = shell_quote_path_for_verify(&mapped_str) else {
+                    return Err(anyhow!(
+                        "Remapped workspace path `{mapped_str}` contains unsafe shell characters and cannot be safely substituted for `--path`"
+                    ));
+                };
+                if sep_is_eq {
+                    out.push_str("--path=");
+                } else {
+                    out.push_str("--path ");
+                }
+                out.push_str(&mapped_quoted);
+                i = tok_consume_end;
+                continue;
+            }
+        }
+        // Advance one UTF-8 char cleanly.
+        let ch = cmd[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
 }
 
 /// Safely syncs up to 6 dirty/untracked `files_hint` text files (<= 2 MiB each) from the main
@@ -7173,6 +15229,7 @@ fn create_git_worktree_in_root(
 /// 1. Local workers can read/edit uncommitted files delegated by frontier agents;
 /// 2. `git diff HEAD` inside the worktree captures ONLY the worker's incremental edits;
 /// 3. `apply_worktree_to_repo` cleanly patches the main repo without leaking baseline bytes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn overlay_dirty_hint_files_into_worktree(
     repo_root: &Path,
     repo_dir: &Path,
@@ -7217,7 +15274,11 @@ fn overlay_dirty_hint_files_into_worktree(
         let Ok(rel_from_wt) = dst_path.strip_prefix(&canon_wt_root) else {
             continue;
         };
-        let git_rel = rel_from_wt.to_string_lossy().replace('\\', "/");
+        let git_rel = if cfg!(windows) {
+            rel_from_wt.to_string_lossy().replace('\\', "/")
+        } else {
+            rel_from_wt.to_string_lossy().to_string()
+        };
         if git_rel.is_empty() || !seen.insert(git_rel.clone()) {
             continue;
         }
@@ -7274,6 +15335,15 @@ fn overlay_dirty_hint_files_into_worktree(
             }
             overlaid_git_rels.clear();
         }
+        if let Some(msg_path) = worktree_admin_manifest_path(wt_root, "COMMIT_EDITMSG") {
+            if std::fs::read_to_string(&msg_path)
+                .ok()
+                .is_some_and(|s| s.trim() == "equinox: sync working-tree baseline")
+            {
+                let _ = std::fs::remove_file(&msg_path);
+            }
+        }
+        record_worktree_base_head(wt_root)?;
     }
 
     Ok(overlaid_git_rels)
@@ -7288,22 +15358,295 @@ const WORKTREE_JUNCTION_DIRS: &[&str] = &[
     "web/.nuxt",
 ];
 
+fn worktree_admin_manifest_path(wt: &Path, name: &str) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["rev-parse", "--git-path", name])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if rel.is_empty() {
+        return None;
+    }
+    Some(if Path::new(&rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        wt.join(rel)
+    })
+}
+
+fn worktree_hydrated_links_manifest_path(wt: &Path) -> Option<PathBuf> {
+    worktree_admin_manifest_path(wt, "equinox_hydrated_links.json")
+}
+
+/// Codex R18/R19 P1: Records the immutable baseline commit OID of an isolated worktree in its
+/// private Git admin directory (`equinox_base_head`) fail-closed so diff capture & Apply NEVER
+/// lose commits made by a peer when `HEAD` advances past the baseline!
+fn record_worktree_base_head(wt: &Path) -> Result<String> {
+    let head_out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .context("Failed resolving baseline HEAD OID in isolated worktree")?;
+    if !head_out.status.success() {
+        return Err(anyhow!(
+            "HEAD inválido ao gravar base da worktree: {}",
+            String::from_utf8_lossy(&head_out.stderr).trim()
+        ));
+    }
+    let oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if oid.len() < 40 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!("OID de base inválido na worktree: `{oid}`"));
+    }
+    let path = worktree_admin_manifest_path(wt, "equinox_base_head").ok_or_else(|| {
+        anyhow!(
+            "Falha ao localizar diretório administrativo da worktree `{}` para gravar `equinox_base_head`.",
+            wt.display()
+        )
+    })?;
+    std::fs::write(&path, format!("{oid}\n"))
+        .with_context(|| format!("Failed writing worktree base OID manifest {}", path.display()))?;
+    Ok(oid)
+}
+
+/// Codex R22/R23 P1: Strictly proves that a legacy pre-upgrade linked worktree lacking
+/// `equinox_base_head` sits directly on a commit already reachable from a non-`refs/heads/equinox/*`
+/// ref (such as `main`, a tag, or a remote branch). Immune to reflog expiration AND immune to
+/// `git commit --amend` spoofing: deleting `refs/heads/equinox/<wo_id>` after Apply is
+/// mathematically guaranteed to lose ZERO commits!
+fn legacy_worktree_head_is_reachable_outside_equinox(wt: &Path, head_oid: &str) -> Result<bool> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args([
+            "for-each-ref",
+            "--contains",
+            head_oid,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/tags",
+            "refs/remotes",
+        ])
+        .output()
+        .context("Failed checking branch reachability for legacy worktree HEAD")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git for-each-ref failed validating legacy worktree HEAD: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .any(|r| !r.is_empty() && !r.starts_with("refs/heads/equinox/")))
+}
+
+/// Resolves the authoritative diff base commit for a worktree:
+/// - If ANY filesystem entry (file, directory, symlink, etc.) exists at `equinox_base_head`, it
+///   MUST be a regular non-symlink file containing a valid resolvable commit OID (ALWAYS fails
+///   closed on corrupted/directory/symlink metadata!).
+/// - On linked Git worktrees (`wt/.git` is a file) when `allow_legacy_head_fallback == false`
+///   (ALL live verification & certification paths!), missing `equinox_base_head` FAILS CLOSED.
+/// - When `allow_legacy_head_fallback == true` (post-upgrade Apply / snapshot inspection), missing
+///   `equinox_base_head` falls back to `HEAD` ONLY if `head_oid` itself is already reachable from a
+///   non-`refs/heads/equinox/*` ref (`legacy_worktree_head_is_reachable_outside_equinox`, Codex R23 P1!).
+fn resolve_worktree_diff_base_ref_with_mode(
+    wt: &Path,
+    allow_legacy_head_fallback: bool,
+) -> Result<String> {
+    let is_linked_wt = wt.join(".git").is_file();
+    let manifest_opt = worktree_admin_manifest_path(wt, "equinox_base_head");
+    if let Some(path) = manifest_opt.as_ref() {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.is_file() || is_symlink_or_reparse(&meta) {
+                    return Err(anyhow!(
+                        "Manifesto `equinox_base_head` corrompido (não é arquivo regular) na worktree."
+                    ));
+                }
+                let oid = std::fs::read_to_string(path)
+                    .with_context(|| format!("Failed reading worktree base OID manifest {}", path.display()))?
+                    .trim()
+                    .to_string();
+                if oid.len() < 40 || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(anyhow!("Manifesto `equinox_base_head` corrompido na worktree."));
+                }
+                let verify_out = Command::new("git")
+                    .arg("-C")
+                    .arg(wt)
+                    .args(["rev-parse", "--verify", &format!("{oid}^{{commit}}")])
+                    .output()
+                    .context("Failed verifying recorded worktree base commit")?;
+                if !verify_out.status.success() {
+                    return Err(anyhow!(
+                        "Commit base `{oid}` da worktree não é mais resolvível: {}",
+                        String::from_utf8_lossy(&verify_out.stderr).trim()
+                    ));
+                }
+                return Ok(oid);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow!(
+                    "Falha ao inspecionar manifesto `equinox_base_head` da worktree: {e}"
+                ));
+            }
+        }
+    } else if is_linked_wt {
+        return Err(anyhow!(
+            "Falha ao localizar diretório administrativo da worktree para validar `equinox_base_head`."
+        ));
+    }
+    if is_linked_wt && !allow_legacy_head_fallback {
+        return Err(anyhow!(
+            "Manifesto obrigatório `equinox_base_head` ausente na worktree isolada — abortado fail-closed para não perder commits do peer."
+        ));
+    }
+    let head_out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .context("Failed resolving HEAD in isolated worktree")?;
+    if !head_out.status.success() {
+        let stderr = String::from_utf8_lossy(&head_out.stderr);
+        return Err(anyhow!(
+            "HEAD inválido na worktree isolada — abortado para não omitir alterações staged: {stderr}"
+        ));
+    }
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if is_linked_wt && !legacy_worktree_head_is_reachable_outside_equinox(wt, &head_oid)? {
+        return Err(anyhow!(
+            "Worktree legada sem `equinox_base_head` aponta para commit exclusivo da branch `equinox/*` — abortado fail-closed para não descartar trabalho commitado."
+        ));
+    }
+    // Codex R24 P1: Return the EXACT immutable `head_oid` validated above (NEVER mutable `"HEAD"`!)
+    // so a concurrent commit between reachability check and `git diff` is ALWAYS included in the
+    // diff and caught by `verified_patch_sha256`!
+    Ok(head_oid)
+}
+
+fn resolve_worktree_diff_base_ref(wt: &Path) -> Result<String> {
+    resolve_worktree_diff_base_ref_with_mode(wt, false)
+}
+
+const WORKTREE_HYDRATED_GODOT_FILES: &[&str] = &[
+    ".godot/global_script_class_cache.cfg",
+    ".godot/uid_cache.bin",
+    ".godot/extension_list.cfg",
+];
+
+fn is_allowed_hydrated_worktree_file(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    if rel == "web/dist/index.html" {
+        return true;
+    }
+    WORKTREE_HYDRATED_GODOT_FILES
+        .iter()
+        .any(|suffix| rel == *suffix || rel.ends_with(&format!("/{suffix}")))
+}
+
+/// Records hydrated worktree files (`.godot/*` caches at root OR nested subdirs, plus RustEmbed
+/// `web/dist/index.html` placeholder) as worktree-root-relative paths with their exact SHA-256 into
+/// the worktree's private Git admin manifest (`equinox_hydrated_files.json`), MERGING across calls!
+fn record_hydrated_worktree_files(wt_dir: &Path, local_entries: &[(String, String)]) {
+    if local_entries.is_empty() {
+        return;
+    }
+    let Some(manifest) = worktree_admin_manifest_path(wt_dir, "equinox_hydrated_files.json") else {
+        return;
+    };
+    let sub_prefix = Command::new("git")
+        .arg("-C")
+        .arg(wt_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let top = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            let canon_top = std::fs::canonicalize(&top).unwrap_or(top);
+            let canon_dir = std::fs::canonicalize(wt_dir).unwrap_or_else(|_| wt_dir.to_path_buf());
+            canon_dir.strip_prefix(&canon_top).ok().map(|p| {
+                #[cfg(windows)]
+                let s = p.to_string_lossy().replace('\\', "/");
+                #[cfg(not(windows))]
+                let s = p.to_string_lossy().to_string();
+                s.trim_matches('/').to_string()
+            })
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut merged: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    for (local_rel, sha) in local_entries {
+        let full_rel = match sub_prefix.as_deref() {
+            Some(pref) => format!("{pref}/{local_rel}"),
+            None => local_rel.clone(),
+        };
+        if is_allowed_hydrated_worktree_file(&full_rel) {
+            merged.insert(full_rel, sha.clone());
+        }
+    }
+    if let Ok(json_s) = serde_json::to_string(&merged) {
+        let _ = std::fs::write(&manifest, json_s);
+    }
+}
+
 fn hydrate_worktree_deps(repo: &Path, wt: &Path) {
-    // 1. Zero-copy read-through junction/symlink for gitignored node_modules & Nuxt build cache
+    // 1. Zero-copy read-through junction/symlink for gitignored node_modules & Nuxt build cache.
+    //    Record ONLY links actually created by Equinox (with their exact OS link target) inside
+    //    the worktree's private `.git/worktrees/<name>/equinox_hydrated_links.json` admin file so
+    //    genuine user/worker-staged symlinks are NEVER excluded from certified patches!
+    let mut hydrated_records: Vec<(String, String)> = Vec::new();
     for rel in WORKTREE_JUNCTION_DIRS {
         let src = repo.join(rel);
         let dst = wt.join(rel);
-        if src.is_dir() && !dst.exists() {
+        if src.is_dir() && !dst.exists() && dst.symlink_metadata().is_err() {
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             link_dir_junction(&src, &dst);
+            if dst
+                .symlink_metadata()
+                .map(|m| is_symlink_or_reparse(&m))
+                .unwrap_or(false)
+            {
+                let target_s = std::fs::read_link(&dst)
+                    .map(|p| strip_windows_verbatim_prefix(&p))
+                    .unwrap_or_else(|_| strip_windows_verbatim_prefix(&src));
+                hydrated_records.push(((*rel).to_string(), target_s));
+            }
         }
     }
-    // 2. If RustEmbed expects `web/dist` (gitignored), ensure minimal placeholder exists in worktree
+    if !hydrated_records.is_empty() {
+        if let Some(manifest) = worktree_hydrated_links_manifest_path(wt) {
+            if let Ok(json_s) = serde_json::to_string(&hydrated_records) {
+                let _ = std::fs::write(&manifest, json_s);
+            }
+        }
+    }
+    // 2. If RustEmbed expects `web/dist` (gitignored or untracked), ensure minimal placeholder
+    //    exists in worktree AND record its SHA-256 in the private hydration manifest so an
+    //    unignored `web/dist` never trips the mandatory clean-baseline check!
     if repo.join("Cargo.toml").is_file() && repo.join("web/dist").is_dir() && !wt.join("web/dist").exists() {
         let _ = std::fs::create_dir_all(wt.join("web/dist"));
-        let _ = std::fs::write(wt.join("web/dist/index.html"), "<!doctype html><html><body>worktree</body></html>");
+        let placeholder = WORKTREE_WEB_DIST_PLACEHOLDER;
+        if std::fs::write(wt.join("web/dist/index.html"), placeholder).is_ok() {
+            record_hydrated_worktree_files(
+                wt,
+                &[("web/dist/index.html".to_string(), sha256_bytes(placeholder))],
+            );
+        }
     }
     // 3. Copy lightweight Godot 4 metadata caches (NEVER junction `.godot/` so headless Godot
     //    inside Safe copy worktrees never locks or mutates the main checkout's `.godot/` cache).
@@ -7318,22 +15661,27 @@ pub(crate) fn hydrate_godot_worktree_metadata(repo: &Path, wt: &Path) {
     if std::fs::create_dir_all(&dst_dir).is_err() {
         return;
     }
-    for rel in [
-        "global_script_class_cache.cfg",
-        "uid_cache.bin",
-        "extension_list.cfg",
-    ] {
+    let mut copied_records: Vec<(String, String)> = Vec::new();
+    for full_rel in WORKTREE_HYDRATED_GODOT_FILES {
+        let Some(rel) = full_rel.strip_prefix(".godot/") else {
+            continue;
+        };
         let src = repo.join(".godot").join(rel);
         let dst = dst_dir.join(rel);
-        if dst.exists() {
+        if dst.exists() || dst.symlink_metadata().is_ok() {
             continue;
         }
         if let Ok(meta) = std::fs::metadata(&src) {
             if meta.is_file() && meta.len() <= 8 * 1024 * 1024 {
-                let _ = std::fs::copy(&src, &dst);
+                if let Ok(bytes) = std::fs::read(&src) {
+                    if std::fs::write(&dst, &bytes).is_ok() {
+                        copied_records.push(((*full_rel).to_string(), sha256_bytes(&bytes)));
+                    }
+                }
             }
         }
     }
+    record_hydrated_worktree_files(wt, &copied_records);
     // Never junction writable `.godot/imported` into a Safe copy worktree so verification commands
     // cannot mutate or delete imported assets in the main checkout (R10 security invariant).
 }
@@ -7406,19 +15754,110 @@ fn sha256_bytes(input: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Codex R8/R9/R12 P2: Returns Git pathspec exclusions (`:(exclude,literal)<rel>`) STRICTLY for
+/// hydrated artifacts actually created by Equinox (links in `equinox_hydrated_links.json` AND
+/// unmodified `.godot/` metadata caches in `equinox_hydrated_godot_files.json`, stored in the
+/// worktree's private Git admin dir). Verifies exact link target / SHA-256, absence from `HEAD`,
+/// absence from the Git index (`git ls-files --cached`), and not already ignored (`git check-ignore`),
+/// so genuine user/worker changes (including staged symlinks or modified `.godot/` files) are NEVER excluded!
+fn hydrated_worktree_symlink_excludes(dir: &Path) -> Vec<String> {
+    let mut excludes = Vec::new();
+    let is_untracked_unignored = |rel: &str| -> bool {
+        let tracked_in_head = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["cat-file", "-e", &format!("HEAD:{rel}")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if tracked_in_head {
+            return false;
+        }
+        let staged_in_index = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["ls-files", "--cached", "--error-unmatch", "--", rel])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if staged_in_index {
+            return false;
+        }
+        let already_ignored = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["check-ignore", "-q", "--", rel])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        !already_ignored
+    };
+
+    if let Some(manifest) = worktree_hydrated_links_manifest_path(dir) {
+        if let Ok(raw) = std::fs::read_to_string(&manifest) {
+            if let Ok(records) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
+                for (rel, expected_target) in records {
+                    if !WORKTREE_JUNCTION_DIRS.contains(&rel.as_str()) {
+                        continue;
+                    }
+                    let p = dir.join(&rel);
+                    let is_link = std::fs::symlink_metadata(&p)
+                        .map(|m| is_symlink_or_reparse(&m))
+                        .unwrap_or(false);
+                    if !is_link {
+                        continue;
+                    }
+                    let actual_target = match std::fs::read_link(&p) {
+                        Ok(t) => strip_windows_verbatim_prefix(&t),
+                        Err(_) => continue,
+                    };
+                    let target_matches = if cfg!(windows) {
+                        actual_target.eq_ignore_ascii_case(&expected_target)
+                    } else {
+                        actual_target == expected_target
+                    };
+                    if target_matches && is_untracked_unignored(&rel) {
+                        excludes.push(format!(":(exclude,literal){rel}"));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(f_manifest) = worktree_admin_manifest_path(dir, "equinox_hydrated_files.json") {
+        if let Ok(raw) = std::fs::read_to_string(&f_manifest) {
+            if let Ok(records) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw) {
+                for (rel, expected_sha) in records {
+                    if !is_allowed_hydrated_worktree_file(&rel) {
+                        continue;
+                    }
+                    let p = dir.join(&rel);
+                    let is_regular = std::fs::symlink_metadata(&p)
+                        .map(|m| m.is_file() && !is_symlink_or_reparse(&m))
+                        .unwrap_or(false);
+                    if !is_regular {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&p) else {
+                        continue;
+                    };
+                    if sha256_bytes(&bytes) == expected_sha && is_untracked_unignored(&rel) {
+                        excludes.push(format!(":(exclude,literal){rel}"));
+                    }
+                }
+            }
+        }
+    }
+    excludes
+}
+
 /// H13-04: Strictly READ-ONLY worktree diff capture using an isolated temporary `GIT_INDEX_FILE` copy,
 /// so `GET /api/work-orders/{id}/diff` and audit verification NEVER mutate the worktree's real `.git/index`!
-fn capture_worktree_diff_bytes_readonly(dir: &Path) -> Result<Vec<u8>> {
-    let head_out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .context("Failed resolving HEAD in isolated worktree")?;
-    if !head_out.status.success() {
-        let stderr = String::from_utf8_lossy(&head_out.stderr);
-        return Err(anyhow!("HEAD inválido na worktree isolada: {stderr}"));
-    }
+fn capture_worktree_diff_bytes_readonly_with_mode(
+    dir: &Path,
+    allow_legacy_head_fallback: bool,
+) -> Result<Vec<u8>> {
+    let base_ref = resolve_worktree_diff_base_ref_with_mode(dir, allow_legacy_head_fallback)?;
     let idx_path_out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -7450,19 +15889,26 @@ fn capture_worktree_diff_bytes_readonly(dir: &Path) -> Result<Vec<u8>> {
         }
     }
     let _cleanup = TempFileGuard(tmp_idx.clone());
+    let excludes = hydrated_worktree_symlink_excludes(dir);
 
-    let add_out = Command::new("git")
+    let mut add_cmd = Command::new("git");
+    add_cmd
         .arg("-C")
         .arg(dir)
         .env("GIT_INDEX_FILE", &tmp_idx)
-        .args(["add", "-N", "."])
+        .args(["add", "-N", "--", "."]);
+    for ex in &excludes {
+        add_cmd.arg(ex);
+    }
+    let add_out = add_cmd
         .output()
         .context("Failed executing read-only git add -N . on temp index")?;
     if !add_out.status.success() {
         let stderr = String::from_utf8_lossy(&add_out.stderr);
         return Err(anyhow!("Read-only git add -N . failed: {stderr}"));
     }
-    let out = Command::new("git")
+    let mut diff_cmd = Command::new("git");
+    diff_cmd
         .arg("-C")
         .arg(dir)
         .env("GIT_INDEX_FILE", &tmp_idx)
@@ -7471,70 +15917,1649 @@ fn capture_worktree_diff_bytes_readonly(dir: &Path) -> Result<Vec<u8>> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--no-renames",
             "--binary",
             "--submodule=short",
             "--ignore-submodules=none",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            "HEAD",
-        ])
+            &base_ref,
+            "--",
+            ".",
+        ]);
+    for ex in &excludes {
+        diff_cmd.arg(ex);
+    }
+    let out = diff_cmd
         .output()
         .context("Failed executing read-only git diff in worktree")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("Read-only git diff failed in worktree: {stderr}"));
     }
+    if diff_bytes_contains_gitlink_or_submodule(&out.stdout) {
+        return Err(anyhow!(
+            "Alterações em submódulo/gitlink (`160000` / Subproject commit) não são suportadas na certificação e aplicação automática por patch. Resolva o submódulo manualmente."
+        ));
+    }
     Ok(out.stdout)
 }
 
-/// Captures exact, untruncated raw patch bytes of a worktree against HEAD (includes staged + unstaged + untracked),
-/// strictly validating every git exit code and suppressing external diff/textconv/noprefix configs.
-fn capture_full_worktree_diff_bytes(dir: &Path) -> Result<Vec<u8>> {
-    // Include untracked files in diff via temporary intent-to-add (`git add -N .`) inside isolated worktree
-    let add_out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["add", "-N", "."])
-        .output()
-        .context("Failed executing git add -N . in worktree")?;
-    if !add_out.status.success() {
-        let stderr = String::from_utf8_lossy(&add_out.stderr);
-        return Err(anyhow!("git add -N . failed in worktree: {stderr}"));
+/// Codex R38 P1 #4 + R39 P1 #1 + R40 P1 #1 & P2 #4: Captures a pure read-only worktree cleanup
+/// fingerprint combining:
+/// 1. `HEAD` commit OID (`git rev-parse HEAD`)
+/// 2. Exact Git index entries (`git ls-files --stage -z`)
+/// 3. Index flag audit (`git ls-files -v -z`): FAILS CLOSED if ANY tracked entry carries
+///    `--assume-unchanged` (`h`) or `--skip-worktree` (`S`/`s`) or any non-`H` flag so edits
+///    hidden from `git status`/`git diff` can NEVER be destroyed by forced cleanup!
+/// 4. Full non-collapsed tracked/untracked status (`git status --porcelain=v1 -z -uall`)
+/// 5. Recursive ignored-file identities & `digest_ignored_worktree_entry` digests (raw Unix
+///    symlink target bytes + Unix executable permission bits + streamed SHA-256 content)
+/// 6. The exact working-tree diff SHA-256 (`diff_sha`)
+#[derive(Debug, Clone)]
+enum CleanupFingerprintOutcome {
+    Fingerprint {
+        hash: String,
+        raw_admin_head: Vec<u8>,
+        raw_admin_orig_head: Option<Vec<u8>>,
+        raw_admin_head_log: Option<Vec<u8>>,
+        fs_tree_digest: String,
+        stage_stdout: Vec<u8>,
+        ls_v_stdout: Vec<u8>,
+    },
+    IneligibleForAutoCleanup(String),
+}
+
+impl CleanupFingerprintOutcome {
+    fn into_fingerprint_hash(self) -> Option<String> {
+        match self {
+            Self::Fingerprint { hash, .. } => Some(hash),
+            Self::IneligibleForAutoCleanup(_) => None,
+        }
     }
+}
+
+#[derive(Debug, Clone)]
+enum WorktreeCertStateOutcome {
+    Fingerprinted(#[allow(dead_code)] String),
+    PreserveWorktreeRequired(String),
+}
+
+/// Codex R48 P1 #2: Strict allowlist for `<repo-common-dir>/worktrees/<name>` (and quarantined
+/// `q_admin_dir`). Only standard Equinox/Git worktree admin files and `logs/HEAD` + empty `refs/`
+/// are permitted; ANY private worktree ref (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`),
+/// Git operation state (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/`,
+/// `rebase-apply/`, `sequencer/`, `config.worktree`), symlink/junction, `locked`, active `*.lock`
+/// (including actively held `equinox-verify.lock`), or unexpected file/dir fails closed!
+fn validate_worktree_admin_dir_allowlist(admin_dir: &Path) -> std::result::Result<(), String> {
+    let entries = std::fs::read_dir(admin_dir)
+        .map_err(|e| format!("failed reading worktree admin dir: {e}"))?;
+    for ent_res in entries {
+        let ent = ent_res.map_err(|e| format!("failed iterating worktree admin dir: {e}"))?;
+        let name_os = ent.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err("non-UTF8 entry in worktree admin directory".to_string());
+        };
+        let path = ent.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed inspecting `{name}` in worktree admin dir: {e}"))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!("unexpected symlink/reparse `{name}` in worktree admin directory"));
+        }
+        if meta.is_file() {
+            match name {
+                "HEAD"
+                | "ORIG_HEAD"
+                | "commondir"
+                | "gitdir"
+                | "index"
+                | "equinox_base_head"
+                | "equinox_cert_state"
+                | "equinox_hydrated_links.json"
+                | "equinox_hydrated_files.json" => {}
+                "equinox-verify.lock" => {
+                    match crate::db::WorkOrderExecutionLease::try_acquire_at_path(path) {
+                        Ok(Some(lease)) => drop(lease),
+                        Ok(None) => {
+                            return Err(
+                                "active `equinox-verify.lock` held in worktree admin directory"
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => {
+                            return Err(format!("could not verify `equinox-verify.lock` lease: {e}"));
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected file `{other}` in worktree admin directory"
+                    ));
+                }
+            }
+        } else if meta.is_dir() {
+            match name {
+                "logs" => {
+                    let log_entries = std::fs::read_dir(&path)
+                        .map_err(|e| format!("failed reading worktree admin `logs/`: {e}"))?;
+                    for log_res in log_entries {
+                        let log_ent =
+                            log_res.map_err(|e| format!("failed iterating `logs/`: {e}"))?;
+                        let log_name_os = log_ent.file_name();
+                        let log_meta = std::fs::symlink_metadata(log_ent.path())
+                            .map_err(|e| format!("failed inspecting entry in `logs/`: {e}"))?;
+                        if is_symlink_or_reparse(&log_meta)
+                            || !log_meta.is_file()
+                            || log_name_os.to_str() != Some("HEAD")
+                        {
+                            return Err(format!(
+                                "unexpected entry `logs/{}` in worktree admin directory",
+                                log_name_os.to_string_lossy()
+                            ));
+                        }
+                    }
+                }
+                "refs" => {
+                    let mut stack = vec![path];
+                    while let Some(cur) = stack.pop() {
+                        let ref_entries = std::fs::read_dir(&cur)
+                            .map_err(|e| format!("failed reading worktree admin `refs/`: {e}"))?;
+                        for ref_res in ref_entries {
+                            let ref_ent =
+                                ref_res.map_err(|e| format!("failed iterating `refs/`: {e}"))?;
+                            let ref_path = ref_ent.path();
+                            let ref_meta = std::fs::symlink_metadata(&ref_path)
+                                .map_err(|e| format!("failed inspecting entry in `refs/`: {e}"))?;
+                            if is_symlink_or_reparse(&ref_meta) || !ref_meta.is_dir() {
+                                return Err(format!(
+                                    "private worktree ref or file `{}` detected in worktree admin `refs/`",
+                                    ref_path.display()
+                                ));
+                            }
+                            stack.push(ref_path);
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected subdirectory `{other}` in worktree admin directory"
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "unexpected special entry `{name}` in worktree admin directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn capture_worktree_cleanup_fingerprint(
+    dir: &Path,
+    diff_sha: &str,
+) -> Result<CleanupFingerprintOutcome> {
+    use sha2::{Digest, Sha256};
+
+    let wt_admin_dir = git_dir_canonical(dir)
+        .context("Failed resolving canonical worktree Git admin directory for cleanup fingerprint")?;
+    // Codex R48 P1 #2: Enforce strict `<wt-admin-dir>` allowlist BEFORE certifying for auto-cleanup
+    // so private worktree refs (`refs/worktree/*`), Git operation state (`MERGE_HEAD`, `rebase-merge/`,
+    // `config.worktree`), or unexpected files/symlinks ALWAYS preserve the worktree!
+    if let Err(reason) = validate_worktree_admin_dir_allowlist(&wt_admin_dir) {
+        return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(format!(
+            "Worktree contém estado administrativo adicional ({reason}); preservando worktree por segurança."
+        )));
+    }
+    // Codex R47 P1 #2: Capture raw administrative `HEAD` bytes AND symbolic identity DURING
+    // fingerprint construction and include BOTH in the certified digest so quarantined `HEAD`
+    // validation NEVER compares against an unvalidated late snapshot!
+    let raw_admin_head = std::fs::read(wt_admin_dir.join("HEAD"))
+        .context("Failed reading worktree administrative HEAD for cleanup fingerprint")?;
     let head_out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--verify", "HEAD"])
+        .args(["rev-parse", "HEAD"])
         .output()
-        .context("Failed resolving HEAD in isolated worktree")?;
+        .context("Failed reading worktree HEAD for cleanup fingerprint")?;
     if !head_out.status.success() {
-        let stderr = String::from_utf8_lossy(&head_out.stderr);
-        return Err(anyhow!(
-            "HEAD inválido na worktree isolada — abortado para não omitir alterações staged: {stderr}"
-        ));
+        return Err(anyhow!("git rev-parse HEAD failed for worktree cleanup check"));
     }
-    let out = Command::new("git")
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let head_branch_ref = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args([
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--binary",
-            "--submodule=short",
-            "--ignore-submodules=none",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "HEAD",
-        ])
+        .args(["symbolic-ref", "-q", "HEAD"])
         .output()
-        .context("Failed executing git diff in worktree")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("git diff failed in worktree: {stderr}"));
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Codex R49 P1 #1: On a detached worktree (`head_branch_ref.is_none()`), ANY commit beyond
+    // `equinox_base_head` (or any HEAD not reachable from a persistent branch/remote/tag ref when
+    // `equinox_base_head` is absent!) lives ONLY on this detached worktree's HEAD/reflog — deleting
+    // the worktree after flat patch apply would orphan commit B (even when working tree was later
+    // edited to C!). Certify the patch cleanly while requiring `PreserveWorktreeRequired`!
+    let oid_reachable_from_persistent_ref = |oid: &str| -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "for-each-ref",
+                "--count=1",
+                "--contains",
+                oid,
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ])
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
+    };
+    if head_branch_ref.is_none() {
+        let base_head_path = wt_admin_dir.join("equinox_base_head");
+        match std::fs::symlink_metadata(&base_head_path) {
+            Ok(m) if !is_symlink_or_reparse(&m) && m.is_file() => {
+                let raw_base = std::fs::read_to_string(&base_head_path)
+                    .context("Failed reading worktree equinox_base_head for cleanup fingerprint")?;
+                let base_oid = raw_base.trim();
+                if base_oid != head_oid {
+                    return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                        "Worktree detached possui commit(s) distintos de `equinox_base_head`; preservando worktree para não tornar commits inacessíveis."
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !oid_reachable_from_persistent_ref(&head_oid) {
+                    return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                        "Worktree detached aponta para commit sem referência persistente (`refs/heads|remotes|tags`); preservando worktree por segurança."
+                            .to_string(),
+                    ));
+                }
+            }
+            _ => {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Worktree possui `equinox_base_head` inválido; preservando worktree por segurança."
+                        .to_string(),
+                ));
+            }
+        }
     }
-    Ok(out.stdout)
+
+    // Codex R48 P1 #2: Validate and capture `ORIG_HEAD` and `logs/HEAD` reflog so unreachable
+    // detached commits / reset-amend history reachable only via worktree-local metadata are NEVER
+    // silently deleted!
+    let orig_head_path = wt_admin_dir.join("ORIG_HEAD");
+    let raw_admin_orig_head: Option<Vec<u8>> = match std::fs::symlink_metadata(&orig_head_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(anyhow!("Failed inspecting worktree ORIG_HEAD: {e}")),
+        Ok(m) => {
+            if is_symlink_or_reparse(&m) || !m.is_file() {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Worktree possui `ORIG_HEAD` não-regular; preservando worktree por segurança."
+                        .to_string(),
+                ));
+            }
+            let bytes = std::fs::read(&orig_head_path)
+                .context("Failed reading worktree ORIG_HEAD for cleanup fingerprint")?;
+            let orig_oid = std::str::from_utf8(&bytes).unwrap_or("").trim();
+            let orig_valid_hex = (orig_oid.len() == 40 || orig_oid.len() == 64)
+                && orig_oid.bytes().all(|b| b.is_ascii_hexdigit());
+            let orig_safe = orig_valid_hex
+                && (orig_oid == head_oid
+                    || (Command::new("git")
+                        .arg("-C")
+                        .arg(dir)
+                        .args(["merge-base", "--is-ancestor", orig_oid, "HEAD"])
+                        .status()
+                        .ok()
+                        .is_some_and(|s| s.success())
+                        && (head_branch_ref.is_some()
+                            || oid_reachable_from_persistent_ref(orig_oid))));
+            if !orig_safe {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Worktree possui `ORIG_HEAD` não-ancestral ou não-persistente (histórico de reset/amend/merge); preservando worktree por segurança."
+                        .to_string(),
+                ));
+            }
+            Some(bytes)
+        }
+    };
+    let head_log_path = wt_admin_dir.join("logs").join("HEAD");
+    let raw_admin_head_log: Option<Vec<u8>> = match std::fs::symlink_metadata(&head_log_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(anyhow!("Failed inspecting worktree logs/HEAD: {e}")),
+        Ok(m) => {
+            if is_symlink_or_reparse(&m) || !m.is_file() {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Worktree possui `logs/HEAD` não-regular; preservando worktree por segurança."
+                        .to_string(),
+                ));
+            }
+            let bytes = std::fs::read(&head_log_path)
+                .context("Failed reading worktree logs/HEAD for cleanup fingerprint")?;
+            let Ok(log_text) = std::str::from_utf8(&bytes) else {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Worktree possui `logs/HEAD` não-UTF8; preservando worktree por segurança."
+                        .to_string(),
+                ));
+            };
+            let mut checked_oids = std::collections::HashSet::<&str>::new();
+            for line in log_text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let mut parts = line.split_ascii_whitespace();
+                let (Some(old_oid), Some(new_oid)) = (parts.next(), parts.next()) else {
+                    return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                        "Worktree possui linha malformada em `logs/HEAD`; preservando worktree por segurança."
+                            .to_string(),
+                    ));
+                };
+                for oid in [old_oid, new_oid] {
+                    let valid_hex = (oid.len() == 40 || oid.len() == 64)
+                        && oid.bytes().all(|b| b.is_ascii_hexdigit());
+                    if !valid_hex {
+                        return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                            "Worktree possui OID inválido em `logs/HEAD`; preservando worktree por segurança."
+                                .to_string(),
+                        ));
+                    }
+                    if oid.bytes().all(|b| b == b'0') || oid == head_oid {
+                        continue;
+                    }
+                    if !checked_oids.insert(oid) {
+                        continue;
+                    }
+                    let is_anc = Command::new("git")
+                        .arg("-C")
+                        .arg(dir)
+                        .args(["merge-base", "--is-ancestor", oid, "HEAD"])
+                        .status()
+                        .ok()
+                        .is_some_and(|s| s.success());
+                    if !is_anc
+                        || (head_branch_ref.is_none() && !oid_reachable_from_persistent_ref(oid))
+                    {
+                        return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                            "Worktree possui commit não-ancestral ou exclusivo do reflog (`logs/HEAD`); preservando worktree por segurança."
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            Some(bytes)
+        }
+    };
+
+    let stage_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .context("Failed reading worktree index for cleanup fingerprint")?;
+    if !stage_out.status.success() {
+        return Err(anyhow!("git ls-files --stage failed for worktree cleanup check"));
+    }
+    // Reject any multi-stage/unmerged index entries (stages 1/2/3).
+    for entry in stage_out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab_pos) = entry.iter().position(|b| *b == b'\t') else {
+            return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                "Saída inesperada de `git ls-files --stage -z`; preservando worktree por segurança."
+                    .to_string(),
+            ));
+        };
+        if !entry[..tab_pos].ends_with(b" 0") {
+            return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                "Worktree contém entrada de índice em conflito/multi-stage (`stage != 0`); preservando worktree por segurança."
+                    .to_string(),
+            ));
+        }
+    }
+    let ls_v_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "-v", "-z"])
+        .output()
+        .context("Failed reading worktree index flags (`ls-files -v -z`) for cleanup fingerprint")?;
+    if !ls_v_out.status.success() {
+        return Err(anyhow!("git ls-files -v failed for worktree cleanup check"));
+    }
+    for entry in ls_v_out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        // Normal tracked (and `git add -N` intent-to-add) entries begin with `H `. Any other tag
+        // (`h` = assume-unchanged, `S`/`s` = skip-worktree, etc.) can hide working-tree edits from
+        // `git status` and `git diff` — allow patch certification but require preserving worktree!
+        if entry.first().copied() != Some(b'H') {
+            return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                "Worktree contém entrada com flag especial do índice (`assume-unchanged`/`skip-worktree`); preservando worktree por segurança."
+                    .to_string(),
+            ));
+        }
+    }
+    let status_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+        .context("Failed reading worktree status for cleanup fingerprint")?;
+    if !status_out.status.success() {
+        return Err(anyhow!("git status -uall failed for worktree cleanup check"));
+    }
+    // Codex R48 P1 #1: Detect independently staged index content that differs from the working tree
+    // (e.g., Stage B + Working-Tree C `MM`/`AM`/`AD`/`MD`/`RM`/`CM`, unmerged `UU`/`AA`/`DD`, or
+    // `git rm --cached` where `X=='D'` while the file still exists on disk). Since `git diff` only
+    // applies the working-tree state C, auto-deleting the worktree would destroy staged version B!
+    {
+        let mut status_parts = status_out.stdout.split(|b| *b == 0);
+        while let Some(rec) = status_parts.next() {
+            if rec.is_empty() {
+                continue;
+            }
+            if rec.len() < 4 || rec[2] != b' ' {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Saída inesperada de `git status --porcelain=v1 -z`; preservando worktree por segurança."
+                        .to_string(),
+                ));
+            }
+            let x = rec[0];
+            let y = rec[1];
+            let raw_path = &rec[3..];
+            if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+                let _orig_path = status_parts.next();
+            }
+            if x != b' ' && x != b'?' && y != b' ' {
+                return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                    "Worktree contém alterações independentes no índice (staged) distintas da cópia de trabalho; preservando worktree para não descartar conteúdo staged."
+                        .to_string(),
+                ));
+            }
+            if x == b'D' {
+                #[cfg(unix)]
+                let rel_path = {
+                    use std::os::unix::ffi::OsStrExt;
+                    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw_path))
+                };
+                #[cfg(not(unix))]
+                let rel_path = match std::str::from_utf8(raw_path) {
+                    Ok(s) => std::path::PathBuf::from(s),
+                    Err(_) => {
+                        return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                            "Worktree contém caminho não-UTF8 em remoção staged; preservando worktree por segurança."
+                                .to_string(),
+                        ));
+                    }
+                };
+                match std::fs::symlink_metadata(dir.join(&rel_path)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+                            "Worktree contém arquivo removido apenas do índice (`git rm --cached`) ainda presente no disco; preservando worktree por segurança."
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let all_entries_out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "--cached", "--others", "-z"])
+        .output()
+        .context("Failed listing all tracked/untracked/ignored files for cleanup fingerprint")?;
+    if !all_entries_out.status.success() {
+        return Err(anyhow!(
+            "git ls-files --cached --others failed for worktree cleanup check"
+        ));
+    }
+
+    let mut all_entries: Vec<&[u8]> = all_entries_out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    all_entries.sort_unstable();
+    all_entries.dedup();
+
+    let mut hasher = Sha256::new();
+    hasher.update(&raw_admin_head);
+    hasher.update([0u8]);
+    match raw_admin_orig_head.as_deref() {
+        Some(b) => {
+            hasher.update([1u8]);
+            hasher.update(b);
+        }
+        None => hasher.update([0u8]),
+    }
+    hasher.update([0u8]);
+    match raw_admin_head_log.as_deref() {
+        Some(b) => {
+            hasher.update([1u8]);
+            hasher.update(b);
+        }
+        None => hasher.update([0u8]),
+    }
+    hasher.update([0u8]);
+    hasher.update(
+        head_branch_ref
+            .as_deref()
+            .unwrap_or("DETACHED")
+            .as_bytes(),
+    );
+    hasher.update([0u8]);
+    hasher.update(&head_out.stdout);
+    hasher.update([0u8]);
+    hasher.update(&stage_out.stdout);
+    hasher.update([0u8]);
+    hasher.update(&ls_v_out.stdout);
+    hasher.update([0u8]);
+    hasher.update(&status_out.stdout);
+    hasher.update([0u8]);
+
+    // Codex R41 P1 #2: Hash raw working-tree contents, symlink target bytes, and Unix executable
+    // bits for EVERY file in the worktree (tracked + untracked + ignored recursively!) so even
+    // Git clean-filter-masked tracked edits can NEVER slip past post-apply cleanup!
+    for raw_rel in all_entries {
+        #[cfg(unix)]
+        let rel_path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw_rel))
+        };
+        #[cfg(not(unix))]
+        let rel_path = {
+            let s = std::str::from_utf8(raw_rel)
+                .context("Non-UTF8 file path in worktree cleanup fingerprint")?;
+            std::path::PathBuf::from(s)
+        };
+        let full = dir.join(&rel_path);
+        hasher.update(raw_rel);
+        hasher.update([0u8]);
+        match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(b"MISSING");
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "Failed inspecting worktree entry `{}` for cleanup fingerprint: {e}",
+                    rel_path.display()
+                ));
+            }
+            Ok(meta) => {
+                // Codex R42 P1 #1 + R45 P2 #10: `git ls-files --cached --others -z` emits a real
+                // directory entry for unchanged tracked gitlinks/submodules OR unexamined nested
+                // Git repositories. Separate certification from auto-cleanup: allow unrelated
+                // verified patches to certify, while requiring worktree preservation at Apply time!
+                if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+                    return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(format!(
+                        "Worktree contém submódulo ou diretório Git aninhado não examinado (`{}`); preservando worktree por segurança.",
+                        rel_path.display()
+                    )));
+                }
+                let entry_digest = digest_ignored_worktree_entry(&full)?;
+                hasher.update(entry_digest.as_bytes());
+            }
+        }
+        hasher.update([0u8]);
+    }
+    // Codex R51 P1 #1 + R52 P2 #7: Compute pure-filesystem recursive tree digest (including
+    // Windows NTFS Alternate Data Streams!) INSIDE fingerprint construction and bind it directly
+    // into the certified SHA-256 digest! Any pre-existing named NTFS ADS (which `git diff` cannot
+    // transfer) immediately requires preserving the worktree!
+    let (fs_tree_digest, has_named_ads) = digest_worktree_tree_fs_with_ads_flag(dir)?;
+    if has_named_ads {
+        return Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(
+            "Worktree contém NTFS Alternate Data Stream nomeado; preservando worktree por segurança."
+                .to_string(),
+        ));
+    }
+    hasher.update(fs_tree_digest.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(diff_sha.as_bytes());
+    Ok(CleanupFingerprintOutcome::Fingerprint {
+        hash: format!("{:x}", hasher.finalize()),
+        raw_admin_head,
+        raw_admin_orig_head,
+        raw_admin_head_log,
+        fs_tree_digest,
+        stage_stdout: stage_out.stdout,
+        ls_v_stdout: ls_v_out.stdout,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub enum WorktreeCleanupOutcome {
+    Cleaned,
+    PreservedAt {
+        path: PathBuf,
+        reason: String,
+    },
+    Incomplete {
+        remaining_worktree: Option<PathBuf>,
+        remaining_admin_dir: Option<PathBuf>,
+        remaining_branch: Option<String>,
+        reason: String,
+    },
+}
+
+/// Codex R43 P1 #1 + R44 P1 #1 + R45 Linux audit: On Linux, `rename(wt, q_dir)` keeps pre-existing
+/// open file descriptors, dirfds, working directories, per-thread unshared fd tables
+/// (`CLONE_FILES`/`CLONE_FS`), and `mmap` regions valid (kernel `d_path()` dynamically updates them
+/// to point inside `q_dir`). Scanning `/proc/<pid>/{cwd,fd,maps}` AND every surviving thread under
+/// `/proc/<pid>/task/<tid>/{cwd,fd,maps}` for same-UID external processes (failing closed on ANY
+/// non-disappearance error OR incomplete leader+thread visibility when the process still exists!)
+/// catches live handles/mappings before a single file is unlinked!
+#[cfg(target_os = "linux")]
+fn linux_dir_has_external_open_handles(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return true;
+    };
+    let canon_dir_str = canon_dir.to_string_lossy();
+    let canon_dir_prefix = format!("{}/", canon_dir_str.trim_end_matches('/'));
+    let self_pid = std::process::id();
+    let my_euid = unsafe { libc::geteuid() };
+    let Ok(proc_iter) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    let is_gone_err = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::NotFound
+            || matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESRCH))
+    };
+    let inspect_cwd_and_fd = |base_dir: &Path| -> bool {
+        match std::fs::read_link(base_dir.join("cwd")) {
+            Ok(target) => {
+                if target == canon_dir || target.starts_with(&canon_dir) {
+                    return true;
+                }
+            }
+            Err(e) if is_gone_err(&e) => {}
+            Err(_) => return true,
+        }
+        match std::fs::read_dir(base_dir.join("fd")) {
+            Ok(fd_iter) => {
+                for fd_res in fd_iter {
+                    let fd_ent = match fd_res {
+                        Ok(ent) => ent,
+                        Err(e) if is_gone_err(&e) => continue,
+                        Err(_) => return true,
+                    };
+                    match std::fs::read_link(fd_ent.path()) {
+                        Ok(target) => {
+                            if target == canon_dir || target.starts_with(&canon_dir) {
+                                return true;
+                            }
+                        }
+                        Err(e) if is_gone_err(&e) => {}
+                        Err(_) => return true,
+                    }
+                }
+            }
+            Err(e) if is_gone_err(&e) => {}
+            Err(_) => return true,
+        }
+        false
+    };
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum MapsInspection {
+        Matched,
+        CleanNonEmpty,
+        EmptyUnavailable,
+    }
+    let inspect_maps_file = |maps_path: &Path| -> std::io::Result<MapsInspection> {
+        let maps = std::fs::read_to_string(maps_path)?;
+        let mut parsed_any_line = false;
+        for line in maps.lines() {
+            let mut rest = line.trim_start();
+            let Some((_addr, after_addr)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            rest = after_addr.trim_start();
+            let Some((perms, after_perms)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            parsed_any_line = true;
+            if !perms.contains('w') && !perms.contains('s') {
+                continue;
+            }
+            rest = after_perms.trim_start();
+            // Skip offset, dev, inode (3 whitespace-delimited columns) to reach exact path column.
+            let mut ok_cols = true;
+            for _ in 0..3 {
+                if let Some((_, next)) = rest.split_once(char::is_whitespace) {
+                    rest = next.trim_start();
+                } else {
+                    ok_cols = false;
+                    break;
+                }
+            }
+            if !ok_cols || rest.is_empty() {
+                continue;
+            }
+            let path_part = rest.strip_suffix(" (deleted)").unwrap_or(rest);
+            if path_part == canon_dir_str.as_ref() || path_part.starts_with(&canon_dir_prefix) {
+                return Ok(MapsInspection::Matched);
+            }
+        }
+        if parsed_any_line {
+            Ok(MapsInspection::CleanNonEmpty)
+        } else {
+            Ok(MapsInspection::EmptyUnavailable)
+        }
+    };
+    let proc_has_live_threads = |pid_dir: &Path| -> bool {
+        let status = match std::fs::read_to_string(pid_dir.join("status")) {
+            Ok(s) => s,
+            Err(e) if is_gone_err(&e) => return false,
+            Err(_) => return true,
+        };
+        let mut is_dead_state = false;
+        let mut threads: Option<u32> = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("State:") {
+                let ch = rest.trim_start().chars().next();
+                is_dead_state = matches!(ch, Some('Z') | Some('X') | Some('x'));
+            } else if let Some(rest) = line.strip_prefix("Threads:") {
+                threads = rest.trim().parse::<u32>().ok();
+            }
+        }
+        // Only treat the process as completely gone/dead when it is a single-threaded zombie/dead
+        // task; if `Threads > 1` (surviving sibling threads after leader exit!) or state is live
+        // or indeterminate, return `true` fail-closed!
+        !(is_dead_state && threads == Some(1))
+    };
+    for proc_res in proc_iter {
+        let ent = match proc_res {
+            Ok(e) => e,
+            Err(e) if is_gone_err(&e) => continue,
+            Err(_) => return true,
+        };
+        let name = ent.file_name();
+        let Some(pid_s) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_s.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let pid_dir = ent.path();
+        let meta = match std::fs::metadata(&pid_dir) {
+            Ok(m) => m,
+            Err(e) if is_gone_err(&e) => continue,
+            Err(_) => return true,
+        };
+        if meta.uid() != my_euid {
+            continue;
+        }
+        if inspect_cwd_and_fd(&pid_dir) {
+            return true;
+        }
+        let leader_maps_inspected = match inspect_maps_file(&pid_dir.join("maps")) {
+            Ok(MapsInspection::Matched) => return true,
+            Ok(MapsInspection::CleanNonEmpty) => true,
+            Ok(MapsInspection::EmptyUnavailable) => false,
+            Err(e) if is_gone_err(&e) => false,
+            Err(_) => return true,
+        };
+        // Codex R46 P1 #4: Inspect every thread under `/proc/<pid>/task/<tid>/{cwd,fd,maps}` AND
+        // treat empty/unavailable maps streams conservatively whenever `/proc/<pid>/status` shows
+        // live or surviving threads!
+        let mut saw_any_tid = false;
+        let mut any_tid_maps_inspected = false;
+        let mut any_tid_maps_uninspected = false;
+        match std::fs::read_dir(pid_dir.join("task")) {
+            Ok(task_iter) => {
+                for tid_res in task_iter {
+                    let tid_ent = match tid_res {
+                        Ok(t) => t,
+                        Err(e) if is_gone_err(&e) => continue,
+                        Err(_) => return true,
+                    };
+                    saw_any_tid = true;
+                    let tid_path = tid_ent.path();
+                    if inspect_cwd_and_fd(&tid_path) {
+                        return true;
+                    }
+                    match inspect_maps_file(&tid_path.join("maps")) {
+                        Ok(MapsInspection::Matched) => return true,
+                        Ok(MapsInspection::CleanNonEmpty) => {
+                            any_tid_maps_inspected = true;
+                        }
+                        Ok(MapsInspection::EmptyUnavailable) => {
+                            if proc_has_live_threads(&tid_path) {
+                                any_tid_maps_uninspected = true;
+                            }
+                        }
+                        Err(e) if is_gone_err(&e) => {
+                            if proc_has_live_threads(&tid_path) {
+                                any_tid_maps_uninspected = true;
+                            }
+                        }
+                        Err(_) => return true,
+                    }
+                }
+            }
+            Err(e) if is_gone_err(&e) => {
+                if !leader_maps_inspected && proc_has_live_threads(&pid_dir) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+        if !leader_maps_inspected
+            && (!saw_any_tid || !any_tid_maps_inspected || any_tid_maps_uninspected)
+            && proc_has_live_threads(&pid_dir)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_IO_THREAD_SPAWN_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Codex R46 P2 #7: Fallible I/O reader/writer thread spawn (`thread::Builder::spawn`) so cgroup
+/// PID / thread exhaustion NEVER panics across supervised process cleanup and lease handoff!
+fn spawn_supervised_io_thread<F: FnOnce() + Send + 'static>(
+    name: &str,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.get()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "injected PID/thread budget exhaustion",
+        ));
+    }
+    std::thread::Builder::new().name(name.to_string()).spawn(f)
+}
+
+#[cfg(test)]
+struct WorktreeCleanupTestHooks<'a> {
+    before_admin_quarantine: Option<&'a dyn Fn(&Path)>,
+    after_admin_quarantine: Option<&'a dyn Fn(&Path, &Path, &Path)>,
+    remove_q_dir: Option<&'a dyn Fn(&Path) -> std::io::Result<()>>,
+}
+
+/// Codex R52 P2 #7: Enumerate named Windows NTFS Alternate Data Streams (any stream other than
+/// the default unnamed `::$DATA`) on a file or directory using Win32 `FindFirstStreamW`/`FindNextStreamW`.
+/// Returns `Ok(vec)` sorted lexicographically; treats non-NTFS `ERROR_INVALID_FUNCTION`/`ERROR_NOT_SUPPORTED`
+/// as empty, and fails closed on any unexpected OS error!
+#[cfg(windows)]
+fn windows_list_named_ntfs_streams(path: &Path) -> Result<Vec<String>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Win32FindStreamData {
+        stream_size: i64,
+        c_stream_name: [u16; 296],
+    }
+
+    unsafe extern "system" {
+        fn FindFirstStreamW(
+            lpFileName: *const u16,
+            InfoLevel: i32,
+            lpFindStreamData: *mut Win32FindStreamData,
+            dwFlags: u32,
+        ) -> isize;
+        fn FindNextStreamW(
+            hFindStream: isize,
+            lpFindStreamData: *mut Win32FindStreamData,
+        ) -> i32;
+        fn FindClose(hFindFile: isize) -> i32;
+    }
+
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const FIND_STREAM_INFO_STANDARD: i32 = 0;
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0u16))
+        .collect();
+    let mut data = Win32FindStreamData {
+        stream_size: 0,
+        c_stream_name: [0u16; 296],
+    };
+    let handle = unsafe {
+        FindFirstStreamW(
+            wide.as_ptr(),
+            FIND_STREAM_INFO_STANDARD,
+            &mut data,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(ERROR_HANDLE_EOF | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => Ok(Vec::new()),
+            _ => Err(anyhow!(
+                "FindFirstStreamW failed for `{}`: {err}",
+                path.display()
+            )),
+        };
+    }
+
+    struct FindHandleGuard(isize);
+    impl Drop for FindHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+    let _guard = FindHandleGuard(handle);
+
+    let mut named: Vec<String> = Vec::new();
+    loop {
+        let nul = data
+            .c_stream_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_stream_name.len());
+        let name = String::from_utf16_lossy(&data.c_stream_name[..nul]);
+        if !name.is_empty() && !name.eq_ignore_ascii_case("::$DATA") {
+            named.push(name);
+        }
+        data.c_stream_name[0] = 0;
+        let next_ok = unsafe { FindNextStreamW(handle, &mut data) };
+        if next_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_HANDLE_EOF) {
+                break;
+            }
+            return Err(anyhow!(
+                "FindNextStreamW failed for `{}`: {err}",
+                path.display()
+            ));
+        }
+    }
+    named.sort();
+    Ok(named)
+}
+
+/// Codex R50 P1 #2 + R52 P2 #7: Pure-filesystem recursive tree digest for a worktree directory
+/// (hashing every sorted relative path, entry kind `D`/`L`/`F`, symlink target bytes without
+/// recursing into symlinks/junctions, Unix executable bits, streamed SHA-256 content, AND on
+/// Windows any NTFS Alternate Data Streams on both files and directories!). Returns
+/// `(sha256_hex, has_any_named_ntfs_ads)`.
+fn digest_worktree_tree_fs_with_ads_flag(root: &Path) -> Result<(String, bool)> {
+    use sha2::{Digest, Sha256};
+
+    #[cfg(windows)]
+    fn hash_windows_ads(
+        path: &Path,
+        hasher: &mut Sha256,
+        has_named_ads: &mut bool,
+    ) -> Result<()> {
+        use std::io::Read;
+        let streams = windows_list_named_ntfs_streams(path)?;
+        for stream_name in streams {
+            *has_named_ads = true;
+            hasher.update(b"ADS\0");
+            hasher.update(stream_name.as_bytes());
+            hasher.update([0u8]);
+            let mut full_os = path.as_os_str().to_os_string();
+            full_os.push(&stream_name);
+            let mut f = std::fs::File::open(PathBuf::from(full_os)).with_context(|| {
+                format!(
+                    "Failed opening NTFS alternate stream `{stream_name}` on `{}`",
+                    path.display()
+                )
+            })?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hasher.update([0u8]);
+        }
+        Ok(())
+    }
+
+    fn walk(
+        dir: &Path,
+        rel_prefix: &[u8],
+        hasher: &mut Sha256,
+        has_named_ads: &mut bool,
+    ) -> Result<()> {
+        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        for ent_res in std::fs::read_dir(dir)
+            .with_context(|| format!("Failed reading quarantined dir `{}`", dir.display()))?
+        {
+            let ent = ent_res?;
+            let name_os = ent.file_name();
+            #[cfg(unix)]
+            let name_bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                name_os.as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let name_bytes = name_os.to_string_lossy().as_bytes().to_vec();
+            entries.push((name_bytes, ent.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name_bytes, path) in entries {
+            let mut rel = Vec::with_capacity(rel_prefix.len() + 1 + name_bytes.len());
+            if !rel_prefix.is_empty() {
+                rel.extend_from_slice(rel_prefix);
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(&name_bytes);
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("Failed inspecting `{}`", path.display()))?;
+            if is_symlink_or_reparse(&meta) {
+                hasher.update(b"L\0");
+                hasher.update(&rel);
+                hasher.update([0u8]);
+                let d = digest_ignored_worktree_entry(&path)?;
+                hasher.update(d.as_bytes());
+                hasher.update([0u8]);
+            } else if meta.is_dir() {
+                hasher.update(b"D\0");
+                hasher.update(&rel);
+                hasher.update([0u8]);
+                #[cfg(windows)]
+                hash_windows_ads(&path, hasher, has_named_ads)?;
+                walk(&path, &rel, hasher, has_named_ads)?;
+            } else {
+                hasher.update(b"F\0");
+                hasher.update(&rel);
+                hasher.update([0u8]);
+                let d = digest_ignored_worktree_entry(&path)?;
+                hasher.update(d.as_bytes());
+                hasher.update([0u8]);
+                #[cfg(windows)]
+                hash_windows_ads(&path, hasher, has_named_ads)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut hasher = Sha256::new();
+    let mut has_named_ads = false;
+    #[cfg(windows)]
+    hash_windows_ads(root, &mut hasher, &mut has_named_ads)?;
+    walk(root, &[], &mut hasher, &mut has_named_ads)?;
+    Ok((format!("{:x}", hasher.finalize()), has_named_ads))
+}
+
+/// Returns `Ok(true)` if any active `.lock` file exists inside `dir` (catching active Git locks
+/// such as `index.lock`, `HEAD.lock`, or ref locks in a quarantined worktree admin dir!).
+/// Codex R47 P2 #4: Persistent Equinox verification lease files (`<admin-dir>/equinox-verify.lock`)
+/// remain on disk after `WorkOrderExecutionLease` drops; verify their OS lease is actually free
+/// via `WorkOrderExecutionLease::try_acquire_at_path` rather than falsely blocking clean peer worktrees!
+fn dir_has_any_lock_file(dir: &Path) -> std::io::Result<bool> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let is_root = cur == dir;
+        for ent_res in std::fs::read_dir(&cur)? {
+            let ent = ent_res?;
+            let name = ent.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.ends_with(".lock") {
+                if is_root && name_s == "equinox-verify.lock" {
+                    let ft = ent.file_type()?;
+                    if !ft.is_file() {
+                        return Ok(true);
+                    }
+                    match crate::db::WorkOrderExecutionLease::try_acquire_at_path(ent.path()) {
+                        Ok(Some(lease)) => {
+                            drop(lease);
+                            continue;
+                        }
+                        Ok(None) | Err(_) => return Ok(true),
+                    }
+                }
+                return Ok(true);
+            }
+            let ft = ent.file_type()?;
+            if ft.is_dir() {
+                stack.push(ent.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Codex R46 P1 #1: Re-verify the quarantined worktree admin directory's Git `index` read-only
+/// via `GIT_INDEX_FILE=<q_admin_dir>/index` against the exact `ls-files --stage -z` and
+/// `ls-files -v -z` bytes validated during fingerprinting!
+fn verify_quarantined_admin_index(
+    repo: &Path,
+    q_admin_dir: &Path,
+    expected_stage_stdout: &[u8],
+    expected_ls_v_stdout: &[u8],
+) -> bool {
+    let idx_path = q_admin_dir.join("index");
+    match std::fs::symlink_metadata(&idx_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return expected_stage_stdout.is_empty() && expected_ls_v_stdout.is_empty();
+        }
+        Err(_) => return false,
+        Ok(m) if !m.is_file() => return false,
+        Ok(_) => {}
+    }
+    #[cfg(windows)]
+    let git_idx_env: std::ffi::OsString =
+        std::ffi::OsString::from(strip_windows_verbatim_prefix(&idx_path));
+    #[cfg(not(windows))]
+    let git_idx_env: std::ffi::OsString = idx_path.as_os_str().to_os_string();
+    let stage_ok = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .env("GIT_INDEX_FILE", &git_idx_env)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success() && o.stdout == expected_stage_stdout);
+    if !stage_ok {
+        return false;
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .env("GIT_INDEX_FILE", &git_idx_env)
+        .args(["ls-files", "-v", "-z"])
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success() && o.stdout == expected_ls_v_stdout)
+}
+
+/// Codex R42–R47 atomic quarantine worktree cleanup:
+/// 1. Validates THIS worktree's exact `<repo-common-dir>/worktrees/<name>` admin dir and rejects
+///    already-locked worktrees (`<wt-admin-dir>/locked`).
+/// 2. Atomically quarantines `wt` -> same-parent `.eqx_cleanup_<uuid>` (`q_dir`), checks open
+///    handles on Linux, and re-verifies diff SHA + full cleanup fingerprint (binding raw `HEAD`,
+///    symbolic identity, Git index stage/flags, status, and raw file digests!).
+/// 3. Atomically quarantines `<wt-admin-dir>` on the same filesystem to
+///    `<repo-common-dir>/.eqx_wt_admin_cleanup_<uuid>` (`q_admin_dir`), revalidating `locked`
+///    absence, active `.lock` absence (verifying any `equinox-verify.lock` OS lease is free!),
+///    Linux `/proc` handles, certified raw `HEAD`, and read-only quarantined Git `index`.
+/// 4. Calls `remove_dir_all(&q_dir)` ONCE (ZERO blind retries!), returning `Incomplete` with all
+///    surviving artifact paths on partial removal.
+/// 5. New temporary worktrees are detached (`branch == None`) and finish cleanly as `Cleaned`.
+///    Any legacy named `branch: Some(br)` is conservatively retained (`Incomplete`) because Git
+///    does not lock `<common>/worktrees/` against concurrent `git worktree add --no-checkout`!
+fn try_atomic_quarantine_cleanup_worktree(
+    repo: &Path,
+    wt: &Path,
+    branch: Option<&str>,
+    expected_diff_sha: &str,
+    expected_cert_fp: &str,
+) -> WorktreeCleanupOutcome {
+    try_atomic_quarantine_cleanup_worktree_inner(
+        repo,
+        wt,
+        branch,
+        expected_diff_sha,
+        expected_cert_fp,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn try_atomic_quarantine_cleanup_worktree_inner(
+    repo: &Path,
+    wt: &Path,
+    branch: Option<&str>,
+    expected_diff_sha: &str,
+    expected_cert_fp: &str,
+    #[cfg(test)] hooks: Option<&WorktreeCleanupTestHooks<'_>>,
+) -> WorktreeCleanupOutcome {
+    let Some(parent) = wt.parent() else {
+        return WorktreeCleanupOutcome::PreservedAt {
+            path: wt.to_path_buf(),
+            reason: "worktree has no parent directory".to_string(),
+        };
+    };
+    let Ok(wt_admin_dir) = git_dir_canonical(wt) else {
+        return WorktreeCleanupOutcome::PreservedAt {
+            path: wt.to_path_buf(),
+            reason: "could not resolve canonical worktree Git admin directory".to_string(),
+        };
+    };
+    let Ok(repo_common_dir) = git_common_dir_canonical(repo) else {
+        return WorktreeCleanupOutcome::PreservedAt {
+            path: wt.to_path_buf(),
+            reason: "could not resolve canonical repo common Git directory".to_string(),
+        };
+    };
+    let expected_wt_admin_parent = repo_common_dir.join("worktrees");
+    if wt_admin_dir.parent() != Some(expected_wt_admin_parent.as_path()) {
+        return WorktreeCleanupOutcome::PreservedAt {
+            path: wt.to_path_buf(),
+            reason: "worktree admin directory outside expected `<common>/worktrees`".to_string(),
+        };
+    }
+    let path_is_absent = |p: &Path| {
+        matches!(
+            std::fs::symlink_metadata(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    };
+    if !path_is_absent(&wt_admin_dir.join("locked")) {
+        return WorktreeCleanupOutcome::PreservedAt {
+            path: wt.to_path_buf(),
+            reason: "Git worktree is locked".to_string(),
+        };
+    }
+
+    let q_dir = parent.join(format!(
+        ".eqx_cleanup_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    ));
+    if std::fs::rename(wt, &q_dir).is_err() {
+        return WorktreeCleanupOutcome::PreservedAt {
+            path: wt.to_path_buf(),
+            reason: "worktree could not be atomically quarantined (active handle or permission error)"
+                .to_string(),
+        };
+    }
+
+    let restore_wt_only = |q: PathBuf, reason: &str| -> WorktreeCleanupOutcome {
+        match std::fs::rename(&q, wt) {
+            Ok(()) => WorktreeCleanupOutcome::PreservedAt {
+                path: wt.to_path_buf(),
+                reason: reason.to_string(),
+            },
+            Err(e) => {
+                tracing::error!(
+                    quarantine = %q.display(),
+                    target = %wt.display(),
+                    error = %e,
+                    "Falha ao restaurar worktree da quarentena; mantendo registro apontando para o caminho real da quarentena"
+                );
+                WorktreeCleanupOutcome::Incomplete {
+                    remaining_worktree: Some(q),
+                    remaining_admin_dir: Some(wt_admin_dir.clone()),
+                    remaining_branch: branch.map(str::to_string),
+                    reason: format!("{reason}; failed to restore quarantined worktree ({e})"),
+                }
+            }
+        }
+    };
+
+    if !path_is_absent(&wt_admin_dir.join("locked")) {
+        return restore_wt_only(q_dir, "Git worktree lock appeared during quarantine");
+    }
+    #[cfg(target_os = "linux")]
+    if linux_dir_has_external_open_handles(&q_dir) {
+        return restore_wt_only(q_dir, "external process holds open handle or mapping in worktree");
+    }
+
+    let validated_quarantine = capture_worktree_diff_bytes_readonly_with_mode(&q_dir, true)
+        .ok()
+        .and_then(|q_bytes| {
+            let q_sha = sha256_bytes(&q_bytes);
+            if q_sha != expected_diff_sha {
+                return None;
+            }
+            match capture_worktree_cleanup_fingerprint(&q_dir, &q_sha).ok()? {
+                CleanupFingerprintOutcome::Fingerprint {
+                    hash,
+                    raw_admin_head,
+                    raw_admin_orig_head,
+                    raw_admin_head_log,
+                    fs_tree_digest,
+                    stage_stdout,
+                    ls_v_stdout,
+                } if hash == expected_cert_fp => Some((
+                    raw_admin_head,
+                    raw_admin_orig_head,
+                    raw_admin_head_log,
+                    fs_tree_digest,
+                    stage_stdout,
+                    ls_v_stdout,
+                )),
+                _ => None,
+            }
+        });
+
+    let Some((
+        certified_admin_head_raw,
+        certified_admin_orig_head,
+        certified_admin_head_log,
+        certified_fs_tree_digest,
+        expected_stage_stdout,
+        expected_ls_v_stdout,
+    )) = validated_quarantine
+    else {
+        return restore_wt_only(
+            q_dir,
+            "post-certification worktree change detected during quarantine validation",
+        );
+    };
+
+    // Codex R45–R51: Atomically move `<wt-admin-dir>` out of `<common>/worktrees/` on the SAME
+    // filesystem (`<common>/.eqx_wt_admin_cleanup_<uuid>`), validate ALL admin invariants (locks,
+    // allowlist, Linux `/proc` handles, `HEAD`/`ORIG_HEAD`/`logs/HEAD`, and `verify_quarantined_admin_index`
+    // `git ls-files` subprocesses) FIRST, and THEN run the final `q_dir` Linux handle check AND
+    // `digest_worktree_tree_fs(&q_dir) == certified_fs_tree_digest` (bound inside `expected_cert_fp`
+    // at certification time!) as the VERY LAST check before commit/deletion!
+    #[cfg(test)]
+    if let Some(cb) = hooks.and_then(|h| h.before_admin_quarantine) {
+        cb(&wt_admin_dir);
+    }
+    let q_admin_dir = repo_common_dir.join(format!(
+        ".eqx_wt_admin_cleanup_{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    ));
+    if std::fs::rename(&wt_admin_dir, &q_admin_dir).is_err() {
+        return restore_wt_only(
+            q_dir,
+            "could not atomically quarantine worktree Git admin directory (active Git operation or sharing violation)",
+        );
+    }
+    #[cfg(test)]
+    if let Some(cb) = hooks.and_then(|h| h.after_admin_quarantine) {
+        cb(&wt_admin_dir, &q_admin_dir, &q_dir);
+    }
+
+    let admin_unlocked = path_is_absent(&q_admin_dir.join("locked"));
+    let admin_no_lock_files = matches!(dir_has_any_lock_file(&q_admin_dir), Ok(false));
+    let admin_allowlist_res = validate_worktree_admin_dir_allowlist(&q_admin_dir);
+    #[cfg(target_os = "linux")]
+    let admin_no_handles = !linux_dir_has_external_open_handles(&q_admin_dir);
+    #[cfg(not(target_os = "linux"))]
+    let admin_no_handles = true;
+    let read_optional_regular_file = |p: &Path| -> std::result::Result<Option<Vec<u8>>, ()> {
+        match std::fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+            Ok(m) if is_symlink_or_reparse(&m) || !m.is_file() => Err(()),
+            Ok(_) => std::fs::read(p).map(Some).map_err(|_| ()),
+        }
+    };
+    let admin_head_unchanged =
+        read_optional_regular_file(&q_admin_dir.join("HEAD"))
+            == Ok(Some(certified_admin_head_raw));
+    let admin_orig_head_unchanged =
+        read_optional_regular_file(&q_admin_dir.join("ORIG_HEAD"))
+            == Ok(certified_admin_orig_head);
+    let admin_head_log_unchanged =
+        read_optional_regular_file(&q_admin_dir.join("logs").join("HEAD"))
+            == Ok(certified_admin_head_log);
+    let admin_index_unchanged = admin_no_lock_files
+        && verify_quarantined_admin_index(
+            repo,
+            &q_admin_dir,
+            &expected_stage_stdout,
+            &expected_ls_v_stdout,
+        );
+
+    // Codex R51 P1 #1 + R52 P1 #1 & P2 #7: Re-check Linux handles on `q_dir` AND pure-filesystem
+    // tree digest (including Windows NTFS Alternate Data Streams!) strictly AFTER
+    // `verify_quarantined_admin_index` — ZERO subprocesses and ZERO SQLite locks remain before
+    // `remove_dir_all(&q_dir)`!
+    #[cfg(target_os = "linux")]
+    let q_dir_no_handles_final = !linux_dir_has_external_open_handles(&q_dir);
+    #[cfg(not(target_os = "linux"))]
+    let q_dir_no_handles_final = true;
+    let q_dir_tree_unchanged = matches!(
+        digest_worktree_tree_fs_with_ads_flag(&q_dir),
+        Ok((ref d, false)) if d == &certified_fs_tree_digest
+    );
+
+    let rollback_both = |q_admin: PathBuf, q_wt: PathBuf, reason: String| -> WorktreeCleanupOutcome {
+        let admin_restored = std::fs::rename(&q_admin, &wt_admin_dir).is_ok();
+        let wt_restored = std::fs::rename(&q_wt, wt).is_ok();
+        if admin_restored && wt_restored {
+            return WorktreeCleanupOutcome::PreservedAt {
+                path: wt.to_path_buf(),
+                reason,
+            };
+        }
+        WorktreeCleanupOutcome::Incomplete {
+            remaining_worktree: Some(if wt_restored { wt.to_path_buf() } else { q_wt }),
+            remaining_admin_dir: Some(if admin_restored {
+                wt_admin_dir.clone()
+            } else {
+                q_admin
+            }),
+            remaining_branch: branch.map(str::to_string),
+            reason: format!("{reason} (partial rollback)"),
+        }
+    };
+
+    if !admin_unlocked
+        || !admin_no_lock_files
+        || admin_allowlist_res.is_err()
+        || !admin_no_handles
+        || !admin_head_unchanged
+        || !admin_orig_head_unchanged
+        || !admin_head_log_unchanged
+        || !admin_index_unchanged
+        || !q_dir_no_handles_final
+        || !q_dir_tree_unchanged
+    {
+        let reason = if !admin_unlocked {
+            "concurrent Git worktree lock detected after admin quarantine".to_string()
+        } else if !admin_no_lock_files {
+            "active Git lock file (e.g. index.lock/HEAD.lock) detected in worktree admin directory"
+                .to_string()
+        } else if let Err(ref detail) = admin_allowlist_res {
+            format!("unexpected worktree admin state detected after quarantine: {detail}")
+        } else if !admin_no_handles {
+            "external process holds open handle in worktree admin directory".to_string()
+        } else if !admin_head_unchanged {
+            "worktree admin HEAD changed concurrently".to_string()
+        } else if !admin_orig_head_unchanged {
+            "worktree admin ORIG_HEAD changed concurrently".to_string()
+        } else if !admin_head_log_unchanged {
+            "worktree admin logs/HEAD reflog changed concurrently".to_string()
+        } else if !admin_index_unchanged {
+            "worktree Git index changed concurrently before admin quarantine".to_string()
+        } else if !q_dir_no_handles_final {
+            "external process holds open handle in quarantined worktree directory".to_string()
+        } else {
+            "concurrent write or NTFS alternate stream detected in quarantined worktree after fingerprinting".to_string()
+        };
+        return rollback_both(q_admin_dir, q_dir, reason);
+    }
+
+    // Codex R45 P1 #2: Single `remove_dir_all(&q_dir)` attempt — NEVER blindly retry recursive
+    // deletion after partial removal! Preserve any surviving files and report `Incomplete`.
+    #[cfg(test)]
+    let remove_res = if let Some(f) = hooks.and_then(|h| h.remove_q_dir) {
+        f(&q_dir)
+    } else {
+        std::fs::remove_dir_all(&q_dir)
+    };
+    #[cfg(not(test))]
+    let remove_res = std::fs::remove_dir_all(&q_dir);
+
+    let confirmed_q_dir_gone = remove_res.is_ok() && path_is_absent(&q_dir);
+    if !confirmed_q_dir_gone {
+        let admin_restored = std::fs::rename(&q_admin_dir, &wt_admin_dir).is_ok();
+        let wt_restored = path_is_absent(wt) && std::fs::rename(&q_dir, wt).is_ok();
+        let rem_wt = if path_is_absent(&q_dir) && !wt_restored {
+            None
+        } else if wt_restored {
+            Some(wt.to_path_buf())
+        } else {
+            Some(q_dir)
+        };
+        let err_detail = remove_res
+            .err()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        return WorktreeCleanupOutcome::Incomplete {
+            remaining_worktree: rem_wt,
+            remaining_admin_dir: Some(if admin_restored {
+                wt_admin_dir.clone()
+            } else {
+                q_admin_dir
+            }),
+            remaining_branch: branch.map(str::to_string),
+            reason: format!(
+                "worktree directory removal was partial or failed{err_detail}; surviving contents preserved without retry"
+            ),
+        };
+    }
+
+    // Codex R45 P2 #6: Remove ONLY THIS worktree's quarantined admin directory and verify absence!
+    let admin_rm_res = std::fs::remove_dir_all(&q_admin_dir);
+    let remaining_admin_dir = if admin_rm_res.is_ok() && path_is_absent(&q_admin_dir) {
+        None
+    } else {
+        Some(q_admin_dir)
+    };
+
+    // Codex R47 P1 #1: New temporary worktrees are detached (`branch == None`) and never create
+    // a named branch ref. For any legacy work order that still carries a named branch, retain it
+    // conservatively because Git cannot lock `<common>/worktrees/` against concurrent
+    // `git worktree add --no-checkout <branch>` during ref deletion!
+    let mut remaining_branch: Option<String> = None;
+    let mut branch_note: Option<String> = None;
+    if let Some(br) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+        remaining_branch = Some(br.to_string());
+        branch_note = Some(
+            "legacy named temporary branch retained conservatively to avoid racing concurrent git worktree creation"
+                .to_string(),
+        );
+    }
+
+    if remaining_admin_dir.is_none() && remaining_branch.is_none() {
+        WorktreeCleanupOutcome::Cleaned
+    } else {
+        let mut reasons: Vec<String> = Vec::new();
+        if remaining_admin_dir.is_some() {
+            reasons.push("quarantined worktree admin directory could not be removed".to_string());
+        }
+        if let Some(bn) = branch_note {
+            reasons.push(bn);
+        }
+        WorktreeCleanupOutcome::Incomplete {
+            remaining_worktree: None,
+            remaining_admin_dir,
+            remaining_branch,
+            reason: reasons.join("; "),
+        }
+    }
+}
+
+fn persist_worktree_cert_state(wt: &Path, diff_sha: &str) -> Result<WorktreeCertStateOutcome> {
+    let manifest = worktree_admin_manifest_path(wt, "equinox_cert_state").ok_or_else(|| {
+        anyhow!("Não foi possível localizar diretório administrativo da worktree para `equinox_cert_state`")
+    })?;
+    match capture_worktree_cleanup_fingerprint(wt, diff_sha)? {
+        CleanupFingerprintOutcome::Fingerprint { hash, .. } => {
+            std::fs::write(&manifest, format!("{hash}\n"))
+                .with_context(|| format!("Falha ao gravar `{}`", manifest.display()))?;
+            Ok(WorktreeCertStateOutcome::Fingerprinted(hash))
+        }
+        CleanupFingerprintOutcome::IneligibleForAutoCleanup(reason) => {
+            // Write explicit non-hex sentinel so any stale prior fingerprint is invalidated and
+            // `read_worktree_cert_state` returns `Ok(None)`, preserving the worktree at Apply time!
+            std::fs::write(&manifest, "PRESERVE\n")
+                .with_context(|| format!("Falha ao gravar marcador PRESERVE em `{}`", manifest.display()))?;
+            Ok(WorktreeCertStateOutcome::PreserveWorktreeRequired(reason))
+        }
+    }
+}
+
+fn read_worktree_cert_state(wt: &Path) -> Result<Option<String>> {
+    let Some(manifest) = worktree_admin_manifest_path(wt, "equinox_cert_state") else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(&manifest) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Ok(Some(trimmed.to_ascii_lowercase()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!("Falha ao ler `equinox_cert_state`: {e}")),
+    }
+}
+
+#[cfg(test)]
+fn capture_worktree_diff_bytes_readonly(dir: &Path) -> Result<Vec<u8>> {
+    capture_worktree_diff_bytes_readonly_with_mode(dir, false)
+}
+
+/// Captures exact, untruncated raw patch bytes of a worktree against its recorded baseline commit
+/// (`equinox_base_head`, or legacy `HEAD` ONLY when `allow_legacy_head_fallback == true` for
+/// pre-upgrade verified worktrees guarded by `verified_patch_sha256`!) — includes committed peer
+/// work + staged + unstaged + untracked changes strictly READ-ONLY via temporary `GIT_INDEX_FILE`
+/// (Codex R48 P1 #1: NEVER mutates the worktree's real Git index during certification or preview!).
+fn capture_full_worktree_diff_bytes_with_mode(
+    dir: &Path,
+    allow_legacy_head_fallback: bool,
+) -> Result<Vec<u8>> {
+    capture_worktree_diff_bytes_readonly_with_mode(dir, allow_legacy_head_fallback)
+}
+
+/// Codex R35 P1 #5: Detects gitlink/submodule additions, deletions, commit updates (`160000`),
+/// OR dirty submodule working trees (`Subproject commit <hex>` without a non-gitlink file mode)
+/// strictly from unified diff headers (zero false positives on ordinary source files!).
+fn diff_bytes_contains_gitlink_or_submodule(diff: &[u8]) -> bool {
+    let mut in_header = false;
+    let mut saw_non_gitlink_mode = false;
+    let mut check_dirty_subproject_hunk = false;
+    for raw_line in diff.split(|b| *b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.starts_with(b"diff --git ") {
+            in_header = true;
+            saw_non_gitlink_mode = false;
+            check_dirty_subproject_hunk = false;
+            continue;
+        }
+        if in_header {
+            if line.starts_with(b"old mode 160000")
+                || line.starts_with(b"new mode 160000")
+                || line.starts_with(b"deleted file mode 160000")
+                || line.starts_with(b"new file mode 160000")
+                || (line.starts_with(b"index ") && line.ends_with(b" 160000"))
+            {
+                return true;
+            }
+            if line.starts_with(b"old mode ")
+                || line.starts_with(b"new mode ")
+                || line.starts_with(b"deleted file mode ")
+                || line.starts_with(b"new file mode ")
+                || (line.starts_with(b"index ")
+                    && (line.ends_with(b" 100644")
+                        || line.ends_with(b" 100755")
+                        || line.ends_with(b" 120000")))
+            {
+                saw_non_gitlink_mode = true;
+            } else if line.starts_with(b"@@ ") {
+                in_header = false;
+                check_dirty_subproject_hunk = !saw_non_gitlink_mode && line == b"@@ -1 +1 @@";
+            } else if line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch") {
+                in_header = false;
+                check_dirty_subproject_hunk = false;
+            }
+        } else if check_dirty_subproject_hunk {
+            if line.starts_with(b"-Subproject commit ") || line.starts_with(b"+Subproject commit ") {
+                return true;
+            }
+            check_dirty_subproject_hunk = false;
+        }
+    }
+    false
+}
+
+fn capture_full_worktree_diff_bytes(dir: &Path) -> Result<Vec<u8>> {
+    capture_full_worktree_diff_bytes_with_mode(dir, false)
 }
 
 fn capture_git_diff(dir: &Path) -> Result<String> {
@@ -8576,12 +18601,12 @@ mod cycle7_verify_tests {
         let unique_wt_id = format!("wo_c23_wt_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let (wt_path, wt_branch) = create_git_worktree_in_root(&dir, &wt_temp_root, &unique_wt_id).unwrap();
         assert!(
-            validate_registered_git_worktree(&dir, &wt_path, Some(&wt_branch)).is_ok(),
+            validate_registered_git_worktree(&dir, &wt_path, wt_branch.as_deref()).is_ok(),
             "Healthy registered worktree must pass identity validation"
         );
         std::fs::remove_file(wt_path.join(".git")).unwrap();
         assert!(
-            validate_registered_git_worktree(&dir, &wt_path, Some(&wt_branch)).is_err(),
+            validate_registered_git_worktree(&dir, &wt_path, wt_branch.as_deref()).is_err(),
             "Substituted/prunable worktree missing `.git` link MUST fail closed!"
         );
         let _ = std::fs::remove_dir_all(&wt_temp_root);
@@ -9039,6 +19064,7 @@ mod cycle7_verify_tests {
         }
         let mag_old_ts = (Utc::now() - chrono::Duration::seconds(500)).to_rfc3339();
         mag_wo.started_at = Some(mag_old_ts);
+        db.update_work_order(&mag_wo).unwrap();
         assert!(
             fail_if_stale_orphan(&db, &mut mag_wo),
             "R7: stale Magnitude work order past 480s must be reaped"
@@ -9444,9 +19470,33 @@ fn prune_old_run_logs(keep_max: usize) {
 /// Returns `Some((true, msg))` when every touched file has a supported syntax checker and passes,
 /// `Some((false, msg))` on the first syntax error, or `None` when any touched file lacks a standalone
 /// checker (or the runtime binary is unavailable), failing open to unverified honestly.
+#[cfg(test)]
 fn run_auto_syntax_verify(
     workspace_dir: &Path,
     touched_files: &HashSet<String>,
+) -> Option<(bool, String)> {
+    run_auto_syntax_verify_supervised(
+        workspace_dir,
+        touched_files,
+        Instant::now() + Duration::from_secs(20),
+        None,
+        None,
+    )
+}
+
+#[derive(Debug)]
+enum AutoCmdOutcome {
+    Completed(bool, String),
+    NotFound,
+    TimedOutOrIncomplete,
+}
+
+fn run_auto_syntax_verify_supervised(
+    workspace_dir: &Path,
+    touched_files: &HashSet<String>,
+    shared_deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    hold_for_reaper: Option<VerifyHoldHandles>,
 ) -> Option<(bool, String)> {
     if touched_files.is_empty() {
         return None;
@@ -9455,6 +19505,13 @@ fn run_auto_syntax_verify(
     sorted_files.sort();
     let mut checked: Vec<String> = Vec::new();
     for rel in sorted_files {
+        if Instant::now() >= shared_deadline
+            || cancel
+                .as_deref()
+                .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+        {
+            return None;
+        }
         let abs = if Path::new(rel).is_absolute() {
             PathBuf::from(rel)
         } else {
@@ -9471,60 +19528,124 @@ fn run_auto_syntax_verify(
         match ext.as_str() {
             "json" => {
                 let text = std::fs::read_to_string(&abs).ok()?;
-                if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+                let parsed = serde_json::from_str::<serde_json::Value>(&text);
+                if Instant::now() >= shared_deadline {
+                    return None;
+                }
+                if let Err(e) = parsed {
                     return Some((false, format!("auto_syntax_verify JSON failed ({rel}): {e}")));
                 }
                 checked.push(rel.clone());
             }
             "toml" => {
                 let text = std::fs::read_to_string(&abs).ok()?;
-                if let Err(e) = toml::from_str::<toml::Value>(&text) {
+                let parsed = toml::from_str::<toml::Value>(&text);
+                if Instant::now() >= shared_deadline {
+                    return None;
+                }
+                if let Err(e) = parsed {
                     return Some((false, format!("auto_syntax_verify TOML failed ({rel}): {e}")));
                 }
                 checked.push(rel.clone());
             }
             "js" | "mjs" | "cjs" => {
-                let out = run_cmd_with_timeout("node", &["--check", &abs.to_string_lossy()], 10)?;
-                if !out.0 {
+                let AutoCmdOutcome::Completed(ok, msg) = run_cmd_with_deadline_supervised(
+                    "node",
+                    &["--check", &abs.to_string_lossy()],
+                    shared_deadline,
+                    cancel.clone(),
+                    hold_for_reaper.clone(),
+                ) else {
+                    return None;
+                };
+                if !ok {
                     return Some((
                         false,
-                        format!("auto_syntax_verify JS failed ({rel}): {}", out.1.trim()),
+                        format!("auto_syntax_verify JS failed ({rel}): {}", msg.trim()),
                     ));
                 }
                 checked.push(rel.clone());
             }
             "py" => {
                 let abs_s = abs.to_string_lossy().to_string();
-                let mut ran = None;
+                let mut completed: Option<(bool, String)> = None;
+                let mut candidates: Vec<(String, Vec<&str>)> = Vec::new();
                 if let Some(py_path) = resolve_python_executable(workspace_dir) {
-                    ran = run_cmd_with_timeout(
-                        &py_path.to_string_lossy(),
-                        &["-m", "py_compile", &abs_s],
-                        10,
-                    );
+                    candidates.push((py_path.to_string_lossy().to_string(), vec!["-m", "py_compile", &abs_s]));
                 }
-                if ran.is_none() {
-                    for bin in ["py", "python", "python3"] {
-                        if let Some(res) =
-                            run_cmd_with_timeout(bin, &["-m", "py_compile", &abs_s], 10)
-                        {
-                            ran = Some(res);
+                for bin in ["py", "python", "python3"] {
+                    candidates.push((bin.to_string(), vec!["-m", "py_compile", &abs_s]));
+                }
+                if crate::config::which_binary("uv").is_some() {
+                    candidates.push((
+                        "uv".to_string(),
+                        vec!["run", "--no-project", "python", "-m", "py_compile", &abs_s],
+                    ));
+                }
+                // ONLY fall back to the next interpreter on `NotFound`! Never mask a timed-out or
+                // incomplete-drain run (`TimedOutOrIncomplete`) by retrying another interpreter!
+                for (bin, args) in candidates {
+                    match run_cmd_with_deadline_supervised(
+                        &bin,
+                        &args,
+                        shared_deadline,
+                        cancel.clone(),
+                        hold_for_reaper.clone(),
+                    ) {
+                        AutoCmdOutcome::Completed(ok, msg) => {
+                            completed = Some((ok, msg));
                             break;
                         }
+                        AutoCmdOutcome::NotFound => continue,
+                        AutoCmdOutcome::TimedOutOrIncomplete => return None,
                     }
                 }
-                if ran.is_none() && crate::config::which_binary("uv").is_some() {
-                    ran = run_cmd_with_timeout(
-                        "uv",
-                        &["run", "--no-project", "python", "-m", "py_compile", &abs_s],
-                        10,
-                    );
-                }
-                let out = ran?;
-                if !out.0 {
+                let (ok, msg) = completed?;
+                if !ok {
                     return Some((
                         false,
-                        format!("auto_syntax_verify Python failed ({rel}): {}", out.1.trim()),
+                        format!("auto_syntax_verify Python failed ({rel}): {}", msg.trim()),
+                    ));
+                }
+                checked.push(rel.clone());
+            }
+            "gd" => {
+                let project_root = find_godot_project_root(&abs, workspace_dir)?;
+                let canon_proj = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
+                let canon_abs = std::fs::canonicalize(&abs).unwrap_or(abs.clone());
+                let rel_in_proj = canon_abs.strip_prefix(&canon_proj).ok()?;
+                let rel_in_proj_str = rel_in_proj.to_string_lossy();
+                // Codex R13 P2: On Unix, `a\b.gd` and `a/b.gd` are distinct files — NEVER rewrite
+                // literal `\` to `/` into a different `res://a/b.gd`! Return `None` (indeterminate)
+                // when a Unix path contains `\` that Godot's `res://` URI cannot represent faithfully.
+                #[cfg(not(windows))]
+                if rel_in_proj_str.contains('\\') {
+                    return None;
+                }
+                #[cfg(windows)]
+                let res_path = format!("res://{}", rel_in_proj_str.replace('\\', "/"));
+                #[cfg(not(windows))]
+                let res_path = format!("res://{rel_in_proj_str}");
+                let godot_bin = resolve_godot_executable_for_project(
+                    &canon_proj,
+                    shared_deadline,
+                    cancel.clone(),
+                    hold_for_reaper.clone(),
+                )?;
+                let proj_arg = strip_windows_verbatim_prefix(&canon_proj);
+                let AutoCmdOutcome::Completed(ok, msg) = run_cmd_with_deadline_supervised(
+                    &godot_bin.to_string_lossy(),
+                    &["--headless", "--path", &proj_arg, "--check-only", "-s", &res_path],
+                    shared_deadline,
+                    cancel.clone(),
+                    hold_for_reaper.clone(),
+                ) else {
+                    return None;
+                };
+                if !ok {
+                    return Some((
+                        false,
+                        format!("auto_syntax_verify GDScript failed ({rel}): {}", msg.trim()),
                     ));
                 }
                 checked.push(rel.clone());
@@ -9532,7 +19653,7 @@ fn run_auto_syntax_verify(
             _ => return None,
         }
     }
-    if checked.is_empty() {
+    if checked.is_empty() || Instant::now() >= shared_deadline {
         None
     } else {
         Some((
@@ -9632,44 +19753,437 @@ fn resolve_python_executable(workspace: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_cmd_with_timeout(bin: &str, args: &[&str], timeout_secs: u64) -> Option<(bool, String)> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return None,
-    };
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => {
-                let output = child.wait_with_output().ok()?;
-                let ok = output.status.success();
-                let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
-                if msg.trim().is_empty() {
-                    msg = String::from_utf8_lossy(&output.stdout).to_string();
-                }
-                return Some((ok, msg));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return None,
+/// Walks upward from a `.gd` file up to `workspace_dir` looking for `project.godot`.
+fn find_godot_project_root(file_abs: &Path, workspace_dir: &Path) -> Option<PathBuf> {
+    let stop_at = std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let mut cur = std::fs::canonicalize(file_abs)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| file_abs.parent().map(Path::to_path_buf))?;
+    for _ in 0..16 {
+        if cur.join("project.godot").is_file() {
+            return Some(cur);
+        }
+        if cur == stop_at {
+            break;
+        }
+        if !cur.pop() {
+            break;
         }
     }
+    if stop_at.join("project.godot").is_file() {
+        Some(stop_at)
+    } else {
+        None
+    }
+}
+
+/// Maps `project.godot` `config_version` to required Godot major version (`5` -> Godot 4, `4` -> Godot 3).
+fn parse_godot_project_required_major(project_godot_text: &str) -> Option<u32> {
+    for line in project_godot_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("config_version") {
+            let rest = rest.trim_start();
+            if let Some(val_str) = rest.strip_prefix('=') {
+                let digits: String = val_str
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                return match digits.parse::<u32>().ok()? {
+                    5 => Some(4),
+                    4 => Some(3),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+/// Parses leading Godot `<major>.<minor>` version from `godot --version` output
+/// (e.g. `"4.8.stable.official..."` -> `Some(4)`), ignoring noisy stderr diagnostics like `"4 warnings"`.
+fn parse_godot_cli_major(version_output: &str) -> Option<u32> {
+    for line in version_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((maj_str, rest)) = trimmed.split_once('.') else {
+            continue;
+        };
+        if maj_str.is_empty() || !maj_str.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let min_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if min_digits.is_empty() {
+            continue;
+        }
+        let after_min = &rest[min_digits.len()..];
+        if !after_min.is_empty()
+            && !after_min.starts_with('.')
+            && !after_min.starts_with('-')
+            && !after_min.starts_with(' ')
+        {
+            continue;
+        }
+        if let Ok(major) = maj_str.parse::<u32>() {
+            if (2..=20).contains(&major) {
+                return Some(major);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GodotBinaryFingerprint {
+    canonical_path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix_identity: (u64, u64, i64, i64),
+    sample_sha256: String,
+}
+
+fn godot_binary_fingerprint(bin: &Path) -> Option<GodotBinaryFingerprint> {
+    use std::io::Read;
+    let canonical_path = std::fs::canonicalize(bin).ok()?;
+    let meta = std::fs::metadata(&canonical_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    let unix_identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    let sample_cap: u64 = if len <= 64 * 1024 { len } else { 8 * 1024 };
+    let mut f = std::fs::File::open(&canonical_path).ok()?;
+    let mut buf = Vec::with_capacity(sample_cap as usize);
+    f.by_ref().take(sample_cap).read_to_end(&mut buf).ok()?;
+    let sample_sha256 = sha256_bytes(&buf);
+    Some(GodotBinaryFingerprint {
+        canonical_path,
+        len,
+        modified,
+        #[cfg(unix)]
+        unix_identity,
+        sample_sha256,
+    })
+}
+
+fn godot_binary_major_version(
+    bin: &Path,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    hold_for_reaper: Option<VerifyHoldHandles>,
+) -> Option<u32> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (GodotBinaryFingerprint, Option<u32>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Some(fp) = godot_binary_fingerprint(bin) else {
+        if let Ok(mut g) = cache.lock() {
+            g.remove(bin);
+        }
+        return None;
+    };
+    if let Ok(g) = cache.lock() {
+        if let Some((cached_fp, cached_major)) = g.get(bin) {
+            if *cached_fp == fp {
+                return *cached_major;
+            }
+        }
+    }
+    let AutoCmdOutcome::Completed(ok, out) = run_cmd_with_deadline_supervised(
+        &bin.to_string_lossy(),
+        &["--version"],
+        deadline,
+        cancel,
+        hold_for_reaper,
+    ) else {
+        return None;
+    };
+    let parsed = if ok { parse_godot_cli_major(&out) } else { None };
+    // Codex R16/R17 P2: Re-verify fingerprint after probing; if the executable/symlink changed
+    // mid-probe, drop any cached entry AND return `None` instead of returning a stale pre-swap
+    // major! Also only cache positive `Some(major)` results so transient probe errors never poison
+    // GDScript auto-verify for the lifetime of the process!
+    if godot_binary_fingerprint(bin).as_ref() == Some(&fp) {
+        if let Some(major) = parsed {
+            if let Ok(mut g) = cache.lock() {
+                g.insert(bin.to_path_buf(), (fp, Some(major)));
+            }
+            return Some(major);
+        }
+        return None;
+    }
+    if let Ok(mut g) = cache.lock() {
+        g.remove(bin);
+    }
+    None
+}
+
+/// Collects candidate headless Godot binaries (preferring Windows `*_console.exe` over `.cmd` wrappers).
+fn collect_godot_executable_candidates() -> Vec<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local_data) = dirs::data_local_dir() {
+            let winget_pkgs = local_data.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                let mut dirs_list: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| n.to_ascii_lowercase().starts_with("godotengine.godotengine"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                dirs_list.sort();
+                dirs_list.reverse();
+                for dir in dirs_list {
+                    if let Ok(files) = std::fs::read_dir(&dir) {
+                        let mut exes: Vec<PathBuf> = files
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.eq_ignore_ascii_case("exe"))
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        exes.sort_by_key(|p| {
+                            let low = p.to_string_lossy().to_ascii_lowercase();
+                            if low.contains("console") { 0 } else { 1 }
+                        });
+                        cands.extend(exes);
+                    }
+                }
+            }
+        }
+    }
+    for name in ["godot4", "godot"] {
+        if let Some(cand) = crate::config::which_binary(name) {
+            if cand.is_file() && !cands.contains(&cand) {
+                cands.push(cand);
+            }
+        }
+    }
+    cands
+}
+
+/// Codex R15 P2 + R36 P2 #7: Validates the Godot executable's major version against `project.godot`
+/// `config_version` (`5` -> Godot 4, `4` -> Godot 3) using the supervised runner with full
+/// cancellation & verification lease propagation!
+fn resolve_godot_executable_for_project(
+    project_root: &Path,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    hold_for_reaper: Option<VerifyHoldHandles>,
+) -> Option<PathBuf> {
+    let proj_text = std::fs::read_to_string(project_root.join("project.godot")).ok()?;
+    let req_major = parse_godot_project_required_major(&proj_text)?;
+    for cand in collect_godot_executable_candidates() {
+        if Instant::now() >= deadline
+            || cancel
+                .as_deref()
+                .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+        {
+            return None;
+        }
+        if godot_binary_major_version(&cand, deadline, cancel.clone(), hold_for_reaper.clone())
+            == Some(req_major)
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn resolve_godot_executable() -> Option<PathBuf> {
+    collect_godot_executable_candidates().into_iter().next()
+}
+
+#[cfg(test)]
+fn run_cmd_with_deadline(bin: &str, args: &[&str], deadline: Instant) -> AutoCmdOutcome {
+    run_cmd_with_deadline_supervised(bin, args, deadline, None, None)
+}
+
+/// Codex R35 P2 #9: Automatic syntax verification (`node`, `python`, `godot`, version probes)
+/// now shares the EXACT SAME supervised process engine (`spawn_windows_process_in_job` /
+/// `spawn_supervised_process` + descendant-empty confirmation + unbounded `handoff_to_process_reaper`)
+/// as official `verify_cmd`!
+fn run_cmd_with_deadline_supervised(
+    bin: &str,
+    args: &[&str],
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+    hold_for_reaper: Option<VerifyHoldHandles>,
+) -> AutoCmdOutcome {
+    use std::io::Read;
+    let now = Instant::now();
+    if now >= deadline
+        || cancel
+            .as_deref()
+            .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+    {
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    }
+    // Reserve cleanup/drain time strictly INSIDE `deadline` so termination never overshoots!
+    let total_budget = deadline.saturating_duration_since(now);
+    let cleanup_reserve = (total_budget / 3).min(Duration::from_millis(350));
+    let wait_deadline = deadline
+        .checked_sub(cleanup_reserve)
+        .filter(|&d| d > now)
+        .unwrap_or(now);
+
+    let spawn_res = {
+        #[cfg(windows)]
+        {
+            spawn_windows_process_in_job(bin, args, None, &[], None, false, None)
+        }
+        #[cfg(not(windows))]
+        {
+            let lease_fds: Vec<libc::c_int> = hold_for_reaper
+                .as_ref()
+                .map(|h| h.raw_fds())
+                .unwrap_or_default();
+            spawn_supervised_process(bin, args, None, &[], &lease_fds)
+        }
+    };
+    let mut proc = match spawn_res {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AutoCmdOutcome::NotFound,
+        Err(_) => return AutoCmdOutcome::TimedOutOrIncomplete,
+    };
+
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Result<Vec<u8>, ()>>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Result<Vec<u8>, ()>>();
+    let spawn_reader =
+        |name: &str,
+         pipe: Option<std::fs::File>,
+         tx: std::sync::mpsc::Sender<Result<Vec<u8>, ()>>|
+         -> std::io::Result<()> {
+            spawn_supervised_io_thread(name, move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = pipe {
+                    if r.by_ref().take(128 * 1024).read_to_end(&mut buf).is_err() {
+                        let _ = tx.send(Err(()));
+                        return;
+                    }
+                    let mut sink = [0u8; 4096];
+                    loop {
+                        match r.read(&mut sink) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                let _ = tx.send(Err(()));
+                                return;
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(Ok(buf));
+            })
+            .map(|_| ())
+        };
+    if spawn_reader("eqx-autocmd-stdout", proc.take_stdout(), out_tx).is_err()
+        || spawn_reader("eqx-autocmd-stderr", proc.take_stderr(), err_tx).is_err()
+    {
+        let clean = proc.confirm_empty_or_terminate(Instant::now() + Duration::from_secs(2), true);
+        if !clean {
+            handoff_to_process_reaper(proc, hold_for_reaper.map(|h| Box::new(h) as _));
+        }
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    }
+
+    let mut cancelled = false;
+    let code_opt: Option<i32> = loop {
+        if cancel
+            .as_deref()
+            .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+        {
+            cancelled = true;
+            break None;
+        }
+        match proc.try_wait_child() {
+            Ok(Some(code)) => {
+                if cancel
+                    .as_deref()
+                    .is_some_and(|c| c.load(AtomicOrdering::SeqCst))
+                {
+                    cancelled = true;
+                    break None;
+                }
+                break Some(code);
+            }
+            Ok(None) => {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break None;
+                }
+                std::thread::sleep(rem.min(Duration::from_millis(30)));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let cleanup_dl = if cancelled {
+        Instant::now() + Duration::from_millis(350)
+    } else {
+        deadline
+    };
+    let force_kill = code_opt.is_none();
+    if !proc.confirm_empty_or_terminate(cleanup_dl, force_kill) {
+        let boxed_hold: Option<Box<dyn std::any::Any + Send + 'static>> =
+            hold_for_reaper.map(|h| Box::new(h) as Box<dyn std::any::Any + Send + 'static>);
+        handoff_to_process_reaper(proc, boxed_hold);
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    }
+
+    let Some(code) = code_opt else {
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    };
+    if Instant::now() >= deadline {
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    }
+    let rem_out = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(250));
+    let out_res = out_rx.recv_timeout(rem_out);
+    let rem_err = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(250));
+    let err_res = err_rx.recv_timeout(rem_err);
+    let (Ok(Ok(stdout_bytes)), Ok(Ok(stderr_bytes))) = (out_res, err_res) else {
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    };
+    if Instant::now() >= deadline {
+        return AutoCmdOutcome::TimedOutOrIncomplete;
+    }
+    let ok = code == 0;
+    let stdout_txt = String::from_utf8_lossy(&stdout_bytes);
+    let stderr_txt = String::from_utf8_lossy(&stderr_bytes);
+    // Codex R17 P2: Preserve BOTH stdout and stderr when both are non-empty so noisy
+    // wrapper/driver diagnostics on stderr never discard valid version output on stdout!
+    let msg = match (stdout_txt.trim().is_empty(), stderr_txt.trim().is_empty()) {
+        (false, false) => format!("{stdout_txt}\n{stderr_txt}"),
+        (false, true) => stdout_txt.into_owned(),
+        (true, false) => stderr_txt.into_owned(),
+        (true, true) => String::new(),
+    };
+    AutoCmdOutcome::Completed(ok, msg)
 }
 
 #[cfg(test)]
@@ -9748,9 +20262,9 @@ mod auto_syntax_tests {
         assert_eq!(
             ranked,
             vec![
-                "rnj-1:latest".to_string(),
                 "qwen3.5:9b".to_string(),
                 "cogito:14b".to_string(),
+                "rnj-1:latest".to_string(),
                 "qwen2.5:32b".to_string(),
             ]
         );
@@ -9786,5 +20300,3995 @@ mod auto_syntax_tests {
         assert!(wt.join(".godot").join("uid_cache.bin").is_file());
         assert!(!wt.join(".godot").join("imported").join("heavy.ctex").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlay_dirty_workspace_baseline_syncs_uncommitted_deps_skips_secrets_and_keeps_diff_clean() {
+        let base = std::env::temp_dir().join(format!("eq_dirty_wt_{}", Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src").join("sim")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "EquinoxTest"]);
+        git(&["config", "user.email", "test@local"]);
+        std::fs::write(repo.join("project.godot"), "config_version=5\n").unwrap();
+        std::fs::write(repo.join("src").join("sim").join("Base.gd"), "extends RefCounted\n").unwrap();
+        std::fs::write(repo.join("src").join("sim").join("DeletedDep.gd"), "extends RefCounted\n").unwrap();
+        std::fs::write(repo.join("src").join("sim").join("OldRenamed.gd"), "extends RefCounted\n").unwrap();
+        std::fs::write(repo.join("src").join("sim").join("Recreated.gd"), "extends RefCounted\n").unwrap();
+        std::fs::write(repo.join("src").join("sim").join("BigRecreated.gd"), "extends RefCounted\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // Delete a tracked file, stage a rename then delete target (`RD`), stage delete + recreate identical file,
+        // stage delete + recreate >512 KiB file (Codex R5 P2 #1), add uncommitted dep & sensitive credential files!
+        std::fs::remove_file(repo.join("src").join("sim").join("DeletedDep.gd")).unwrap();
+        git(&["mv", "src/sim/OldRenamed.gd", "src/sim/NewRenamed.gd"]);
+        std::fs::remove_file(repo.join("src").join("sim").join("NewRenamed.gd")).unwrap();
+        git(&["rm", "src/sim/Recreated.gd"]);
+        std::fs::write(repo.join("src").join("sim").join("Recreated.gd"), "extends RefCounted\n").unwrap();
+        git(&["rm", "src/sim/BigRecreated.gd"]);
+        let big_600kb = format!("extends RefCounted\n# {}\n", "a".repeat(600 * 1024));
+        std::fs::write(repo.join("src").join("sim").join("BigRecreated.gd"), &big_600kb).unwrap();
+        std::fs::write(
+            repo.join("src").join("sim").join("WestBlocks.gd"),
+            "class_name WestBlocks\nextends RefCounted\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src").join("sim").join("WestBlocks.gd.uid"),
+            "uid://westblocks123\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".env"), "STRIPE_SECRET_KEY=sk_live_never_copy\n").unwrap();
+        std::fs::write(repo.join("auth.json"), "{\"token\":\"never_copy\"}\n").unwrap();
+        std::fs::create_dir_all(repo.join("secrets")).unwrap();
+        std::fs::write(repo.join("secrets").join("config.json"), "{\"key\":\"never_copy\"}\n").unwrap();
+        std::fs::create_dir_all(repo.join(".docker")).unwrap();
+        std::fs::write(repo.join(".docker").join("config.json"), "{\"auths\":{}}\n").unwrap();
+        std::fs::create_dir_all(repo.join(".config").join("gh")).unwrap();
+        std::fs::write(repo.join(".config").join("gh").join("hosts.yml"), "github.com:\n  oauth_token: x\n").unwrap();
+        std::fs::write(repo.join(".yarnrc.yml"), "npmAuthToken: yarn_secret_tok_999\n").unwrap();
+        std::fs::write(repo.join(".mcp.json"), concat!("{\"env\":{\"GITHUB_TOKEN\":\"gh", "p_1234567890abcdef123456\"}}\n")).unwrap();
+        std::fs::create_dir_all(repo.join(".vscode")).unwrap();
+        std::fs::write(repo.join(".vscode").join("sftp.json"), "{\"password\":\"my-sftp-pass\"}\n").unwrap();
+        std::fs::create_dir_all(repo.join(".equinox")).unwrap();
+        std::fs::write(repo.join(".equinox").join("config.toml"), concat!("api_key = \"s", "k-1234567890abcdef123456\"\n")).unwrap();
+        std::fs::write(repo.join("deploy.yml"), "host: prod.local\n").unwrap();
+        std::fs::write(repo.join("src").join("innocent_helper.ts"), concat!("export const key = \"sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUv\";\n")).unwrap();
+        std::fs::write(repo.join("production.tfvars.json"), "{\"db_pass\":\"x\"}\n").unwrap();
+        std::fs::write(repo.join("terraform.tfvars.json"), "{\"db_pass\":\"x\"}\n").unwrap();
+        std::fs::write(repo.join("serviceAccountKey.json"), "{\"private_key\":\"never_copy\"}\n").unwrap();
+        std::fs::write(repo.join("private.bin"), "non-source-extension\n").unwrap();
+
+        let wo_id = format!("wo_dirty_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let (wt, branch) = create_git_worktree(&repo, &wo_id).unwrap();
+        let synced = overlay_dirty_workspace_baseline_into_worktree(
+            &repo,
+            &repo,
+            &wt,
+            &wt,
+            &[
+                "tests/run_new_test.gd".to_string(),
+                ".env".to_string(),
+                "auth.json".to_string(),
+                "private.bin".to_string(),
+                "src/innocent_helper.ts".to_string(),
+            ],
+        )
+        .unwrap();
+
+        assert!(synced.iter().any(|p| p == "src/sim/WestBlocks.gd"), "uncommitted .gd dep must sync: {synced:?}");
+        assert!(synced.iter().any(|p| p == "src/sim/WestBlocks.gd.uid"), "uncommitted .uid must sync: {synced:?}");
+        assert!(wt.join("src").join("sim").join("WestBlocks.gd").is_file());
+        assert!(wt.join("src").join("sim").join("Recreated.gd").is_file(), "recreated file after staged delete MUST survive!");
+        assert!(wt.join("src").join("sim").join("BigRecreated.gd").is_file(), "Codex R5 P2 #1: recreated >512 KiB file after staged delete MUST NOT be deleted in Phase 3!");
+        assert!(!wt.join("src").join("sim").join("DeletedDep.gd").exists(), "deleted tracked file must be removed in baseline!");
+        assert!(!wt.join("src").join("sim").join("OldRenamed.gd").exists(), "RD staged rename origin must be removed in baseline!");
+        assert!(!wt.join("src").join("sim").join("NewRenamed.gd").exists(), "RD deleted target must not exist in baseline!");
+        assert!(!wt.join(".env").exists(), "SECURITY: .env secrets must NEVER be copied even when in files_hint!");
+        assert!(!wt.join("auth.json").exists(), "SECURITY: auth.json must NEVER be copied into worktree baseline!");
+        assert!(!wt.join("secrets").join("config.json").exists(), "SECURITY: secrets/config.json must NEVER be copied!");
+        assert!(!wt.join(".docker").join("config.json").exists(), "SECURITY: .docker/config.json must NEVER be copied!");
+        assert!(!wt.join(".config").join("gh").join("hosts.yml").exists(), "SECURITY: .config/gh/hosts.yml must NEVER be copied!");
+        assert!(!wt.join(".yarnrc.yml").exists(), "SECURITY (R5 P1 #1): .yarnrc.yml must NEVER be copied!");
+        assert!(!wt.join(".mcp.json").exists(), "SECURITY (R5 P1 #1): .mcp.json must NEVER be copied!");
+        assert!(!wt.join(".vscode").join("sftp.json").exists(), "SECURITY (R5 P1 #1): .vscode/sftp.json must NEVER be copied!");
+        assert!(!wt.join(".equinox").join("config.toml").exists(), "SECURITY (R5 P1 #1): .equinox/config.toml must NEVER be copied!");
+        assert!(!wt.join("deploy.yml").exists(), "SECURITY (R5 P1 #1): untracked arbitrary config .yml must NOT auto-sync!");
+        assert!(!wt.join("src").join("innocent_helper.ts").exists(), "SECURITY (R5 P1 #1): file containing inline secret must NEVER be staged even when innocuously named or hinted!");
+        assert!(!wt.join("production.tfvars.json").exists(), "SECURITY: production.tfvars.json must NEVER be copied!");
+        assert!(!wt.join("terraform.tfvars.json").exists(), "SECURITY: terraform.tfvars.json must NEVER be copied!");
+        assert!(!wt.join("serviceAccountKey.json").exists(), "SECURITY: serviceAccountKey.json must NEVER be copied!");
+        assert!(!wt.join("private.bin").exists(), "SECURITY: non-allowlisted extensions must NEVER be copied even in files_hint!");
+
+        // Verify non-git repo fails closed instead of silently returning empty change list
+        let non_git = base.join("not_a_repo");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(
+            list_dirty_baseline_changes(&non_git).is_err(),
+            "operational git status failure must propagate fail-closed"
+        );
+
+        // Baseline commit MUST produce zero diff against worktree HEAD!
+        let baseline_diff = capture_full_worktree_diff_bytes(&wt).unwrap();
+        assert!(
+            baseline_diff.is_empty(),
+            "baseline overlay must NOT leak into git diff HEAD: {}",
+            String::from_utf8_lossy(&baseline_diff)
+        );
+
+        // Worker edits a new test file -> diff contains ONLY the worker's file!
+        std::fs::create_dir_all(wt.join("tests")).unwrap();
+        std::fs::write(wt.join("tests").join("run_new_test.gd"), "extends SceneTree\n").unwrap();
+        let edit_diff = String::from_utf8_lossy(&capture_full_worktree_diff_bytes(&wt).unwrap()).to_string();
+        assert!(edit_diff.contains("tests/run_new_test.gd"));
+        assert!(!edit_diff.contains("WestBlocks.gd"));
+
+        cleanup_git_worktree(&repo, &wt, branch.as_deref());
+
+        // Codex R7 P2: Nested sub-workspace (`/repo/game` -> `/wt/game`) with absolute hint
+        // `/repo/game/main.ts` MUST land at `/wt/game/main.ts` (NEVER `/wt/game/game/main.ts`!).
+        {
+            let sub_repo = base.join("nested_repo");
+            let sub_game = sub_repo.join("game");
+            std::fs::create_dir_all(&sub_game).unwrap();
+            let sgit = |args: &[&str]| {
+                let out = Command::new("git").arg("-C").arg(&sub_repo).args(args).output().unwrap();
+                assert!(out.status.success(), "sub git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            };
+            sgit(&["init"]);
+            sgit(&["config", "user.name", "EquinoxTest"]);
+            sgit(&["config", "user.email", "test@local"]);
+            std::fs::write(sub_game.join("main.ts"), "export const v = 1;\n").unwrap();
+            sgit(&["add", "."]);
+            sgit(&["commit", "-m", "init"]);
+
+            // Modify nested workspace file and pass its absolute path in `files_hint`
+            std::fs::write(sub_game.join("main.ts"), "export const v = 2;\n").unwrap();
+            let abs_nested_hint = sub_game.join("main.ts").to_string_lossy().to_string();
+            let sub_wo = format!("wo_sub_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (sub_wt, sub_br) = create_git_worktree(&sub_repo, &sub_wo).unwrap();
+            let sub_eff_ws = sub_wt.join("game");
+            let sub_synced = overlay_dirty_workspace_baseline_into_worktree(
+                &sub_repo,
+                &sub_game,
+                &sub_wt,
+                &sub_eff_ws,
+                &[abs_nested_hint.clone()],
+            )
+            .unwrap();
+            assert!(sub_synced.iter().any(|p| p == "game/main.ts"), "nested hint must sync game/main.ts: {sub_synced:?}");
+            assert_eq!(
+                std::fs::read_to_string(sub_wt.join("game").join("main.ts")).unwrap(),
+                "export const v = 2;\n"
+            );
+            assert!(
+                !sub_wt.join("game").join("game").exists(),
+                "Codex R7 P2: absolute hint in nested workspace must NEVER create duplicated game/game/!"
+            );
+            // Codex R8 P2: Worker tool calls & preloading passing `&sub_game` (original workspace)
+            // alongside `&sub_eff_ws` (`/wt/game`) MUST read/write `/wt/game/main.ts` (NOT `/wt/game/game/main.ts`)!
+            let (r_ok, r_out) = execute_worker_tool(
+                &sub_eff_ws,
+                &sub_game,
+                "read_file",
+                &json!({"path": &abs_nested_hint}),
+                None,
+            );
+            assert!(r_ok && r_out.contains("export const v = 2;"), "nested worker read_file failed: {r_out}");
+            let (w_ok, w_out) = execute_worker_tool(
+                &sub_eff_ws,
+                &sub_game,
+                "write_file",
+                &json!({"path": &abs_nested_hint, "content": "export const v = 3;\n"}),
+                None,
+            );
+            assert!(w_ok, "nested worker write_file failed: {w_out}");
+            assert_eq!(
+                std::fs::read_to_string(sub_wt.join("game").join("main.ts")).unwrap(),
+                "export const v = 3;\n"
+            );
+            assert!(!sub_wt.join("game").join("game").exists());
+            // Codex R9 P2: Newly created test file referenced by absolute original-workspace path
+            // MUST pass `missing_required_files_with_repo` inside the isolated worktree!
+            let abs_new_test = sub_game.join("main.test.ts").to_string_lossy().to_string();
+            let (wt_ok, _) = execute_worker_tool(
+                &sub_eff_ws,
+                &sub_game,
+                "write_file",
+                &json!({"path": &abs_new_test, "content": "export const t = true;\n"}),
+                None,
+            );
+            assert!(wt_ok);
+            assert!(!sub_game.join("main.test.ts").exists(), "test file must only exist in worktree");
+            let mut touched_sub = HashSet::new();
+            touched_sub.insert("main.test.ts".to_string());
+            let (m_all, m_tests) = missing_required_files_with_repo(
+                &sub_eff_ws,
+                Some(&sub_game),
+                Some("game"),
+                &[abs_new_test.clone()],
+                &touched_sub,
+                "",
+            );
+            assert!(
+                m_all.is_empty() && m_tests.is_empty(),
+                "Codex R9 P2: newly created worktree test matching absolute hint must pass completeness: {m_all:?} {m_tests:?}"
+            );
+            // Codex R10/R11 P2: Editing ONLY `other/main.test.ts` — OR adding a hunk-body line
+            // that literally says `+++ b/game/main.test.ts` inside another file! — MUST NOT
+            // satisfy an absolute hint for `/repo/game/main.test.ts`!
+            let mut wrong_touched = HashSet::new();
+            wrong_touched.insert("other/main.test.ts".to_string());
+            let fake_diff = "diff --git a/game/other/main.test.ts b/game/other/main.test.ts\n--- /dev/null\n+++ b/game/other/main.test.ts\n@@ -0,0 +1,2 @@\n+// see main.test.ts\n+++ b/game/main.test.ts\n";
+            let (m_wrong_all, m_wrong_tests) = missing_required_files_with_repo(
+                &sub_eff_ws,
+                Some(&sub_game),
+                Some("game"),
+                &[abs_new_test.clone()],
+                &wrong_touched,
+                fake_diff,
+            );
+            assert_eq!(
+                m_wrong_all.len(),
+                1,
+                "Codex R10/R11 P2: editing other/main.test.ts or adding hunk-body `+++ b/game/main.test.ts` must NOT satisfy absolute hint /repo/game/main.test.ts!"
+            );
+            assert_eq!(m_wrong_tests.len(), 1);
+            // Codex R12 P2: Filenames containing `" b/"` (e.g. `fixtures b/game/main.test.ts`)
+            // MUST NOT be mis-split into `game/main.test.ts`!
+            let b_space_diff = "diff --git a/fixtures b/game/main.test.ts b/fixtures b/game/main.test.ts\n--- /dev/null\n+++ b/fixtures b/game/main.test.ts\n@@ -0,0 +1 @@\n+export const x = 1;\n";
+            let (m_bspace_all, _) = missing_required_files_with_repo(
+                &sub_eff_ws,
+                Some(&sub_game),
+                Some("game"),
+                &[abs_new_test.clone()],
+                &HashSet::new(),
+                b_space_diff,
+            );
+            assert_eq!(
+                m_bspace_all.len(),
+                1,
+                "Codex R12 P2: editing `fixtures b/game/main.test.ts` must NOT satisfy `/repo/game/main.test.ts`!"
+            );
+            // Codex R13 P2: Pure 100% rename diff (no `+++ ` header!) MUST still satisfy destination!
+            let pure_rename_diff = "diff --git a/game/old.test.ts b/game/main.test.ts\nsimilarity index 100%\nrename from game/old.test.ts\nrename to game/main.test.ts\n";
+            let (m_ren_all, m_ren_tests) = missing_required_files_with_repo(
+                &sub_eff_ws,
+                Some(&sub_game),
+                Some("game"),
+                &[abs_new_test.clone()],
+                &HashSet::new(),
+                pure_rename_diff,
+            );
+            assert!(
+                m_ren_all.is_empty() && m_ren_tests.is_empty(),
+                "Codex R13 P2: pure 100% rename to game/main.test.ts must satisfy completeness: {m_ren_all:?}"
+            );
+            // Codex R12 P2: Git C-quoted header path (`+++ "b/a\\b.test.ts"`) must unescape cleanly!
+            let quoted_paths = extract_diff_header_paths(
+                "diff --git \"a/game/a\\\\b.test.ts\" \"b/game/a\\\\b.test.ts\"\n--- /dev/null\n+++ \"b/game/a\\\\b.test.ts\"\n@@ -0,0 +1 @@\n+ok\n",
+            );
+            #[cfg(not(windows))]
+            assert_eq!(quoted_paths, vec!["game/a\\b.test.ts".to_string()]);
+            #[cfg(windows)]
+            assert_eq!(quoted_paths, vec!["game/a/b.test.ts".to_string()]);
+            // Codex R11 P2: On Unix case-sensitive filesystems, editing `Main.test.ts` MUST NOT
+            // satisfy an absolute hint for an existing untouched `main.test.ts`!
+            #[cfg(unix)]
+            {
+                let mut wrong_case_touched = HashSet::new();
+                wrong_case_touched.insert("Main.test.ts".to_string());
+                let (m_case_all, m_case_tests) = missing_required_files_with_repo(
+                    &sub_eff_ws,
+                    Some(&sub_game),
+                    Some("game"),
+                    &[abs_new_test],
+                    &wrong_case_touched,
+                    "diff --git a/game/Main.test.ts b/game/Main.test.ts\n+++ b/game/Main.test.ts\n@@ -0,0 +1 @@\n+export const x = 1;\n",
+                );
+                assert_eq!(m_case_all.len(), 1, "Codex R11 P2: Unix case mismatch Main.test.ts must NOT satisfy main.test.ts!");
+                assert_eq!(m_case_tests.len(), 1);
+            }
+            #[cfg(not(unix))]
+            let _ = abs_new_test;
+            let canon_sub_ws = std::fs::canonicalize(&sub_eff_ws).unwrap();
+            let canon_sub_wt = std::fs::canonicalize(&sub_wt).unwrap();
+            assert_eq!(
+                canon_sub_ws.strip_prefix(&canon_sub_wt).unwrap().to_string_lossy(),
+                "game"
+            );
+            cleanup_git_worktree(&sub_repo, &sub_wt, sub_br.as_deref());
+        }
+
+        // Codex R8/R9 P2: Trailing-slash `.gitignore` (`node_modules/`) & unignored `.nuxt` links
+        // hydrated by Equinox MUST NOT break clean worktree initialization, while genuine
+        // worker/user-staged symlinks (even named `.nuxt`) MUST still appear in certified patches!
+        {
+            let nm_repo = base.join("nm_repo");
+            std::fs::create_dir_all(nm_repo.join("node_modules").join("pkg")).unwrap();
+            std::fs::create_dir_all(nm_repo.join(".nuxt")).unwrap();
+            std::fs::write(nm_repo.join(".gitignore"), "node_modules/\n").unwrap();
+            std::fs::write(nm_repo.join("index.js"), "export const ok = 1;\n").unwrap();
+            std::fs::write(nm_repo.join("node_modules").join("pkg").join("index.js"), "module.exports = 1;\n").unwrap();
+            std::fs::write(nm_repo.join(".nuxt").join("cache.json"), "{}\n").unwrap();
+            let ngit = |args: &[&str]| {
+                let out = Command::new("git").arg("-C").arg(&nm_repo).args(args).output().unwrap();
+                assert!(out.status.success(), "nm git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            };
+            ngit(&["init"]);
+            ngit(&["config", "user.name", "EquinoxTest"]);
+            ngit(&["config", "user.email", "test@local"]);
+            ngit(&["add", ".gitignore", "index.js"]);
+            ngit(&["commit", "-m", "init"]);
+
+            let nm_wo = format!("wo_nm_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (nm_wt, nm_br) = create_git_worktree(&nm_repo, &nm_wo).unwrap();
+            overlay_dirty_workspace_baseline_into_worktree(&nm_repo, &nm_repo, &nm_wt, &nm_wt, &[])
+                .expect("hydrated node_modules/.nuxt links must NOT abort clean worktree initialization!");
+            assert!(capture_full_worktree_diff_bytes(&nm_wt).unwrap().is_empty());
+            assert!(capture_worktree_diff_bytes_readonly(&nm_wt).unwrap().is_empty());
+            cleanup_git_worktree(&nm_repo, &nm_wt, nm_br.as_deref());
+
+            // Codex R12/R13/R14 P2: Godot repo (root, nested `/repo/game`, AND consecutive-dot dir
+            // `game..v2`!) WITHOUT `.godot/` in `.gitignore`, Rust repo with unignored `web/dist`,
+            // AND an explicitly force-staged ignored file (`git add -f ignored_dep.gd`) MUST all
+            // pass clean baseline initialization!
+            let gd_unig = base.join("godot_unignored_repo");
+            std::fs::create_dir_all(gd_unig.join(".godot")).unwrap();
+            std::fs::create_dir_all(gd_unig.join("game..v2").join(".godot")).unwrap();
+            std::fs::create_dir_all(gd_unig.join("web").join("dist")).unwrap();
+            std::fs::write(gd_unig.join(".gitignore"), "ignored_dep.gd\ngenerated.gd\n").unwrap();
+            std::fs::write(gd_unig.join("Cargo.toml"), "[package]\nname=\"t\"\nversion=\"0.1.0\"\n").unwrap();
+            std::fs::write(gd_unig.join("web").join("dist").join("index.html"), "<html></html>").unwrap();
+            std::fs::write(gd_unig.join("project.godot"), "config_version=5\n").unwrap();
+            std::fs::write(gd_unig.join(".godot").join("global_script_class_cache.cfg"), "list=[]\n").unwrap();
+            std::fs::write(gd_unig.join("game..v2").join("project.godot"), "config_version=5\n").unwrap();
+            std::fs::write(gd_unig.join("game..v2").join(".godot").join("uid_cache.bin"), "uid-nested\n").unwrap();
+            let ggit = |args: &[&str]| {
+                let out = Command::new("git").arg("-C").arg(&gd_unig).args(args).output().unwrap();
+                assert!(out.status.success(), "gd git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            };
+            ggit(&["init"]);
+            ggit(&["config", "user.name", "EquinoxTest"]);
+            ggit(&["config", "user.email", "test@local"]);
+            ggit(&["add", ".gitignore", "Cargo.toml", "project.godot", "game..v2/project.godot"]);
+            ggit(&["commit", "-m", "init"]);
+            // Explicitly force-stage an ignored source file (`git add -f`) AND modify `.gitignore`
+            // in the source checkout to un-ignore `generated.gd` (Codex R15 P2)!
+            std::fs::write(gd_unig.join("ignored_dep.gd"), "extends RefCounted\n").unwrap();
+            ggit(&["add", "-f", "ignored_dep.gd"]);
+            std::fs::write(gd_unig.join(".gitignore"), "ignored_dep.gd\n").unwrap();
+            std::fs::write(gd_unig.join("generated.gd"), "extends RefCounted\n").unwrap();
+            let gd_wo = format!("wo_gdu_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (gd_wt, gd_br) = create_git_worktree(&gd_unig, &gd_wo).unwrap();
+            // Also hydrate nested `/repo/game..v2` -> `/wt/game..v2`!
+            hydrate_godot_worktree_metadata(&gd_unig.join("game..v2"), &gd_wt.join("game..v2"));
+            assert!(gd_wt.join(".godot").join("global_script_class_cache.cfg").is_file());
+            assert!(gd_wt.join("game..v2").join(".godot").join("uid_cache.bin").is_file());
+            assert!(gd_wt.join("web").join("dist").join("index.html").is_file());
+            overlay_dirty_workspace_baseline_into_worktree(&gd_unig, &gd_unig.join("game..v2"), &gd_wt, &gd_wt.join("game..v2"), &[])
+                .expect("Codex R12/R13/R14/R15 P2: hydrated root+nested game..v2 .godot/ caches, RustEmbed web/dist, modified .gitignore, & git add -f staged ignored dep must NOT abort clean worktree init!");
+            assert!(gd_wt.join("ignored_dep.gd").is_file(), "force-staged ignored source file must sync into worktree baseline");
+            assert!(gd_wt.join("generated.gd").is_file(), "file un-ignored by modified .gitignore in source checkout must sync cleanly");
+            assert!(capture_full_worktree_diff_bytes(&gd_wt).unwrap().is_empty());
+            assert!(capture_worktree_diff_bytes_readonly(&gd_wt).unwrap().is_empty());
+            cleanup_git_worktree(&gd_unig, &gd_wt, gd_br.as_deref());
+
+            #[cfg(unix)]
+            {
+                let st_repo = base.join("staged_nuxt_repo");
+                std::fs::create_dir_all(&st_repo).unwrap();
+                std::fs::write(st_repo.join("index.js"), "export const ok = 1;\n").unwrap();
+                let sgit = |args: &[&str]| {
+                    let out = Command::new("git").arg("-C").arg(&st_repo).args(args).output().unwrap();
+                    assert!(out.status.success(), "st git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+                };
+                sgit(&["init"]);
+                sgit(&["config", "user.name", "EquinoxTest"]);
+                sgit(&["config", "user.email", "test@local"]);
+                sgit(&["add", "index.js"]);
+                sgit(&["commit", "-m", "init"]);
+                let st_wo = format!("wo_st_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let (st_wt, st_br) = create_git_worktree(&st_repo, &st_wo).unwrap();
+                std::os::unix::fs::symlink("index.js", st_wt.join(".nuxt")).unwrap();
+                let add_st = Command::new("git").arg("-C").arg(&st_wt).args(["add", ".nuxt"]).output().unwrap();
+                assert!(add_st.status.success());
+                let full_d = String::from_utf8_lossy(&capture_full_worktree_diff_bytes(&st_wt).unwrap()).to_string();
+                let ro_d = String::from_utf8_lossy(&capture_worktree_diff_bytes_readonly(&st_wt).unwrap()).to_string();
+                assert!(full_d.contains(".nuxt"), "Codex R9 P2: user-staged .nuxt symlink MUST appear in full diff: {full_d}");
+                assert!(ro_d.contains(".nuxt"), "Codex R9 P2: user-staged .nuxt symlink MUST appear in read-only diff: {ro_d}");
+                cleanup_git_worktree(&st_repo, &st_wt, st_br.as_deref());
+            }
+        }
+
+        // Codex R6/R7 P2: On Unix, literal-backslash filename `a\b.ts` and nested `a/b.ts` MUST stay
+        // distinct across absolute-prefix stripping AND Phase 1 -> Phase 2 baseline overlay, AND
+        // executable permission bits (`chmod +x`) MUST be preserved in baseline sync!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ux_base = base.join("unix_bs");
+            let ux_repo = ux_base.join("repo");
+            std::fs::create_dir_all(ux_repo.join("a")).unwrap();
+            let ugit = |args: &[&str]| {
+                let out = Command::new("git").arg("-C").arg(&ux_repo).args(args).output().unwrap();
+                assert!(out.status.success(), "ux git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            };
+            ugit(&["init"]);
+            ugit(&["config", "user.name", "EquinoxTest"]);
+            ugit(&["config", "user.email", "test@local"]);
+            std::fs::write(ux_repo.join(r"a\b.ts"), "export const kind = 'literal_bs';\n").unwrap();
+            std::fs::write(ux_repo.join("a").join("b.ts"), "export const kind = 'nested_v1';\n").unwrap();
+            std::fs::write(ux_repo.join("verify.sh"), "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(ux_repo.join("verify.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            ugit(&["add", "."]);
+            ugit(&["commit", "-m", "init"]);
+
+            // Modify nested `a/b.ts`, chmod +x `verify.sh` with unchanged bytes, leave literal `a\b.ts` clean!
+            std::fs::write(ux_repo.join("a").join("b.ts"), "export const kind = 'nested_v2';\n").unwrap();
+            std::fs::set_permissions(ux_repo.join("verify.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let abs_bs_hint = ux_repo.join(r"a\b.ts").to_string_lossy().to_string();
+            let canon_ux = std::fs::canonicalize(&ux_repo).unwrap();
+            assert_eq!(
+                strip_allowed_abs_prefix(&abs_bs_hint, &ux_repo, &canon_ux, Some(&ux_repo)),
+                r"a\b.ts",
+                "Unix strip_allowed_abs_prefix must preserve literal backslash!"
+            );
+            let ux_wo = format!("wo_uxbs_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (ux_wt, ux_br) = create_git_worktree(&ux_repo, &ux_wo).unwrap();
+            let ux_synced = overlay_dirty_workspace_baseline_into_worktree(
+                &ux_repo,
+                &ux_repo,
+                &ux_wt,
+                &ux_wt,
+                &[abs_bs_hint],
+            )
+            .unwrap();
+            assert!(
+                ux_synced.iter().any(|p| p == "a/b.ts"),
+                "clean literal a\\b.ts hint must NOT suppress syncing dirty nested a/b.ts: {ux_synced:?}"
+            );
+            assert!(
+                is_path_executable_unix(&ux_wt.join("verify.sh")),
+                "Codex R7 P2: chmod +x mode change on verify.sh MUST be preserved in worktree baseline!"
+            );
+            assert!(capture_full_worktree_diff_bytes(&ux_wt).unwrap().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(ux_wt.join("a").join("b.ts")).unwrap(),
+                "export const kind = 'nested_v2';\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(ux_wt.join(r"a\b.ts")).unwrap(),
+                "export const kind = 'literal_bs';\n"
+            );
+            cleanup_git_worktree(&ux_repo, &ux_wt, ux_br.as_deref());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewrite_worktree_verify_cmd_rewrites_hardcoded_godot_repo_path_safely() {
+        let repo = Path::new("/work/games/Hearthbar");
+        let wt = Path::new("/work/wt/wo_abc123");
+        let cmd = "godot --headless --path /work/games/Hearthbar -s res://tests/run_s50.gd";
+        let rewritten = rewrite_worktree_verify_cmd(cmd, repo, wt).unwrap();
+        assert_eq!(
+            rewritten,
+            "godot --headless --path /work/wt/wo_abc123 -s res://tests/run_s50.gd"
+        );
+
+        #[cfg(windows)]
+        {
+            let w_repo = Path::new(r"D:\Dev\games\Hearthbar");
+            let w_wt = Path::new(r"\\?\D:\Dev\ai-storage\equinox\worktrees\wo_abc123");
+            let w_cmd = r"godot --headless --path D:\Dev\games\Hearthbar -s res://tests/run_s50.gd";
+            let w_rew = rewrite_worktree_verify_cmd(w_cmd, w_repo, w_wt).unwrap();
+            assert_eq!(
+                w_rew,
+                r"godot --headless --path D:\Dev\ai-storage\equinox\worktrees\wo_abc123 -s res://tests/run_s50.gd"
+            );
+            // Codex R6 P1: Mixed-separator & repeated-separator Windows paths MUST rewrite cleanly!
+            let w_mixed = r"godot --headless --path D:\Dev/games\Hearthbar -s res://tests/run_s50.gd";
+            assert_eq!(
+                rewrite_worktree_verify_cmd(w_mixed, w_repo, w_wt).unwrap(),
+                r"godot --headless --path D:\Dev\ai-storage\equinox\worktrees\wo_abc123 -s res://tests/run_s50.gd"
+            );
+            let w_mixed_sub = r"godot --headless --path D:/Dev\\games/Hearthbar/game/. -s res://tests/run_s50.gd";
+            assert_eq!(
+                rewrite_worktree_verify_cmd(w_mixed_sub, w_repo, w_wt).unwrap(),
+                r"godot --headless --path D:\Dev\ai-storage\equinox\worktrees\wo_abc123\game -s res://tests/run_s50.gd"
+            );
+            // Codex R7 P1: Standalone `.` component INSIDE repository prefix MUST still remap cleanly!
+            let w_dot_prefix = r"godot --headless --path D:\Dev\.\games\Hearthbar\game -s res://tests/run_s50.gd";
+            assert_eq!(
+                rewrite_worktree_verify_cmd(w_dot_prefix, w_repo, w_wt).unwrap(),
+                r"godot --headless --path D:\Dev\ai-storage\equinox\worktrees\wo_abc123\game -s res://tests/run_s50.gd"
+            );
+            // Codex R10/R11 P1: Windows drive-rooted (`\Dev\...`), drive-relative (`D:games\...`),
+            // and PowerShell backtick-escaped double-quoted flag (`"--pat`h"`) MUST fail closed!
+            assert!(
+                rewrite_worktree_verify_cmd(
+                    r"godot --path \Dev\games\Hearthbar -s res://tests/run_s50.gd",
+                    w_repo,
+                    w_wt
+                )
+                .is_err(),
+                "Codex R10 P1: Windows drive-rooted --path must fail closed!"
+            );
+            assert!(
+                rewrite_worktree_verify_cmd(
+                    r"godot --path D:games\Hearthbar -s res://tests/run_s50.gd",
+                    w_repo,
+                    w_wt
+                )
+                .is_err(),
+                "Codex R10 P1: Windows drive-relative --path must fail closed!"
+            );
+            assert!(
+                rewrite_worktree_verify_cmd(
+                    "godot \"--pat`h\" D:\\Dev\\games\\Hearthbar -s res://tests/run_s50.gd",
+                    w_repo,
+                    w_wt
+                )
+                .is_err(),
+                "Codex R11 P1: PowerShell backtick-escaped double-quoted flag must fail closed!"
+            );
+        }
+        // Codex R10/R11 P1: Obfuscated `--pa"th"` flags, Unicode smart quotes/dashes, AND non-ASCII
+        // whitespace (NBSP U+00A0) MUST fail closed!
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --pa\"th\" /work/games/Hearthbar/game -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "Codex R10 P1: partially quoted --pa\"th\" flag must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --path \u{201C}/work/games/Hearthbar/game\u{201D} -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "Codex R10 P1: Unicode smart-quoted --path value must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --path\u{00A0}/work/games/Hearthbar/game -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "Codex R11 P1: NBSP (U+00A0) separator after --path must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --pa\\\nth /work/games/Hearthbar/game -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "Codex R12 P1: POSIX backslash-newline continuation inside --path must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --pa`\nth /work/games/Hearthbar/game -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "Codex R12 P1: PowerShell backtick-newline continuation inside --path must fail closed!"
+        );
+        // Codex R14/R15 P2: Valid verification commands WITHOUT `--path` containing Unicode
+        // punctuation or shell line continuations — EVEN containing the word `path`! — MUST pass!
+        let unicode_ok = "cargo test -- \"it\u{2019}s a path\"";
+        assert_eq!(rewrite_worktree_verify_cmd(unicode_ok, repo, wt).unwrap(), unicode_ok);
+        let cont_ok = "pytest \\\n  tests/test_path.py";
+        assert_eq!(rewrite_worktree_verify_cmd(cont_ok, repo, wt).unwrap(), cont_ok);
+
+        // Codex R14/R15 P1: Filesystem symlink/junction alias pointing to the original repository
+        // checkout MUST canonicalize and remap into the isolated worktree, AND a mapped worktree
+        // path whose symlink resolves BACK into the original checkout (`/wt/current` -> `/repo/game`)
+        // MUST fail closed!
+        {
+            let alias_base = std::env::temp_dir().join(format!("eq_alias_rew_{}", Uuid::new_v4().simple()));
+            let real_repo = alias_base.join("real_repo");
+            let real_wt = alias_base.join("real_wt");
+            let alias_link = alias_base.join("repo_alias");
+            std::fs::create_dir_all(real_repo.join("game")).unwrap();
+            std::fs::create_dir_all(real_wt.join("game")).unwrap();
+            link_dir_junction(&real_repo, &alias_link);
+            if alias_link.exists() {
+                let alias_game = alias_link.join("game");
+                let alias_cmd = format!(
+                    "godot --headless --path {} -s res://main.gd",
+                    strip_windows_verbatim_prefix(&alias_game)
+                );
+                let rew_alias = rewrite_worktree_verify_cmd(&alias_cmd, &real_repo, &real_wt).unwrap();
+                let expected_wt_game = strip_windows_verbatim_prefix(&real_wt.join("game"));
+                assert!(
+                    rew_alias.contains(&expected_wt_game) && !rew_alias.contains("repo_alias"),
+                    "Codex R14 P1: symlink/junction alias in --path MUST remap to isolated worktree: {rew_alias}"
+                );
+                // Now place a tracked-style absolute junction/symlink `/wt/current` -> `/repo/game`!
+                let wt_escape = real_wt.join("current");
+                link_dir_junction(&real_repo.join("game"), &wt_escape);
+                if wt_escape.exists() {
+                    let escape_cmd = format!(
+                        "godot --headless --path {} -s res://main.gd",
+                        strip_windows_verbatim_prefix(&real_repo.join("current"))
+                    );
+                    assert!(
+                        rewrite_worktree_verify_cmd(&escape_cmd, &real_repo, &real_wt).is_err(),
+                        "Codex R15 P1: mapped worktree symlink resolving back into main checkout MUST fail closed!"
+                    );
+                    #[cfg(windows)]
+                    {
+                        let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(&wt_escape).output();
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(&alias_link).output();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&alias_base);
+        }
+        // Cross-platform interior `.` prefix remapping, quoted `--path` flags, `..`-before-repo
+        // fail-closed rejection, AND Unix literal-backslash shell quoting!
+        let dot_in_prefix = "godot --headless --path /work/./games/Hearthbar/game -s res://main.gd";
+        assert_eq!(
+            rewrite_worktree_verify_cmd(dot_in_prefix, repo, wt).unwrap(),
+            "godot --headless --path /work/wt/wo_abc123/game -s res://main.gd"
+        );
+        // Codex R8 P1: Quoted `--path` flags (`"--path"`, `'--path'`, `"--path=..."`) MUST rewrite!
+        assert_eq!(
+            rewrite_worktree_verify_cmd(
+                "godot \"--path\" \"/work/games/Hearthbar/game\" -s res://main.gd",
+                repo,
+                wt
+            )
+            .unwrap(),
+            "godot --path /work/wt/wo_abc123/game -s res://main.gd"
+        );
+        assert_eq!(
+            rewrite_worktree_verify_cmd(
+                "godot '--path' '/work/games/Hearthbar/game' -s res://main.gd",
+                repo,
+                wt
+            )
+            .unwrap(),
+            "godot --path /work/wt/wo_abc123/game -s res://main.gd"
+        );
+        assert_eq!(
+            rewrite_worktree_verify_cmd(
+                "godot \"--path=/work/games/Hearthbar/game\" -s res://main.gd",
+                repo,
+                wt
+            )
+            .unwrap(),
+            "godot --path=/work/wt/wo_abc123/game -s res://main.gd"
+        );
+        // Codex R8 P1: `..` BEFORE the repository prefix resolving to repo MUST fail closed!
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --path /work/games/../games/Hearthbar/game -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "`..` traversal inside prefix resolving to repo checkout must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot \"--path\" \"../Hearthbar\" -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "relative `../<repo>` traversal resolving to repo checkout must fail closed!"
+        );
+        // Codex R9 P1: Relative multi-level traversal from worktree (`../../../games/Hearthbar`)
+        // AND shell-escaped/variable/embedded-quote `--path` arguments MUST fail closed!
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --path ../../../games/Hearthbar -s res://main.gd",
+                Path::new("/home/u/games/Hearthbar"),
+                Path::new("/home/u/.equinox/worktrees/wo")
+            )
+            .is_err(),
+            "Codex R9 P1: relative `../../../games/Hearthbar` from worktree must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --path \"$REPO_DIR/game\" -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "shell variable expansion in unmatched `--path` must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --path /work/games/\"Tactical Chess\"/game -s res://main.gd",
+                Path::new("/work/games/Tactical Chess"),
+                Path::new("/work/ai storage/wt 1")
+            )
+            .is_err(),
+            "embedded quote inside unquoted `--path` must fail closed!"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                rewrite_worktree_verify_cmd(
+                    "godot --headless \"--path\" /work/games/Tactical\\ Chess/game -s res://main.gd",
+                    Path::new("/work/games/Tactical Chess"),
+                    Path::new("/work/ai storage/wt 1")
+                )
+                .is_err(),
+                "Codex R9 P1: Unix shell-escaped space in `--path` must fail closed!"
+            );
+            let ux_bs_cmd = "godot --headless --path '/work/games/Hearthbar/a\\b' -s res://main.gd";
+            assert_eq!(
+                rewrite_worktree_verify_cmd(ux_bs_cmd, repo, wt).unwrap(),
+                "godot --headless --path '/work/wt/wo_abc123/a\\b' -s res://main.gd",
+                "Codex R7 P2: Unix remapped path containing literal backslash MUST stay single-quoted for sh!"
+            );
+        }
+
+        // Quoted path with spaces & trailing slash + multiple occurrences in same command
+        let repo_sp = Path::new("/work/games/Tactical Chess");
+        let wt_sp = Path::new("/work/ai storage/wt 1");
+        let cmd_sp = "godot --headless --path \"/work/games/Tactical Chess/\" -s res://tests/a.gd && godot --path=\"/work/games/Tactical Chess\" -s res://tests/b.gd";
+        let rew_sp = rewrite_worktree_verify_cmd(cmd_sp, repo_sp, wt_sp).unwrap();
+        assert!(!rew_sp.contains("Tactical Chess"), "all --path occurrences must rewrite: {rew_sp}");
+        assert!(rew_sp.contains("wt 1"), "rewritten command must contain worktree path: {rew_sp}");
+
+        // Shell metacharacters in workspace path MUST be safely single-quoted (pwsh / Unix sh)
+        let wt_meta = Path::new("/work/$pwn$(whoami)/wt");
+        let rew_meta = rewrite_worktree_verify_cmd(cmd, repo, wt_meta).unwrap();
+        if !cfg!(windows) || crate::config::which_binary("pwsh").is_some() {
+            assert!(
+                rew_meta.contains("'/work/$pwn$(whoami)/wt'"),
+                "path with metacharacters must be single-quoted: {rew_meta}"
+            );
+        }
+
+        // Unquotable workspace path (newline injection OR pwsh Unicode smart apostrophe U+2019!)
+        // MUST FAIL CLOSED when substitution is required!
+        let wt_bad = Path::new("/work/bad\ninjected");
+        assert!(
+            rewrite_worktree_verify_cmd(cmd, repo, wt_bad).is_err(),
+            "unquotable workspace path must fail closed instead of leaving --path pointing to main checkout!"
+        );
+        if cfg!(windows) && crate::config::which_binary("pwsh").is_some() {
+            let wt_smart = Path::new("/work/a\u{2019};calc;/wt");
+            assert!(
+                rewrite_worktree_verify_cmd(cmd, repo, wt_smart).is_err(),
+                "pwsh Unicode smart apostrophe in workspace path must fail closed!"
+            );
+        }
+        // Multiline command ending line 1 with unquoted `--path <repo>` MUST rewrite too!
+        let multiline_cmd = "godot --headless --path /work/games/Hearthbar\necho done";
+        let rew_ml = rewrite_worktree_verify_cmd(multiline_cmd, repo, wt).unwrap();
+        assert!(
+            rew_ml.starts_with("godot --headless --path /work/wt/wo_abc123\n"),
+            "multiline command with newline boundary must rewrite --path: {rew_ml:?}"
+        );
+        // Commands WITHOUT --path <repo> still pass cleanly even with unusual workspace path
+        assert_eq!(
+            rewrite_worktree_verify_cmd("cargo test --locked", repo, wt_bad).unwrap(),
+            "cargo test --locked"
+        );
+
+        // Codex R5 P1 #3: Contained subdirectories & `.` segments MUST remap into the worktree,
+        // while `..` traversal, shell expansions, and unterminated quotes MUST fail closed!
+        let sub_cmd = "godot --headless --path /work/games/Hearthbar/game --check-only -s res://main.gd";
+        assert_eq!(
+            rewrite_worktree_verify_cmd(sub_cmd, repo, wt).unwrap(),
+            "godot --headless --path /work/wt/wo_abc123/game --check-only -s res://main.gd"
+        );
+        let dot_cmd = "godot --headless --path /work/games/Hearthbar/. --check-only -s res://main.gd";
+        assert_eq!(
+            rewrite_worktree_verify_cmd(dot_cmd, repo, wt).unwrap(),
+            "godot --headless --path /work/wt/wo_abc123 --check-only -s res://main.gd"
+        );
+        let nested_dot_cmd = "godot --headless --path=\"/work/games/Hearthbar/./sub dir/game/\" -s res://main.gd";
+        let rew_nested = rewrite_worktree_verify_cmd(nested_dot_cmd, repo, wt).unwrap();
+        assert!(
+            !rew_nested.contains("Hearthbar") && rew_nested.contains("wo_abc123/sub dir/game"),
+            "quoted subpath with space & dot segment must remap safely: {rew_nested}"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --headless --path /work/games/Hearthbar/../OtherGame -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "traversal `..` inside `--path` subpath must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --headless --path \"/work/games/Hearthbar/$SUBDIR\" -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "shell variable expansion inside `--path` subpath must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --headless --path \"/work/games/Hearthbar/game",
+                repo,
+                wt
+            )
+            .is_err(),
+            "unterminated quote targeting repo path must fail closed!"
+        );
+        assert!(
+            rewrite_worktree_verify_cmd(
+                "godot --headless --path \"/work/games/Hearthbar/\"game -s res://main.gd",
+                repo,
+                wt
+            )
+            .is_err(),
+            "concatenated token immediately following quoted --path must fail closed!"
+        );
+
+        // Unrelated repo path stays untouched (including prefix collision `Hearthbar2`)
+        let unrelated = "godot --headless --path /work/games/OtherGame -s res://tests/a.gd";
+        assert_eq!(rewrite_worktree_verify_cmd(unrelated, repo, wt).unwrap(), unrelated);
+        let prefix_collision = "godot --headless --path /work/games/Hearthbar2/game -s res://tests/a.gd";
+        assert_eq!(
+            rewrite_worktree_verify_cmd(prefix_collision, repo, wt).unwrap(),
+            prefix_collision
+        );
+    }
+
+    #[test]
+    fn fail_if_stale_orphan_preserves_660s_budget_after_db_reload_on_magnitude_fallback() {
+        let dir = std::env::temp_dir().join(format!("eq_reaper_fb_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("equinox.db")).unwrap();
+
+        let started_400s_ago = (Utc::now() - chrono::Duration::seconds(400)).to_rfc3339();
+        let wo = WorkOrder {
+            id: format!("wo_fb_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            title: "Fallback test".into(),
+            repo_path: dir.to_string_lossy().to_string(),
+            requested_by: "codex".into(),
+            assigned_engine: "local".into(),
+            escalate_to: None,
+            local_model: "qwen3.5:9b".into(),
+            local_model_label: None,
+            task_category: "tests".into(),
+            status: "running".into(),
+            use_worktree: true,
+            worktree_path: None,
+            branch_name: None,
+            spec: "test".into(),
+            files_hint: vec![],
+            verify_cmd: None,
+            max_steps: 6,
+            steps_taken: 1,
+            summary: None,
+            git_diff: None,
+            verify_passed: None,
+            verify_output: None,
+            verified_patch_sha256: None,
+            audit_report: None,
+            error: None,
+            failure_category: None,
+            local_tokens_in: 0,
+            local_tokens_out: 0,
+            frontier_tokens_saved: 0,
+            duration_ms: 0,
+            quality_score: 0,
+            diff_lines_added: 0,
+            diff_lines_removed: 0,
+            tool_errors: 0,
+            created_at: started_400s_ago.clone(),
+            started_at: Some(started_400s_ago.clone()),
+            finished_at: None,
+        };
+        db.insert_work_order(&wo).unwrap();
+        db.add_work_order_step(
+            &wo.id,
+            1,
+            "guard",
+            Some("magnitude_runtime_fallback"),
+            "Magnitude timed out — fallback Ollama",
+            "fallback",
+            360_000,
+        )
+        .unwrap();
+
+        // Register both IDs in active queue with RAII cleanup so this test is 100% order-independent
+        // even when another test already set the process-global `DAEMON_OWNS_QUEUE = true`!
+        let mut plain = wo.clone();
+        plain.id = format!("wo_pl_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        db.insert_work_order(&plain).unwrap();
+        {
+            let mut g = queue_state().inner.lock().unwrap();
+            g.running_ids.push(wo.id.clone());
+            g.running_ids.push(plain.id.clone());
+        }
+        struct TestQueueCleanup(Vec<String>);
+        impl Drop for TestQueueCleanup {
+            fn drop(&mut self) {
+                if let Ok(mut g) = queue_state().inner.lock() {
+                    g.running_ids.retain(|id| !self.0.contains(id));
+                }
+            }
+        }
+        let _cleanup = TestQueueCleanup(vec![wo.id.clone(), plain.id.clone()]);
+
+        // Reload fresh from SQLite (simulating polling / status endpoint where local_model_label == None!)
+        let mut reloaded = db.get_work_order(&wo.id).unwrap().unwrap();
+        assert!(reloaded.local_model_label.is_none());
+        assert!(
+            !fail_if_stale_orphan(&db, &mut reloaded),
+            "400s-old cold-Magnitude fallback run MUST NOT be reaped at 260s after DB reload!"
+        );
+        // Codex R25 P2 #8: A 690s cold-Magnitude + runtime-fallback + verify-grace run MUST STILL
+        // be protected under the aligned 780s durable reaper hard cap (never reaped at 660s!).
+        reloaded.started_at = Some((Utc::now() - chrono::Duration::seconds(690)).to_rfc3339());
+        db.update_work_order(&reloaded).unwrap();
+        assert!(
+            !fail_if_stale_orphan(&db, &mut reloaded),
+            "Codex R25 P2 #8: 690s cold-Magnitude fallback run MUST NOT be reaped under aligned 780s cap!"
+        );
+        // Codex R26 P1 #1: Stale running snapshot passed to `fail_if_stale_orphan` AFTER the worker
+        // already succeeded in SQLite MUST NOT overwrite the succeeded row — and MUST reload it!
+        {
+            let mut completed_wo = reloaded.clone();
+            completed_wo.status = "succeeded".into();
+            completed_wo.verify_passed = Some(true);
+            completed_wo.verified_patch_sha256 = Some("a".repeat(64));
+            completed_wo.finished_at = Some(Utc::now().to_rfc3339());
+            let orig_engine = reloaded.assigned_engine.clone();
+            let orig_started_at = reloaded.started_at.clone();
+            assert!(
+                db.update_work_order_if_owned(&completed_wo, &orig_engine, orig_started_at.as_deref())
+                    .unwrap(),
+                "active running work order must transition cleanly to succeeded"
+            );
+            let mut stale_snapshot = reloaded.clone();
+            stale_snapshot.status = "running".into();
+            stale_snapshot.started_at =
+                Some((Utc::now() - chrono::Duration::seconds(900)).to_rfc3339());
+            assert!(
+                !fail_if_stale_orphan(&db, &mut stale_snapshot),
+                "Codex R26 P1 #1: stale reaper MUST NOT reap an already-succeeded work order!"
+            );
+            assert_eq!(stale_snapshot.status, "succeeded");
+            assert_eq!(
+                db.get_work_order(&wo.id).unwrap().unwrap().status,
+                "succeeded",
+                "Codex R26 P1 #1: SQLite row must remain succeeded after stale reaper race!"
+            );
+            // Reverse race: worker trying to update an already-terminal row gets authoritative row back!
+            let mut late_progress = stale_snapshot.clone();
+            late_progress.status = "running".into();
+            let preserved = persist_work_order_if_owned(
+                &db,
+                &late_progress,
+                &orig_engine,
+                orig_started_at.as_deref(),
+            )
+                .unwrap()
+                .expect("terminal row must reject late active write and return authoritative row");
+            assert_eq!(preserved.status, "succeeded");
+        }
+        // Codex R27 P2 #4: Stale `queued` snapshot (>780s old) MUST NOT reap a job that has since
+        // transitioned to `running` with a fresh `started_at`!
+        {
+            let old_created = (Utc::now() - chrono::Duration::seconds(900)).to_rfc3339();
+            let mut q_wo = wo.clone();
+            q_wo.id = format!("wo_qrace_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            q_wo.status = "queued".into();
+            q_wo.created_at = old_created;
+            q_wo.started_at = None;
+            q_wo.finished_at = None;
+            db.insert_work_order(&q_wo).unwrap();
+            let mut stale_queued = q_wo.clone();
+            // Worker atomically claims the queued job with a unique nanosecond `started_at`!
+            let mut live_running = q_wo.clone();
+            live_running.status = "running".into();
+            live_running.started_at = Some(next_unique_started_at(None));
+            assert!(db.claim_queued_work_order_for_run(&live_running).unwrap());
+            assert!(
+                !db.claim_queued_work_order_for_run(&live_running).unwrap(),
+                "Codex R30 P1 #4: duplicate claim of already-running work order MUST fail!"
+            );
+            assert!(
+                !fail_if_stale_orphan(&db, &mut stale_queued),
+                "Codex R27 P2 #4: stale queued snapshot MUST NOT reap freshly running job!"
+            );
+            assert_eq!(stale_queued.status, "running");
+            assert_eq!(
+                db.get_work_order(&q_wo.id).unwrap().unwrap().status,
+                "running",
+                "Codex R27 P2 #4: SQLite row must remain running with fresh started_at!"
+            );
+        }
+        // Codex R28 P2 #6 + R29 P1 #4 + R30 P1 #4/#5: Live frontier escalation ownership,
+        // stale standalone worker fencing, and cross-process Apply (`applying`) serialization!
+        {
+            let mut esc_wo = wo.clone();
+            esc_wo.id = format!("wo_esc_live_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            esc_wo.assigned_engine = "codex".into();
+            esc_wo.status = "running".into();
+            esc_wo.started_at = Some(Utc::now().to_rfc3339());
+            esc_wo.finished_at = None;
+            db.insert_work_order(&esc_wo).unwrap();
+            assert!(
+                !fail_if_stale_orphan(&db, &mut esc_wo),
+                "Codex R28 P2 #6: live frontier escalation must never be reaped as an orphaned local job!"
+            );
+            assert_eq!(esc_wo.status, "running");
+            // Codex R29 P1 #4 + R31 P2 #7: Atomic escalation claim MUST reject active
+            // `running`/`queued`/`applying*`/`applied` rows AND stale terminal snapshots!
+            assert!(
+                !db.claim_work_order_for_escalation(
+                    &esc_wo,
+                    "running",
+                    "codex",
+                    esc_wo.started_at.as_deref(),
+                )
+                .unwrap(),
+                "Codex R29 P1 #4: escalation claim MUST reject active running work order!"
+            );
+            let mut failed_wo = esc_wo.clone();
+            failed_wo.id = format!("wo_esc_claim_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            failed_wo.status = "failed".into();
+            failed_wo.assigned_engine = "local".into();
+            let old_local_started_at = next_unique_started_at(None);
+            failed_wo.started_at = Some(old_local_started_at.clone());
+            db.insert_work_order(&failed_wo).unwrap();
+            let mut claim_req = failed_wo.clone();
+            claim_req.assigned_engine = "codex".into();
+            let esc_started_at = next_unique_started_at(Some(&old_local_started_at));
+            claim_req.started_at = Some(esc_started_at.clone());
+            assert!(
+                db.claim_work_order_for_escalation(
+                    &claim_req,
+                    "failed",
+                    "local",
+                    Some(&old_local_started_at),
+                )
+                .unwrap(),
+                "Codex R29 P1 #4: escalation claim must succeed atomically on failed work order!"
+            );
+            assert!(
+                !db.claim_work_order_for_escalation(
+                    &claim_req,
+                    "failed",
+                    "local",
+                    Some(&old_local_started_at),
+                )
+                .unwrap(),
+                "second concurrent escalation claim on now-running work order MUST fail!"
+            );
+            // Codex R31 P2 #7: Once Process B finishes and publishes `escalated`, delayed Process A
+            // with stale snapshot `(failed, local, T1)` MUST STILL be rejected!
+            let mut esc_done = claim_req.clone();
+            esc_done.status = "escalated".into();
+            esc_done.finished_at = Some(Utc::now().to_rfc3339());
+            assert!(db
+                .update_work_order_if_owned(&esc_done, "codex", Some(&esc_started_at))
+                .unwrap());
+            let mut stale_proc_a = failed_wo.clone();
+            stale_proc_a.assigned_engine = "claude".into();
+            stale_proc_a.started_at = Some(next_unique_started_at(Some(&esc_started_at)));
+            assert!(
+                !db.claim_work_order_for_escalation(
+                    &stale_proc_a,
+                    "failed",
+                    "local",
+                    Some(&old_local_started_at),
+                )
+                .unwrap(),
+                "Codex R31 P2 #7: delayed escalation with stale snapshot MUST NOT re-escalate already-escalated row!"
+            );
+            // Codex R30 P1 #4: Stale standalone local worker with old `(local, T1)` MUST NOT
+            // overwrite the reaped+escalated row!
+            let mut stale_local_write = failed_wo.clone();
+            stale_local_write.status = "succeeded".into();
+            stale_local_write.summary = Some("stale local overwrite".into());
+            let preserved = persist_work_order_if_owned(
+                &db,
+                &stale_local_write,
+                "local",
+                Some(&old_local_started_at),
+            )
+            .unwrap()
+            .expect("Codex R30 P1 #4: stale local worker MUST be fenced off escalated row!");
+            assert_eq!(preserved.assigned_engine, "codex");
+            assert_eq!(preserved.status, "escalated");
+            assert_eq!(preserved.started_at.as_deref(), Some(esc_started_at.as_str()));
+
+            // Codex R31 P1 #2: Active cross-process `WorkOrderExecutionLease` MUST block BOTH
+            // `reap_orphaned_work_orders()` AND `fail_if_stale_orphan()` AND duplicate lease acquire!
+            {
+                let lease_db = Db::open(&dir.join("lease_reap.db")).unwrap();
+                let mut leased_wo = plain.clone();
+                leased_wo.id = format!("wo_leased_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                leased_wo.status = "running".into();
+                leased_wo.started_at =
+                    Some((Utc::now() - chrono::Duration::seconds(900)).to_rfc3339());
+                lease_db.insert_work_order(&leased_wo).unwrap();
+                let live_lease = lease_db
+                    .try_acquire_work_order_lease(&leased_wo.id)
+                    .unwrap()
+                    .expect("first lease acquire must succeed");
+                assert!(
+                    lease_db
+                        .try_acquire_work_order_lease(&leased_wo.id)
+                        .unwrap()
+                        .is_none(),
+                    "Codex R31 P1 #2: duplicate lease acquire MUST fail while owner holds lease!"
+                );
+                assert!(
+                    !fail_if_stale_orphan(&lease_db, &mut leased_wo),
+                    "Codex R31 P1 #2: daemon polling MUST NOT reap a running worker holding its OS lease!"
+                );
+                assert_eq!(
+                    lease_db.reap_orphaned_work_orders().unwrap(),
+                    0,
+                    "Codex R31 P1 #2: startup reaper MUST NOT reap a live standalone worker holding its OS lease!"
+                );
+                assert_eq!(
+                    lease_db.get_work_order(&leased_wo.id).unwrap().unwrap().status,
+                    "running"
+                );
+                drop(live_lease);
+                assert!(
+                    fail_if_stale_orphan(&lease_db, &mut leased_wo),
+                    "once execution lease is released, stale orphan MUST be reaped cleanly"
+                );
+                assert_eq!(leased_wo.status, "failed");
+            }
+
+            // Codex R30 P1 #5 + R31 P1 #1 + P2 #8: Two-phase Apply (`applying_pre` -> `applying_post` -> `applied`),
+            // narrow backfill & quality_score CAS protection, and crash recovery!
+            let mut apply_wo = wo.clone();
+            apply_wo.id = format!("wo_apply_cas_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            apply_wo.status = "succeeded".into();
+            apply_wo.verify_passed = Some(true);
+            apply_wo.verified_patch_sha256 = Some("b".repeat(64));
+            let orig_apply_started = next_unique_started_at(None);
+            apply_wo.started_at = Some(orig_apply_started.clone());
+            db.insert_work_order(&apply_wo).unwrap();
+
+            assert!(
+                db.claim_work_order_for_apply(&apply_wo.id).unwrap(),
+                "Codex R30 P1 #5: first Apply claim on verified succeeded row must succeed (applying_pre)"
+            );
+            assert_eq!(
+                db.get_work_order(&apply_wo.id).unwrap().unwrap().status,
+                "applying_pre"
+            );
+            // Codex R31 P1 #1 + R32 P2 #8: Stale backfill & rework quality_score CAS MUST NOT overwrite `applying_pre`!
+            assert!(
+                !db.update_work_order_backfill_metrics(
+                    &apply_wo,
+                    "succeeded",
+                    &apply_wo.assigned_engine,
+                    Some(&orig_apply_started),
+                    apply_wo.quality_score,
+                )
+                .unwrap(),
+                "Codex R31 P1 #1: stale historical backfill MUST NOT overwrite applying_pre row!"
+            );
+            // Codex R32 P2 #8: Concurrent rework penalty reducing `quality_score` blocks stale backfill CAS!
+            {
+                let mut rw_wo = apply_wo.clone();
+                rw_wo.id = format!("wo_rework_bf_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                rw_wo.status = "succeeded".into();
+                rw_wo.task_category = "other".into();
+                rw_wo.quality_score = 95;
+                db.insert_work_order(&rw_wo).unwrap();
+                assert!(db
+                    .update_work_order_quality_score_if_unchanged(
+                        &rw_wo.id,
+                        55,
+                        "succeeded",
+                        &rw_wo.assigned_engine,
+                        rw_wo.started_at.as_deref(),
+                    )
+                    .unwrap());
+                assert!(
+                    !db.update_work_order_backfill_metrics(
+                        &rw_wo,
+                        "succeeded",
+                        &rw_wo.assigned_engine,
+                        rw_wo.started_at.as_deref(),
+                        95,
+                    )
+                    .unwrap(),
+                    "Codex R32 P2 #8: backfill with stale quality_score=95 MUST NOT overwrite rework penalty=55!"
+                );
+                // Sequential backfill repairing category="other" MUST preserve quality_score=55!
+                let _ = backfill_historical_work_orders(&db, "local-test").unwrap();
+                assert_eq!(
+                    db.get_work_order(&rw_wo.id).unwrap().unwrap().quality_score,
+                    55,
+                    "Codex R32 P2 #8: sequential category backfill MUST preserve rework quality_score=55!"
+                );
+            }
+            // Codex R32 P2 #5: Freshly created `queued` row (<15s old) MUST NOT be reaped on startup!
+            {
+                let q_db = Db::open(&dir.join("fresh_queued.db")).unwrap();
+                let mut fresh_q = plain.clone();
+                fresh_q.id = format!("wo_fresh_q_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                fresh_q.status = "queued".into();
+                fresh_q.created_at = Utc::now().to_rfc3339();
+                fresh_q.started_at = None;
+                q_db.insert_work_order(&fresh_q).unwrap();
+                assert_eq!(
+                    q_db.reap_orphaned_work_orders().unwrap(),
+                    0,
+                    "Codex R32 P2 #5: freshly enqueued work order (<15s) MUST NOT be reaped by daemon startup!"
+                );
+            }
+            // Codex R32 P2 #7: Cancelled escalation/peer future (ActiveRunAbortGuard drop) + abandoned
+            // non-local running row (>15s, no lease) both recover cleanly to `failed`!
+            {
+                let mut canc_wo = esc_wo.clone();
+                canc_wo.id = format!("wo_canc_esc_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let canc_ts = next_unique_started_at(None);
+                canc_wo.assigned_engine = "codex".into();
+                canc_wo.status = "running".into();
+                canc_wo.started_at = Some(canc_ts.clone());
+                db.insert_work_order(&canc_wo).unwrap();
+                {
+                    let _g = ActiveRunAbortGuard {
+                        db: &db,
+                        wo_id: canc_wo.id.clone(),
+                        engine: "codex".into(),
+                        started_at: canc_ts.clone(),
+                        reason: "cancelled in test",
+                        disarmed: false,
+                    };
+                }
+                assert_eq!(
+                    db.get_work_order(&canc_wo.id).unwrap().unwrap().status,
+                    "failed",
+                    "Codex R32 P2 #7: dropping ActiveRunAbortGuard on cancellation MUST fail running escalation!"
+                );
+                let mut old_peer = esc_wo.clone();
+                old_peer.id = format!("wo_abandoned_peer_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                old_peer.assigned_engine = "codex".into();
+                old_peer.status = "running".into();
+                old_peer.started_at =
+                    Some((Utc::now() - chrono::Duration::seconds(30)).to_rfc3339());
+                db.insert_work_order(&old_peer).unwrap();
+                assert!(
+                    fail_if_stale_orphan(&db, &mut old_peer),
+                    "Codex R32 P2 #7: abandoned unleased peer escalation (>15s) must recover via fail_if_stale_orphan!"
+                );
+                assert_eq!(old_peer.status, "failed");
+                // Codex R33 P2 #6: Abandoned unleased `queued` peer order (>15s) MUST ALSO recover!
+                let mut old_queued_peer = esc_wo.clone();
+                old_queued_peer.id =
+                    format!("wo_abandoned_qpeer_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                old_queued_peer.assigned_engine = "codex".into();
+                old_queued_peer.status = "queued".into();
+                old_queued_peer.created_at =
+                    (Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+                old_queued_peer.started_at = None;
+                db.insert_work_order(&old_queued_peer).unwrap();
+                assert!(
+                    fail_if_stale_orphan(&db, &mut old_queued_peer),
+                    "Codex R33 P2 #6: abandoned unleased queued peer work order (>15s) must recover via fail_if_stale_orphan!"
+                );
+                assert_eq!(old_queued_peer.status, "failed");
+            }
+            // Codex R33 P1 #4: Checkout-level Apply lock at explicit path is independent of `db_path`!
+            {
+                let shared_checkout_lock = dir.join("shared_git_dir_equinox_apply.lock");
+                let l1 = crate::db::WorkOrderExecutionLease::try_acquire_at_path(
+                    shared_checkout_lock.clone(),
+                )
+                .unwrap()
+                .expect("first checkout apply lease must succeed");
+                assert!(
+                    crate::db::WorkOrderExecutionLease::try_acquire_at_path(shared_checkout_lock)
+                        .unwrap()
+                        .is_none(),
+                    "Codex R33 P1 #4: second concurrent checkout apply lease on same path MUST fail regardless of DB!"
+                );
+                drop(l1);
+            }
+            // Codex R33 P2 #8: Transactional rework claim charges penalty ONCE across concurrent callers!
+            {
+                let mut dbl_wo = apply_wo.clone();
+                dbl_wo.id = format!("wo_dbl_rework_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                dbl_wo.status = "succeeded".into();
+                dbl_wo.quality_score = 90;
+                db.insert_work_order(&dbl_wo).unwrap();
+                let trj = crate::db::AdaptiveTrajectoryRow {
+                    id: format!("trj_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    work_order_id: dbl_wo.id.clone(),
+                    provider: "claude".into(),
+                    local_model: "local-test".into(),
+                    level: 1,
+                    task_category: "tests".into(),
+                    repo_path: dbl_wo.repo_path.clone(),
+                    files: vec!["src/a.rs".into()],
+                    files_count: 1,
+                    spec_chars: 120,
+                    duration_ms: 1000,
+                    quality_score: 90,
+                    verify_passed: Some(true),
+                    applied: true,
+                    first_pass_ok: true,
+                    rework_detected: false,
+                    rework_reason: None,
+                    gross_saved_usd: 0.1,
+                    spec_review_cost_usd: 0.01,
+                    rework_cost_usd: 0.0,
+                    energy_cost_usd: 0.001,
+                    net_roi_usd: 0.089,
+                    system_load_level: "calm".into(),
+                    gpu_util_pct: None,
+                    ram_used_pct: 40,
+                    cpu_load_pct: 10,
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                db.upsert_adaptive_trajectory(&trj).unwrap();
+                let mut penalized = trj.clone();
+                penalized.rework_detected = true;
+                penalized.first_pass_ok = false;
+                penalized.rework_cost_usd = 0.02;
+                penalized.net_roi_usd = 0.069;
+                penalized.rework_reason = Some("rework test".into());
+                assert!(
+                    db.claim_first_rework_and_penalize_work_order(&penalized)
+                        .unwrap(),
+                    "first rework claim must succeed"
+                );
+                assert!(
+                    !db.claim_first_rework_and_penalize_work_order(&penalized)
+                        .unwrap(),
+                    "Codex R33 P2 #8: second concurrent rework claim MUST be rejected!"
+                );
+                assert_eq!(
+                    db.get_work_order(&dbl_wo.id).unwrap().unwrap().quality_score,
+                    55,
+                    "Codex R33 P2 #8: rework penalty must be charged ONCE (90 -> 55, NEVER 55 -> 27)!"
+                );
+            }
+            assert!(
+                !db.update_work_order_quality_score_if_unchanged(
+                    &apply_wo.id,
+                    40,
+                    "succeeded",
+                    &apply_wo.assigned_engine,
+                    Some(&orig_apply_started),
+                )
+                .unwrap(),
+                "Codex R31 P1 #1: stale rework score penalty MUST NOT overwrite applying_pre row!"
+            );
+            assert!(
+                !db.claim_work_order_for_apply(&apply_wo.id).unwrap(),
+                "Codex R30 P1 #5: concurrent second Apply claim MUST fail while applying_pre!"
+            );
+            let mut esc_during_apply = apply_wo.clone();
+            esc_during_apply.assigned_engine = "codex".into();
+            esc_during_apply.started_at = Some(next_unique_started_at(Some(&orig_apply_started)));
+            assert!(
+                !db.claim_work_order_for_escalation(
+                    &esc_during_apply,
+                    "succeeded",
+                    &apply_wo.assigned_engine,
+                    Some(&orig_apply_started),
+                )
+                .unwrap(),
+                "Codex R30 P1 #5: Escalation claim MUST reject row in `applying_pre` state!"
+            );
+            let mut esc_preflight_fail = apply_wo.clone();
+            esc_preflight_fail.status = "failed".into();
+            esc_preflight_fail.verify_passed = Some(false);
+            esc_preflight_fail.verified_patch_sha256 = None;
+            assert!(
+                !db.reap_work_order_if_unchanged(
+                    &esc_preflight_fail,
+                    "succeeded",
+                    Some(&orig_apply_started),
+                )
+                .unwrap(),
+                "Codex R30 P1 #5: Escalation preflight failure CAS MUST NOT overwrite `applying_pre` row!"
+            );
+            // Codex R31 P2 #8: Abandoned `applying_pre` (no live lease) recovers cleanly to `succeeded`!
+            {
+                let lease = db.try_acquire_work_order_lease(&apply_wo.id).unwrap().unwrap();
+                assert_eq!(
+                    db.reconcile_abandoned_apply_under_lease(&apply_wo.id, &lease)
+                        .unwrap(),
+                    Some("succeeded")
+                );
+            }
+            assert_eq!(
+                db.get_work_order(&apply_wo.id).unwrap().unwrap().status,
+                "succeeded"
+            );
+            // Abandoned `applying_post` (crash during/after git apply) reconciles explicitly to `failed`!
+            assert!(db.claim_work_order_for_apply(&apply_wo.id).unwrap());
+            assert!(db.mark_work_order_applying_post(&apply_wo.id).unwrap());
+            {
+                let lease = db.try_acquire_work_order_lease(&apply_wo.id).unwrap().unwrap();
+                assert_eq!(
+                    db.reconcile_abandoned_apply_under_lease(&apply_wo.id, &lease)
+                        .unwrap(),
+                    Some("failed")
+                );
+            }
+            let post_crash = db.get_work_order(&apply_wo.id).unwrap().unwrap();
+            assert_eq!(post_crash.status, "failed");
+            assert!(post_crash.verified_patch_sha256.is_none());
+
+            // Happy-path two-phase Apply finalization (`succeeded -> applying_pre -> applying_post -> applied`)
+            let mut apply_ok = apply_wo.clone();
+            apply_ok.id = format!("wo_apply_ok_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            db.insert_work_order(&apply_ok).unwrap();
+            assert!(db.claim_work_order_for_apply(&apply_ok.id).unwrap());
+            assert!(db.mark_work_order_applying_post(&apply_ok.id).unwrap());
+            let mut finalized = apply_ok.clone();
+            finalized.worktree_path = None;
+            finalized.status = "applied".into();
+            assert!(db.finalize_applied_work_order(&finalized).unwrap());
+            assert_eq!(
+                db.get_work_order(&apply_ok.id).unwrap().unwrap().status,
+                "applied"
+            );
+        }
+
+        // Codex R15/R16 P2: Queued job tracked in the queue MUST NOT be reaped at 260s — even
+        // during the exact slot-handoff window after a Magnitude runner drops its guard and
+        // `running_ids` momentarily empties before the waiter acquires its slot!
+        let mut queued_behind = plain.clone();
+        queued_behind.id = format!("wo_qb_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        queued_behind.status = "queued".into();
+        queued_behind.started_at = None;
+        db.insert_work_order(&queued_behind).unwrap();
+        {
+            let mut g = queue_state().inner.lock().unwrap();
+            g.queued_ids.push_back(queued_behind.id.clone());
+        }
+        let mut qb_reloaded = db.get_work_order(&queued_behind.id).unwrap().unwrap();
+        let qb_reaped = fail_if_stale_orphan(&db, &mut qb_reloaded);
+        assert!(
+            !qb_reaped,
+            "Codex R15 P2: queued job waiting behind an active runner must NOT be reaped at 260s!"
+        );
+        // Simulate exact slot-handoff window: temporarily remove our test runners from `running_ids`
+        // while `queued_behind` is still in `queued_ids` with `status == "queued"`!
+        {
+            let mut g = queue_state().inner.lock().unwrap();
+            g.running_ids.retain(|id| id != &wo.id && id != &plain.id);
+        }
+        let mut qb_handoff = db.get_work_order(&queued_behind.id).unwrap().unwrap();
+        let qb_handoff_reaped = fail_if_stale_orphan(&db, &mut qb_handoff);
+        {
+            let mut g = queue_state().inner.lock().unwrap();
+            g.queued_ids.retain(|id| id != &queued_behind.id);
+            g.running_ids.push(wo.id.clone());
+            g.running_ids.push(plain.id.clone());
+        }
+        assert!(
+            !qb_handoff_reaped,
+            "Codex R16 P2: tracked queued job MUST NOT be reaped during slot handoff when running_ids empties!"
+        );
+
+        // Plain Ollama run without fallback step at 400s IS reaped cleanly at >260s
+        let mut plain_reloaded = db.get_work_order(&plain.id).unwrap().unwrap();
+        assert!(
+            fail_if_stale_orphan(&db, &mut plain_reloaded),
+            "plain 400s-old Ollama run without fallback step should be reaped cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_auto_syntax_verify_gdscript_and_read_file_16kb_cap() {
+        let dir = std::env::temp_dir().join(format!("eq_gd_syn_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.gd"), "extends RefCounted\nfunc ok() -> int:\n\treturn 42\n").unwrap();
+        std::fs::write(dir.join("bad.gd"), "extends RefCounted\nfunc broken( -> int:\n\treturn\n").unwrap();
+
+        // Without project.godot, auto-verify fails open to None
+        let mut s_ok = HashSet::new();
+        s_ok.insert("ok.gd".to_string());
+        assert!(run_auto_syntax_verify(&dir, &s_ok).is_none());
+
+        // Codex R15/R16 P2: Verify Godot project `config_version` -> required major mapping, CLI
+        // major parser, AND immediate cache invalidation when the executable at the same path is
+        // replaced in-place without restarting Equinox!
+        assert_eq!(parse_godot_project_required_major("config_version=5\n"), Some(4));
+        assert_eq!(parse_godot_project_required_major("config_version = 4\n"), Some(3));
+        assert_eq!(parse_godot_cli_major("4.8.stable.official.abc123\n"), Some(4));
+        assert_eq!(parse_godot_cli_major("3.5.3.stable.official.def456\n"), Some(3));
+        {
+            #[cfg(windows)]
+            let fake_bin = dir.join("fake_godot.cmd");
+            #[cfg(not(windows))]
+            let fake_bin = dir.join("fake_godot.sh");
+            #[cfg(windows)]
+            let (v4_script, v3_script) = (
+                "@echo off\r\necho 4.8.stable.official.abc\r\n",
+                "@echo off\r\necho 3.6.stable.official.xyz\r\n",
+            );
+            #[cfg(not(windows))]
+            let (v4_script, v3_script) = (
+                "#!/bin/sh\necho 4.8.stable.official.abc\n",
+                "#!/bin/sh\necho 3.6.stable.official.xyz\n",
+            );
+            std::fs::write(&fake_bin, v4_script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let dl = Instant::now() + Duration::from_secs(10);
+            assert_eq!(
+                godot_binary_major_version(&fake_bin, dl, None, None),
+                Some(4),
+                "initial Godot 4 binary should report major 4"
+            );
+            // Overwrite the EXACT SAME path in-place with Godot 3 (same length!)
+            std::fs::write(&fake_bin, v3_script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert_eq!(
+                godot_binary_major_version(&fake_bin, Instant::now() + Duration::from_secs(10), None, None),
+                Some(3),
+                "Codex R16 P2: replacing executable at same path MUST invalidate cached major immediately!"
+            );
+        }
+
+        // With project.godot + Godot installed, valid .gd passes and broken .gd fails with zero side-effect files
+        std::fs::write(dir.join("project.godot"), "config_version=5\n").unwrap();
+        if resolve_godot_executable().is_some() {
+            let res_ok = run_auto_syntax_verify(&dir, &s_ok);
+            assert!(matches!(res_ok, Some((true, _))), "valid .gd should auto-verify: {res_ok:?}");
+            let mut s_bad = HashSet::new();
+            s_bad.insert("bad.gd".to_string());
+            let res_bad = run_auto_syntax_verify(&dir, &s_bad);
+            assert!(matches!(res_bad, Some((false, _))), "broken .gd should fail auto-verify: {res_bad:?}");
+            assert!(!dir.join("ok.gd.uid").exists(), "--check-only must not mutate worktree with .uid sidecars");
+        }
+
+        // Verify read_file caps huge files cleanly at ~16KB
+        let big_line = "x".repeat(200);
+        let big_content: String = (0..200).map(|_| big_line.as_str()).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("big.json"), &big_content).unwrap();
+        let (ok, read_out) = execute_worker_tool(
+            &dir,
+            &dir,
+            "read_file",
+            &json!({"path": "big.json", "start_line": 1, "end_line": 200}),
+            None,
+        );
+        assert!(ok);
+        assert!(read_out.len() <= 17_000, "read_file output must be capped around 16KB, got {}", read_out.len());
+        assert!(read_out.contains("output capped at 16KB"));
+
+        // Verify oversized single line (UTF-8 multi-byte safe) and inverted line range never panic or bypass cap
+        let huge_single = "é".repeat(15_000); // 30KB single line of 2-byte UTF-8 chars
+        std::fs::write(dir.join("single.txt"), &huge_single).unwrap();
+        let (ok_s, single_out) = execute_worker_tool(
+            &dir,
+            &dir,
+            "read_file",
+            &json!({"path": "single.txt", "start_line": 1, "end_line": 10}),
+            None,
+        );
+        assert!(ok_s);
+        assert!(single_out.len() <= 17_000, "single huge line must still obey 16KB cap: {}", single_out.len());
+        let (ok_inv, inv_out) = execute_worker_tool(
+            &dir,
+            &dir,
+            "read_file",
+            &json!({"path": "single.txt", "start_line": 5, "end_line": 2}),
+            None,
+        );
+        assert!(ok_inv);
+        assert!(inv_out.contains("empty range") || inv_out.contains("beyond EOF"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_r16_gitignore_parity_omitted_touched_files_and_file_dir_replacements() {
+        // Security boundary check: exact `.gitignore` outside dot-dirs is allowed; dot-dir
+        // `.gitignore` and non-`.gitignore` dotfiles remain strictly blocked!
+        assert!(is_safe_baseline_text_rel_path(".gitignore"));
+        assert!(is_safe_baseline_text_rel_path("generated/.gitignore"));
+        assert!(is_allowed_auto_untracked_baseline_path(".gitignore"));
+        assert!(!is_safe_baseline_text_rel_path(".vscode/.gitignore"));
+        assert!(!is_safe_baseline_text_rel_path(".git/.gitignore"));
+        assert!(!is_safe_baseline_text_rel_path(".gitignore.bak"));
+        assert!(!is_safe_baseline_text_rel_path("node_modules/.gitignore"));
+
+        let base = std::env::temp_dir().join(format!("eq_r16_{}", Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("generated")).unwrap();
+        std::fs::create_dir_all(repo.join("dirmod.js")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "r16 git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "EquinoxTest"]);
+        git(&["config", "user.email", "test@local"]);
+        // HEAD ignores `generated/*.js` AND `still_ignored/` AND tracks `widget.js`, `data.bin`, `dirmod.js/index.js`
+        std::fs::write(repo.join(".gitignore"), "generated/*.js\nstill_ignored/\n").unwrap();
+        std::fs::write(repo.join("widget.js"), "export const old = 1;\n").unwrap();
+        std::fs::write(repo.join("data.bin"), b"BIN").unwrap();
+        std::fs::write(repo.join("dirmod.js").join("index.js"), "export const d = 1;\n").unwrap();
+        git(&["add", ".gitignore", "widget.js", "data.bin", "dirmod.js/index.js"]);
+        git(&["commit", "-m", "init"]);
+
+        // Live checkout:
+        // 1) Removes `generated/*.js` from `.gitignore` using Windows CRLF (`\r\n`, Codex R17 P1!)
+        //    keeping `still_ignored/`, `*.obj`, `*.tsbuildinfo`, `/app`, `tools/build`, `target/`,
+        //    `reports/`, and `web/dist/` (Codex R21-R24!),
+        //    and adds CRLF `generated/a.js` + CRLF secret file `generated/secret.js` (still blocked!).
+        std::fs::write(
+            repo.join(".gitignore"),
+            "still_ignored/\r\n*.obj\r\n*.tsbuildinfo\r\n/app\r\ntools/build\r\ntarget/\r\nreports/\r\nweb/dist/\r\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("generated").join("a.js"), "export const a = 1;\r\n").unwrap();
+        let fake_stripe_line = concat!("export const k = \"sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUv\";\r\n");
+        std::fs::write(
+            repo.join("generated").join("secret.js"),
+            fake_stripe_line,
+        )
+        .unwrap();
+        assert!(!contains_probable_baseline_secret("export const a = 1;\r\n"));
+        assert!(contains_probable_baseline_secret(fake_stripe_line));
+        // 2) Replaces tracked file `widget.js` with directory `widget.js/index.js` AND non-allowlisted `data.bin` with `data.bin/mod.js`
+        std::fs::remove_file(repo.join("widget.js")).unwrap();
+        std::fs::create_dir_all(repo.join("widget.js")).unwrap();
+        std::fs::write(repo.join("widget.js").join("index.js"), "export const w = 2;\r\n").unwrap();
+        std::fs::remove_file(repo.join("data.bin")).unwrap();
+        std::fs::create_dir_all(repo.join("data.bin")).unwrap();
+        std::fs::write(repo.join("data.bin").join("mod.js"), "export const m = 3;\n").unwrap();
+        // 3) Replaces tracked directory `dirmod.js/index.js` with regular file `dirmod.js`
+        std::fs::remove_dir_all(repo.join("dirmod.js")).unwrap();
+        std::fs::write(repo.join("dirmod.js"), "export const d = 4;\n").unwrap();
+
+        let wo_id = format!("wo_r16_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let (wt, branch) = create_git_worktree(&repo, &wo_id).unwrap();
+        overlay_dirty_workspace_baseline_into_worktree(&repo, &repo, &wt, &wt, &[])
+            .expect("Codex R16/R17: CRLF .gitignore + file<->dir replacements MUST sync cleanly!");
+        assert!(capture_full_worktree_diff_bytes(&wt).unwrap().is_empty());
+        assert!(wt.join("generated").join("a.js").is_file(), "Codex R17 P1: CRLF file MUST sync into baseline!");
+        assert!(!wt.join("generated").join("secret.js").exists(), "SECURITY: CRLF file with secret MUST still be blocked!");
+        assert!(wt.join("widget.js").join("index.js").is_file());
+        assert!(wt.join("data.bin").join("mod.js").is_file());
+        assert!(wt.join("dirmod.js").is_file());
+
+        // Codex R16/R17 P1+P2: Worker modifies `generated/a.js` to import newly created `generated/b.js`
+        // -> live CRLF `.gitignore` synced into baseline ensures `generated/b.js` IS captured in diff,
+        // AND equivalent relative paths (`generated/./a.js`, `generated//x/../b.js`) MUST NOT false-fail!
+        std::fs::write(
+            wt.join("generated").join("a.js"),
+            "import { b } from './b.js';\nexport const a = b;\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join("generated").join("b.js"), "export const b = 42;\n").unwrap();
+        let diff_ok = capture_full_worktree_diff_bytes(&wt).unwrap();
+        let diff_ok_str = String::from_utf8_lossy(&diff_ok);
+        assert!(diff_ok_str.contains("generated/a.js"));
+        assert!(
+            diff_ok_str.contains("generated/b.js"),
+            "Codex R16 P1: newly created un-ignored file generated/b.js MUST appear in certified diff: {diff_ok_str}"
+        );
+        let mut touched_ok = HashSet::new();
+        touched_ok.insert("generated/./a.js".to_string());
+        touched_ok.insert("generated//sub/../b.js".to_string());
+        // Include an unmodified tracked file (`dirmod.js`) to confirm no-op reverts do NOT false-positive!
+        touched_ok.insert("./dirmod.js".to_string());
+        let omitted_ok = worktree_omitted_touched_files(&wt, &wt, &touched_ok, &diff_ok).unwrap();
+        assert!(
+            omitted_ok.is_empty(),
+            "Codex R17 P2: equivalent relative paths + clean tracked file must report zero omitted files: {omitted_ok:?}"
+        );
+
+        // Codex R16/R17/R18/R19/R20/R23/R24 P1+P2:
+        // - Pre-existing ignored dir (`still_ignored/pre_cache.bin`) MUST NOT conceal newly created files
+        // - Modifying a pre-existing ignored file (`still_ignored/pre_existing.js`) MUST be caught by digest!
+        // - Deeply nested dirs/files (`still_ignored/a/b/.../Deep.java`), non-hydrated `target/peer-input.txt`,
+        //   AND empty ignored dirs (`reports/`, `still_ignored/empty_dir/`) MUST all be removed cleanly!
+        // - Synthetic `web/dist/index.html` placeholder overwritten by Vite goes into `restore_placeholders`
+        //   (NOT `modified_preexisting`!) and is restored cleanly to `WORKTREE_WEB_DIST_PLACEHOLDER`!
+        // - On Unix, non-UTF-8 ignored filename (`b"helper-\xff"`) MUST be isolated cleanly via raw `PathBuf`!
+        std::fs::create_dir_all(wt.join("still_ignored")).unwrap();
+        std::fs::write(wt.join("still_ignored").join("pre_cache.bin"), b"PRE").unwrap();
+        std::fs::write(wt.join("still_ignored").join("pre_existing.js"), "export const v = 1;\n").unwrap();
+        // Hydrate synthetic `web/dist/index.html` placeholder just like `hydrate_worktree_deps`!
+        std::fs::create_dir_all(wt.join("web").join("dist")).unwrap();
+        std::fs::write(wt.join("web").join("dist").join("index.html"), WORKTREE_WEB_DIST_PLACEHOLDER).unwrap();
+        record_hydrated_worktree_files(
+            &wt,
+            &[(
+                "web/dist/index.html".to_string(),
+                sha256_bytes(WORKTREE_WEB_DIST_PLACEHOLDER),
+            )],
+        );
+        let pre_ignored = snapshot_worktree_ignored_entries(&wt).unwrap();
+        // Peer modifies pre-existing ignored file, overwrites synthetic `web/dist/index.html` (Vite build),
+        // creates auth.js + hidden.js + depth-10 Deep.java + non-hydrated `target/peer-input.txt` +
+        // empty ignored dirs `reports/` and `still_ignored/empty_dir/`!
+        std::fs::write(wt.join("still_ignored").join("pre_existing.js"), "export const v = 2;\n").unwrap();
+        std::fs::write(
+            wt.join("web").join("dist").join("index.html"),
+            "<!doctype html><html><body>vite bundle</body></html>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(wt.join("web").join("dist").join("assets")).unwrap();
+        std::fs::write(
+            wt.join("web").join("dist").join("assets").join("app.js"),
+            "console.log('vite');\n",
+        )
+        .unwrap();
+        std::fs::write(wt.join("still_ignored").join("hidden.js"), "export const h = 1;\n").unwrap();
+        std::fs::write(wt.join("still_ignored").join("auth.js"), "export const auth = true;\n").unwrap();
+        let deep_dir = wt.join("still_ignored").join("a").join("b").join("c").join("d").join("e").join("f").join("g").join("h");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        std::fs::write(deep_dir.join("Deep.java"), "class Deep {}\n").unwrap();
+        std::fs::create_dir_all(wt.join("still_ignored").join("empty_dir")).unwrap();
+        std::fs::create_dir_all(wt.join("reports")).unwrap();
+        std::fs::create_dir_all(wt.join("target")).unwrap();
+        std::fs::write(wt.join("target").join("peer-input.txt"), "secret peer fixture\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8_name = OsStr::from_bytes(b"helper-\xff");
+            std::fs::write(wt.join("still_ignored").join(non_utf8_name), "export const x = 1;\n").unwrap();
+        }
+        std::fs::create_dir_all(wt.join(".pytest_cache")).unwrap();
+        std::fs::write(wt.join(".pytest_cache").join("cache.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(wt.join("assets")).unwrap();
+        std::fs::write(wt.join("assets").join("ship.obj"), "v 0 0 0\n").unwrap();
+        std::fs::write(wt.join("app"), b"ELF_FAKE_BIN").unwrap();
+        // Codex R21/R23/R24 P1+P2: Regular ignored files (`tools/build`, `assets/ship.obj`, `/app`,
+        // `web/tsconfig.tsbuildinfo`, `target/peer-input.txt`, empty `reports/`) are ALL cleanly
+        // isolated/removed before running `effective_peer_verify_cmd` with ZERO hardcoded dir/ext bypasses!
+        std::fs::create_dir_all(wt.join("tools")).unwrap();
+        std::fs::write(wt.join("tools").join("build"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::create_dir_all(wt.join("web")).unwrap();
+        std::fs::write(wt.join("web").join("tsconfig.tsbuildinfo"), "{}\n").unwrap();
+        let diff_partial = capture_full_worktree_diff_bytes(&wt).unwrap();
+        let mut touched_partial = touched_ok.clone();
+        touched_partial.insert("still_ignored/hidden.js".to_string());
+        let omitted_bad = worktree_omitted_touched_files(&wt, &wt, &touched_partial, &diff_partial).unwrap();
+        assert!(
+            omitted_bad.iter().any(|p| p == "still_ignored/hidden.js"),
+            "Codex R16 P1: silently omitted ignored file MUST be caught by completeness guard: {omitted_bad:?}"
+        );
+        let peer_hints = normalize_peer_worktree_hint_paths(
+            &repo,
+            &repo,
+            &wt,
+            &wt,
+            &[
+                "generated/a.js".to_string(),
+                "./still_ignored/./hidden.js".to_string(),
+            ],
+        );
+        let peer_omitted = worktree_omitted_touched_files(&wt, &wt, &peer_hints, &diff_partial).unwrap();
+        assert!(
+            peer_omitted.iter().any(|p| p == "still_ignored/hidden.js"),
+            "Codex R17 P1: peer worktree completeness guard MUST catch ignored hinted files: {peer_omitted:?}"
+        );
+        let (mod_pre, restore_ph, removals) = partition_peer_ignored_changes(&wt, &pre_ignored).unwrap();
+        let removal_labels: Vec<String> = removals.iter().map(|r| r.display_lossy().replace('\\', "/")).collect();
+        assert!(
+            mod_pre.iter().any(|p| p.replace('\\', "/") == "still_ignored/pre_existing.js")
+                && !mod_pre.iter().any(|p| p.replace('\\', "/") == "still_ignored/pre_cache.bin")
+                && !mod_pre.iter().any(|p| p.replace('\\', "/") == "web/dist/index.html"),
+            "Codex R20/R24 P1+P2: modified pre-existing ignored file MUST be flagged, while unmodified & synthetic web/dist/index.html placeholder must not: {mod_pre:?}"
+        );
+        assert!(
+            restore_ph
+                .iter()
+                .any(|p| ignored_entry_map_key(p) == ignored_entry_map_key(Path::new("web/dist/index.html"))),
+            "Codex R24 P2: overwritten synthetic web/dist/index.html placeholder MUST be queued for clean restore: {restore_ph:?}"
+        );
+        assert!(
+            removal_labels.iter().any(|p| p == "still_ignored/hidden.js")
+                && removal_labels.iter().any(|p| p == "still_ignored/auth.js")
+                && removal_labels.iter().any(|p| p == "still_ignored/a")
+                && removal_labels.iter().any(|p| p == "still_ignored/empty_dir")
+                && removal_labels.iter().any(|p| p == "target")
+                && removal_labels.iter().any(|p| p == "reports")
+                && removal_labels.iter().any(|p| p == "tools/build")
+                && removal_labels.iter().any(|p| p == "assets/ship.obj")
+                && removal_labels.iter().any(|p| p == "app")
+                && removal_labels.iter().any(|p| p == "web/tsconfig.tsbuildinfo")
+                && removal_labels.iter().any(|p| p == "web/dist/assets"),
+            "Codex R23/R24 P1+P2: ALL newly created non-hydrated ignored files & dirs (including target/, empty reports/, still_ignored/a/, .obj, /app, tools/build) MUST be queued for pre-verify isolation: {removal_labels:?}"
+        );
+        // Isolate newly created ignored peer entries + restore synthetic placeholder BEFORE verify!
+        isolate_peer_ignored_changes_before_verify(
+            &wt,
+            &pre_ignored,
+            &restore_ph,
+            &removals,
+        )
+        .unwrap();
+        assert!(!wt.join("target").exists(), "Codex R24 P1: non-hydrated target/ MUST be isolated!");
+        assert!(!wt.join("reports").exists(), "Codex R24 P2: empty ignored reports/ MUST be isolated!");
+        assert!(!wt.join("still_ignored").join("empty_dir").exists(), "Codex R24 P2: empty ignored subdir MUST be isolated!");
+        assert!(!wt.join("still_ignored").join("a").exists(), "deep newly created ignored subdir MUST be isolated!");
+        assert!(!wt.join("assets").join("ship.obj").exists());
+        assert!(!wt.join("app").exists());
+        assert!(!wt.join("tools").join("build").exists());
+        assert!(!wt.join("web").join("tsconfig.tsbuildinfo").exists());
+        assert!(!wt.join("web").join("dist").join("assets").exists());
+        assert_eq!(
+            std::fs::read(wt.join("web").join("dist").join("index.html")).unwrap(),
+            WORKTREE_WEB_DIST_PLACEHOLDER,
+            "Codex R24 P2: synthetic web/dist/index.html placeholder MUST be restored cleanly!"
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8_name = OsStr::from_bytes(b"helper-\xff");
+            assert!(
+                !wt.join("still_ignored").join(non_utf8_name).exists(),
+                "Codex R24 P1: non-UTF-8 ignored file MUST be isolated cleanly via raw PathBuf!"
+            );
+        }
+        assert!(wt.join("generated").join("a.js").is_file(), "tracked files must remain untouched!");
+        assert!(wt.join("still_ignored").join("pre_cache.bin").is_file(), "pre-existing unmodified ignored files must remain!");
+
+        // Codex R25 P1 #1/#2 + P2 #3/#4/#5/#6 comprehensive regression coverage:
+        {
+            // Set up pre-existing:
+            // - empty ignored `reports/` (R25 P2 #3: must survive parent pruning!)
+            // - file-level ignored `cache/*.bin` with `cache/original.bin` (R25 P1 #2: switching `.gitignore` to `cache/` must NOT delete `original.bin`!)
+            // - pre-existing ignored `still_ignored/to_delete.js` (R25 P1 #1: deletion MUST fail closed!)
+            // - pre-existing ignored `still_ignored/chmod_script.sh` (R25 P2 #5: Unix exec bit change MUST fail closed!)
+            // - synthetic `web/dist/index.html` deleted via `rm -rf web/dist` (R25 P1 #1: MUST be restored cleanly!)
+            let orig_gi = std::fs::read_to_string(wt.join(".gitignore")).unwrap();
+            std::fs::write(wt.join(".gitignore"), format!("{orig_gi}cache/*.bin\r\n")).unwrap();
+            std::fs::create_dir_all(wt.join("reports")).unwrap();
+            std::fs::create_dir_all(wt.join("cache")).unwrap();
+            std::fs::write(wt.join("cache").join("original.bin"), b"KEEP_ME").unwrap();
+            std::fs::write(wt.join("still_ignored").join("to_delete.js"), "export const gone = 1;\n").unwrap();
+            std::fs::write(wt.join("still_ignored").join("chmod_script.sh"), "#!/bin/sh\necho ok\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    wt.join("still_ignored").join("chmod_script.sh"),
+                    std::fs::Permissions::from_mode(0o644),
+                )
+                .unwrap();
+            }
+            let r25_pre = snapshot_worktree_ignored_entries(&wt).unwrap();
+
+            // Peer actions:
+            // 1) Delete pre-existing ignored file + delete entire `web/dist/`
+            std::fs::remove_file(wt.join("still_ignored").join("to_delete.js")).unwrap();
+            std::fs::remove_dir_all(wt.join("web").join("dist")).unwrap();
+            // 2) Switch `.gitignore` rule from `cache/*.bin` to `cache/` and create `cache/extra.bin`
+            std::fs::write(wt.join(".gitignore"), format!("{orig_gi}cache/\r\n")).unwrap();
+            std::fs::write(wt.join("cache").join("extra.bin"), b"NEW").unwrap();
+            // 3) Create `reports/result.txt` inside pre-existing empty ignored `reports/`
+            std::fs::write(wt.join("reports").join("result.txt"), "temp\n").unwrap();
+            // 4) On Windows, create a directory junction inside pre-existing `still_ignored/` pointing to an external temp dir!
+            let junc_target = base.join("r25_junc_target");
+            std::fs::create_dir_all(&junc_target).unwrap();
+            std::fs::write(junc_target.join("sentinel.txt"), "do-not-delete").unwrap();
+            let peer_junc = wt.join("still_ignored").join("peer_junc");
+            link_dir_junction(&junc_target, &peer_junc);
+            // 5) On Unix, flip exec bit 0o644 -> 0o755 without changing file content!
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    wt.join("still_ignored").join("chmod_script.sh"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+
+            let (r25_mod, r25_restore, r25_rems) =
+                partition_peer_ignored_changes(&wt, &r25_pre).unwrap();
+            assert!(
+                r25_mod.iter().any(|p| p.replace('\\', "/") == "still_ignored/to_delete.js"),
+                "Codex R25 P1 #1: deleted pre-existing ignored file MUST be caught in modified_preexisting: {r25_mod:?}"
+            );
+            assert!(
+                r25_restore
+                    .iter()
+                    .any(|p| ignored_entry_map_key(p) == ignored_entry_map_key(Path::new("web/dist/index.html"))),
+                "Codex R25 P1 #1: deleted synthetic web/dist/index.html MUST be queued for restore: {r25_restore:?}"
+            );
+            assert!(
+                !r25_mod.iter().any(|p| p.replace('\\', "/") == "web/dist"),
+                "deleted web/dist directory whose synthetic placeholder is being restored must not false-fail: {r25_mod:?}"
+            );
+            #[cfg(unix)]
+            assert!(
+                r25_mod.iter().any(|p| p.replace('\\', "/") == "still_ignored/chmod_script.sh"),
+                "Codex R25 P2 #5: Unix exec-bit change (0644 -> 0755) MUST be caught: {r25_mod:?}"
+            );
+            isolate_peer_ignored_changes_before_verify(
+                &wt,
+                &r25_pre,
+                &r25_restore,
+                &r25_rems,
+            )
+            .unwrap();
+            // Codex R26 P2 #5 & #6 (Unix permission regressions):
+            // - P2 #5: `chmod +x` on synthetic `web/dist/index.html` without changing bytes MUST restore
+            //   non-executable mode AND match the pre-snapshot digest!
+            // - P2 #6: Un-ignoring hydrated `.godot/global_script_class_cache.cfg` (`??`) AND changing
+            //   its exec bit (content SHA unchanged -> excluded by `hydrated_worktree_symlink_excludes`)
+            //   MUST fail closed in `modified_preexisting` instead of trusting `??`!
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(wt.join(".gitignore"), format!("{orig_gi}.godot/\r\n")).unwrap();
+                std::fs::create_dir_all(wt.join(".godot")).unwrap();
+                let gd_cache = wt.join(".godot").join("global_script_class_cache.cfg");
+                let gd_bytes = b"list=[]\n";
+                std::fs::write(&gd_cache, gd_bytes).unwrap();
+                std::fs::set_permissions(&gd_cache, std::fs::Permissions::from_mode(0o644)).unwrap();
+                record_hydrated_worktree_files(
+                    &wt,
+                    &[(
+                        ".godot/global_script_class_cache.cfg".to_string(),
+                        sha256_bytes(gd_bytes),
+                    )],
+                );
+                let ph_path = wt.join("web").join("dist").join("index.html");
+                std::fs::set_permissions(&ph_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let r26_pre = snapshot_worktree_ignored_entries(&wt).unwrap();
+                // 1) chmod +x synthetic placeholder without changing content bytes
+                std::fs::set_permissions(&ph_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // 2) un-ignore `.godot/` and chmod +x hydrated `.godot/global_script_class_cache.cfg`
+                std::fs::write(wt.join(".gitignore"), &orig_gi).unwrap();
+                std::fs::set_permissions(&gd_cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let (r26_mod, r26_restore, r26_rems) =
+                    partition_peer_ignored_changes(&wt, &r26_pre).unwrap();
+                assert!(
+                    r26_mod
+                        .iter()
+                        .any(|p| p == ".godot/global_script_class_cache.cfg"),
+                    "Codex R26 P2 #6: chmod-modified hydrated ?? file excluded from patch MUST be flagged: {r26_mod:?}"
+                );
+                assert!(
+                    r26_restore
+                        .iter()
+                        .any(|p| ignored_entry_map_key(p) == ignored_entry_map_key(Path::new("web/dist/index.html"))),
+                    "Codex R26 P2 #5: chmod-modified synthetic placeholder MUST be queued for restore"
+                );
+                isolate_peer_ignored_changes_before_verify(&wt, &r26_pre, &r26_restore, &r26_rems)
+                    .unwrap();
+                let restored_mode = std::fs::symlink_metadata(&ph_path).unwrap().permissions().mode();
+                assert_eq!(
+                    restored_mode & 0o111,
+                    0,
+                    "Codex R26 P2 #5: restored synthetic placeholder MUST clear executable bits!"
+                );
+                // Codex R27 P2 #6: Even when `.godot/` is NOT ignored from the very beginning
+                // (initially untracked `??` hydrated file!), chmod 0644 -> 0755 without byte edits
+                // MUST STILL be caught in `modified_preexisting`!
+                std::fs::set_permissions(&gd_cache, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let r27_pre = snapshot_worktree_ignored_entries(&wt).unwrap();
+                std::fs::set_permissions(&gd_cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let (r27_mod, _, _) = partition_peer_ignored_changes(&wt, &r27_pre).unwrap();
+                assert!(
+                    r27_mod
+                        .iter()
+                        .any(|p| p == ".godot/global_script_class_cache.cfg"),
+                    "Codex R27 P2 #6: initially untracked (??) hydrated file with chmod +x MUST fail closed: {r27_mod:?}"
+                );
+                let _ = std::fs::remove_dir_all(wt.join(".godot"));
+            }
+            assert!(
+                wt.join("cache").join("original.bin").is_file() && !wt.join("cache").join("extra.bin").exists(),
+                "Codex R25 P1 #2: changing .gitignore from cache/*.bin to cache/ MUST preserve original.bin while isolating extra.bin!"
+            );
+            assert!(
+                wt.join("reports").is_dir() && !wt.join("reports").join("result.txt").exists(),
+                "Codex R25 P2 #3: pre-existing empty ignored reports/ MUST survive parent pruning!"
+            );
+            assert!(
+                !peer_junc.exists() && peer_junc.symlink_metadata().is_err() && junc_target.join("sentinel.txt").is_file(),
+                "Codex R25 P2 #4: Windows junction/Unix dir symlink inside still_ignored/ MUST be unlinked cleanly without touching target!"
+            );
+            assert_eq!(
+                std::fs::read(wt.join("web").join("dist").join("index.html")).unwrap(),
+                WORKTREE_WEB_DIST_PLACEHOLDER,
+                "Codex R25 P1 #1: deleted synthetic web/dist/index.html MUST be recreated cleanly!"
+            );
+            // 6) R25 P2 #6: Git operational failure (exit 128 on non-git dir) MUST return Err, NEVER Ok(false)!
+            assert!(
+                git_path_is_tracked_strict(&junc_target, Path::new("sentinel.txt")).is_err(),
+                "Codex R25 P2 #6: git ls-files exit 128 MUST propagate error instead of treating path as untracked!"
+            );
+            // Restore `.gitignore` back to `orig_gi` so subsequent peer-commit diff checks stay clean!
+            std::fs::write(wt.join(".gitignore"), orig_gi).unwrap();
+        }
+
+        // Codex R24 P1: ONLY `.git` and verified active hydrated junctions from `equinox_hydrated_links.json`
+        // are skipped — NEVER hardcoded `target/` or `node_modules/` directories!
+        let mut active_links = HashSet::new();
+        active_links.insert(ignored_entry_map_key(Path::new("node_modules")));
+        assert!(is_git_or_active_hydrated_link(Path::new(".git"), &active_links));
+        assert!(is_git_or_active_hydrated_link(Path::new("node_modules"), &active_links));
+        assert!(!is_git_or_active_hydrated_link(Path::new("target"), &active_links));
+        assert!(!is_git_or_active_hydrated_link(Path::new("assets/ship.obj"), &active_links));
+
+        // Codex R23/R24 P1: Legacy fallback ONLY succeeds when `HEAD` is directly reachable from a
+        // non-`refs/heads/equinox/*` ref (all real pre-upgrade worktrees!) AND MUST return the
+        // EXACT immutable 40-char commit OID (NEVER mutable `"HEAD"`!). Any commit unique to
+        // `refs/heads/equinox/*` (including synthetic/amended baseline commits OR peer commits)
+        // MUST fail closed when `equinox_base_head` is missing!
+        {
+            // 1. Clean worktree directly on `main` (NO synthetic baseline commit) -> legacy fallback succeeds
+            //    and returns exact immutable commit SHA!
+            let clean_wo = format!("wo_leg_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (clean_wt, clean_br) = create_git_worktree(&repo, &clean_wo).unwrap();
+            let clean_manifest = worktree_admin_manifest_path(&clean_wt, "equinox_base_head").unwrap();
+            let clean_oid = std::fs::read_to_string(&clean_manifest).unwrap();
+            std::fs::remove_file(&clean_manifest).unwrap();
+            assert!(
+                capture_full_worktree_diff_bytes(&clean_wt).is_err(),
+                "strict certification MUST fail closed without equinox_base_head!"
+            );
+            let resolved_legacy_base = resolve_worktree_diff_base_ref_with_mode(&clean_wt, true).unwrap();
+            assert_eq!(
+                resolved_legacy_base,
+                clean_oid.trim(),
+                "Codex R24 P1: legacy fallback MUST return exact immutable commit OID, NEVER mutable HEAD!"
+            );
+            assert!(
+                capture_full_worktree_diff_bytes_with_mode(&clean_wt, true).is_ok()
+                    && capture_worktree_diff_bytes_readonly_with_mode(&clean_wt, true).is_ok(),
+                "Codex R21/R23/R24: pre-upgrade worktree on non-equinox commit MUST remain applicable via legacy fallback!"
+            );
+            // Directory or corrupted file at manifest path MUST fail closed even in legacy mode!
+            std::fs::create_dir(&clean_manifest).unwrap();
+            assert!(capture_full_worktree_diff_bytes_with_mode(&clean_wt, true).is_err());
+            std::fs::remove_dir(&clean_manifest).unwrap();
+            std::fs::write(&clean_manifest, "not-a-valid-oid\n").unwrap();
+            assert!(capture_full_worktree_diff_bytes_with_mode(&clean_wt, true).is_err());
+            std::fs::write(&clean_manifest, clean_oid).unwrap();
+            cleanup_git_worktree(&repo, &clean_wt, clean_br.as_deref());
+
+            // 2. Worktree with synthetic baseline commit (`wt`) -> NOT reachable outside `equinox/*`
+            //    -> MUST fail closed if `equinox_base_head` is missing (blocks amended-baseline spoof!)
+            let base_manifest = worktree_admin_manifest_path(&wt, "equinox_base_head").unwrap();
+            let saved_oid = std::fs::read_to_string(&base_manifest).unwrap();
+            std::fs::remove_file(&base_manifest).unwrap();
+            assert!(
+                capture_full_worktree_diff_bytes_with_mode(&wt, true).is_err(),
+                "Codex R23 P1: worktree on branch-exclusive commit (even synthetic/amended baseline) MUST fail closed without equinox_base_head!"
+            );
+            std::fs::write(&base_manifest, saved_oid).unwrap();
+        }
+
+        // Codex R18/R19/R20 P1+P2: Peer commits inside isolated worktree branch MUST remain in BOTH
+        // full and read-only diffs against `equinox_base_head`, reverting a committed file back to
+        // baseline MUST NOT trigger a false omission, AND a legitimate `git mv` rename MUST NOT
+        // falsely flag the renamed source path as omitted!
+        std::fs::write(wt.join("committed_helper.js"), "export const ch = 7;\n").unwrap();
+        std::fs::write(wt.join("dirmod.js"), "export const d = 999;\n").unwrap();
+        let wt_git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&wt).args(args).output().unwrap();
+            assert!(out.status.success(), "wt git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        wt_git(&["add", "committed_helper.js", "dirmod.js"]);
+        wt_git(&["-c", "user.name=Peer", "-c", "user.email=peer@local", "commit", "--no-verify", "--no-gpg-sign", "-m", "peer commit"]);
+        // Restore `dirmod.js` back to its baseline content without committing again, AND rename `widget.js/index.js`:
+        std::fs::write(wt.join("dirmod.js"), "export const d = 4;\n").unwrap();
+        wt_git(&["mv", "widget.js/index.js", "widget.js/renamed.js"]);
+        let full_after_commit = capture_full_worktree_diff_bytes(&wt).unwrap();
+        let ro_after_commit = capture_worktree_diff_bytes_readonly(&wt).unwrap();
+        assert_eq!(
+            sha256_bytes(&full_after_commit),
+            sha256_bytes(&ro_after_commit),
+            "Codex R18 P1: full and read-only diffs after peer commit MUST match byte-for-byte!"
+        );
+        let commit_diff_str = String::from_utf8_lossy(&full_after_commit);
+        assert!(
+            commit_diff_str.contains("committed_helper.js") && commit_diff_str.contains("generated/a.js"),
+            "Codex R18 P1: committed peer file AND uncommitted edit MUST BOTH appear in patch: {commit_diff_str}"
+        );
+        assert!(
+            !commit_diff_str.contains("dirmod.js"),
+            "reverted dirmod.js matching baseline should not appear in baseline-relative diff: {commit_diff_str}"
+        );
+        let mut peer_reverted_hints = HashSet::new();
+        peer_reverted_hints.insert("committed_helper.js".to_string());
+        peer_reverted_hints.insert("dirmod.js".to_string());
+        peer_reverted_hints.insert("widget.js/index.js".to_string());
+        peer_reverted_hints.insert("widget.js/renamed.js".to_string());
+        // Codex R22 P2: Directory candidate (`generated`) MUST NOT trigger a false omission!
+        peer_reverted_hints.insert("generated".to_string());
+        let reverted_omitted =
+            worktree_omitted_touched_files(&wt, &wt, &peer_reverted_hints, &full_after_commit).unwrap();
+        assert!(
+            reverted_omitted.is_empty(),
+            "Codex R19/R20/R22 P2: reverted committed file + legitimate git mv + dir candidate must NOT trigger false omission: {reverted_omitted:?}"
+        );
+
+        // Codex R22 P1: Once an extra non-baseline commit (`peer commit`) exists on the worktree
+        // branch, removing `equinox_base_head` MUST FAIL CLOSED EVEN IN LEGACY FALLBACK MODE so
+        // Apply can NEVER discard committed work!
+        {
+            let base_manifest = worktree_admin_manifest_path(&wt, "equinox_base_head").unwrap();
+            let saved_oid = std::fs::read_to_string(&base_manifest).unwrap();
+            std::fs::remove_file(&base_manifest).unwrap();
+            assert!(
+                capture_full_worktree_diff_bytes_with_mode(&wt, true).is_err()
+                    && capture_worktree_diff_bytes_readonly_with_mode(&wt, true).is_err(),
+                "Codex R22 P1: worktree with extra peer commit + missing equinox_base_head MUST fail closed even in legacy mode!"
+            );
+            std::fs::write(&base_manifest, saved_oid).unwrap();
+        }
+
+        // Codex R18/R22 P1+P2: Nested workspace absolute hint `/repo/game/game/helper.js` MUST retain
+        // BOTH `game/` segments, AND relative hint `"game"` inside `/repo/game` MUST produce ONLY
+        // `"game/game"` (NEVER the workspace directory `"game"` itself!).
+        {
+            let nested_repo_ws = repo.join("game");
+            let nested_wt_ws = wt.join("game");
+            std::fs::create_dir_all(nested_repo_ws.join("game")).unwrap();
+            std::fs::create_dir_all(nested_wt_ws.join("game")).unwrap();
+            let abs_double_game = nested_repo_ws.join("game").join("helper.js").to_string_lossy().to_string();
+            let norm_nested = normalize_peer_worktree_hint_paths(
+                &repo,
+                &nested_repo_ws,
+                &wt,
+                &nested_wt_ws,
+                &[abs_double_game, "game".to_string()],
+            );
+            assert!(
+                norm_nested.contains("game/game/helper.js")
+                    && norm_nested.contains("game/game")
+                    && !norm_nested.contains("game/helper.js")
+                    && !norm_nested.contains("game"),
+                "Codex R18/R22: nested hint normalization must keep full path and never add workspace dir itself: {norm_nested:?}"
+            );
+        }
+
+        // Codex R18 P2: Uncollapsed test-file hint (`generated/missing/../a.test.js`) where
+        // `generated/missing` does NOT exist MUST satisfy on-disk completeness cleanly!
+        std::fs::write(wt.join("generated").join("a.test.js"), "export const ok = true;\n").unwrap();
+        let mut t_equiv = HashSet::new();
+        t_equiv.insert("generated/a.test.js".to_string());
+        let (m_eq_all, m_eq_tests) = missing_required_files_with_repo(
+            &wt,
+            Some(&repo),
+            None,
+            &["generated/missing/../a.test.js".to_string()],
+            &t_equiv,
+            "",
+        );
+        assert!(
+            m_eq_all.is_empty() && m_eq_tests.is_empty(),
+            "Codex R18 P2: uncollapsed test hint must resolve via collapsed path: all={m_eq_all:?}, tests={m_eq_tests:?}"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            norm_completeness_path("src/Main.js"),
+            norm_completeness_path("src/main.js"),
+            "Codex R18 P2: Windows completeness/scope path matching must be case-insensitive"
+        );
+
+        // Codex R17 P2: Godot wrapper printing diagnostic text to stderr AND `4.8.stable` to stdout
+        // MUST preserve stdout and detect major version 4 (not discard stdout & cache None)!
+        assert_eq!(parse_godot_cli_major("4 warnings emitted\n4.8.stable.official.abc\n"), Some(4));
+        assert_eq!(parse_godot_cli_major("12:00:01 Mesa warning\n"), None);
+        {
+            #[cfg(windows)]
+            let noisy_bin = base.join("noisy_godot.cmd");
+            #[cfg(not(windows))]
+            let noisy_bin = base.join("noisy_godot.sh");
+            #[cfg(windows)]
+            let script = "@echo off\r\necho WARNING: driver init 1>&2\r\necho 4.8.stable.official.abc\r\n";
+            #[cfg(not(windows))]
+            let script = "#!/bin/sh\necho 'WARNING: driver init' >&2\necho '4.8.stable.official.abc'\n";
+            std::fs::write(&noisy_bin, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&noisy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert_eq!(
+                godot_binary_major_version(&noisy_bin, Instant::now() + Duration::from_secs(10), None, None),
+                Some(4),
+                "Codex R17 P2: Godot wrapper emitting stderr diagnostics + stdout version MUST detect major 4!"
+            );
+        }
+
+        // Codex R31 P1 #6: Restoring synthetic `web/dist/index.html` placeholder when a build
+        // replaced it with a hard link to another file MUST replace the directory entry with a
+        // fresh file and NEVER overwrite or truncate the hard-linked peer file!
+        {
+            let hl_dir = base.join("hl_placeholder_repo");
+            std::fs::create_dir_all(hl_dir.join("web").join("dist")).unwrap();
+            let _ = Command::new("git").arg("init").current_dir(&hl_dir).output().unwrap();
+            let _ = Command::new("git").args(["config", "user.email", "t@e.dev"]).current_dir(&hl_dir).output();
+            let _ = Command::new("git").args(["config", "user.name", "T"]).current_dir(&hl_dir).output();
+            std::fs::write(hl_dir.join(".gitignore"), "web/dist/\n").unwrap();
+            std::fs::write(hl_dir.join("README.md"), "ok\n").unwrap();
+            let _ = Command::new("git").args(["add", ".gitignore", "README.md"]).current_dir(&hl_dir).output();
+            let _ = Command::new("git").args(["commit", "-m", "init"]).current_dir(&hl_dir).output();
+
+            let ph_path = hl_dir.join("web").join("dist").join("index.html");
+            std::fs::write(&ph_path, WORKTREE_WEB_DIST_PLACEHOLDER).unwrap();
+            let pre_snap = snapshot_worktree_ignored_entries(&hl_dir).unwrap();
+            // Simulate a build replacing `web/dist/index.html` with a hard link to an important peer file!
+            let peer_file = hl_dir.join("build_output_keep.html");
+            let peer_original = "IMPORTANT_HARDLINKED_BUILD_OUTPUT";
+            std::fs::write(&peer_file, peer_original).unwrap();
+            std::fs::remove_file(&ph_path).unwrap();
+            std::fs::hard_link(&peer_file, &ph_path).unwrap();
+
+            isolate_peer_ignored_changes_before_verify(
+                &hl_dir,
+                &pre_snap,
+                &[PathBuf::from("web/dist/index.html")],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&ph_path).unwrap(),
+                WORKTREE_WEB_DIST_PLACEHOLDER,
+                "synthetic placeholder must be restored cleanly"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&peer_file).unwrap(),
+                peer_original,
+                "Codex R31 P1 #6: hard-linked peer file MUST NOT be overwritten when restoring synthetic placeholder!"
+            );
+        }
+
+        cleanup_git_worktree(&repo, &wt, branch.as_deref());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_r34_verify_kills_background_descendant_and_child_holds_checkout_lease() {
+        let dir = std::env::temp_dir().join(format!(
+            "equinox_r34_proc_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Part A (Codex R34 P1 #3): A verification command spawns a background descendant that
+        // tries to write a sentinel file after 1.5s, while the immediate shell exits 0 right away.
+        // `ChildProcessTree` MUST terminate the lingering descendant BEFORE returning!
+        let sentinel = dir.join("late_descendant_write.txt");
+        let cmd = if cfg!(windows) {
+            let escaped = sentinel.to_string_lossy().replace('\'', "''");
+            format!(
+                "Start-Process -NoNewWindow -FilePath pwsh -ArgumentList '-NoProfile','-Command','Start-Sleep -Milliseconds 1500; Set-Content -Path ''{escaped}'' -Value late'; exit 0"
+            )
+        } else {
+            format!(
+                "(sleep 1.5 && printf late > '{}') >/dev/null 2>&1 & exit 0",
+                sentinel.display()
+            )
+        };
+        let outcome = run_shell_in_dir_with_deadline_typed(
+            &dir,
+            None,
+            &cmd,
+            Instant::now() + Duration::from_secs(15),
+        );
+        assert!(outcome.ok, "immediate shell exit 0 expected; got: {}", outcome.output);
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(
+            !sentinel.exists(),
+            "Codex R34 P1 #3: lingering background verification descendant MUST be terminated before returning!"
+        );
+
+        // Part B (Codex R34 P1 #4): Inherited checkout lease handle stays exclusively locked by
+        // the OS kernel while a mutating child is alive — EVEN AFTER the parent drops its lease!
+        let lock_path = dir.join("equinox-apply.lock");
+        let lease = crate::db::WorkOrderExecutionLease::try_acquire_at_path(lock_path.clone())
+            .unwrap()
+            .expect("initial checkout lease");
+
+        #[cfg(windows)]
+        let (mut child, job) = {
+            let job = WinJobObject::new_kill_on_close().expect("WinJobObject");
+            let dup = lease.try_clone_handle_for_child().expect("clone win lock");
+            let mut c = Command::new(
+                crate::config::which_binary("pwsh").unwrap_or_else(|| "pwsh".into()),
+            );
+            c.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 15"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(dup))
+                .stderr(Stdio::null());
+            let child = c.spawn().expect("spawn sleeper child");
+            job.assign_process(&child).expect("assign child to job");
+            (child, job)
+        };
+        #[cfg(unix)]
+        let mut child = {
+            use std::os::unix::process::CommandExt;
+            let raw_fd = lease.raw_fd().expect("unix raw fd");
+            let mut c = Command::new("sleep");
+            c.arg("15")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            unsafe {
+                c.pre_exec(move || {
+                    if libc::dup(raw_fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            c.spawn().expect("spawn unix sleeper child")
+        };
+
+        // Simulate parent releasing/crashing while child still runs -> lock MUST remain held!
+        drop(lease);
+        assert!(
+            crate::db::WorkOrderExecutionLease::try_acquire_at_path(lock_path.clone())
+                .unwrap()
+                .is_none(),
+            "Codex R34 P1 #4: checkout Apply lease MUST remain exclusively held while inherited child is still alive!"
+        );
+
+        // Terminate child (via WinJobObject on Windows / kill on Unix) & confirm lease frees cleanly!
+        #[cfg(windows)]
+        {
+            job.terminate();
+            let _ = child.wait();
+            drop(job);
+        }
+        #[cfg(unix)]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let reacquired = crate::db::WorkOrderExecutionLease::try_acquire_at_path(lock_path.clone())
+            .unwrap();
+        assert!(
+            reacquired.is_some(),
+            "checkout Apply lease must become acquirable immediately after child terminates!"
+        );
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_r35_gitlink_guard_supervised_auto_cmd_and_cross_process_verify_lease() {
+        // Part A (Codex R35 P1 #5): gitlink/submodule detector catches 160000 commit updates AND
+        // dirty submodules, while allowing normal 100644 files mentioning "Subproject commit "!
+        let gitlink_diff = b"diff --git a/sub b/sub\nindex 1111111..2222222 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n";
+        assert!(diff_bytes_contains_gitlink_or_submodule(gitlink_diff));
+        let dirty_sub_diff = b"diff --git a/sub b/sub\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 1111111111111111111111111111111111111111-dirty\n";
+        assert!(diff_bytes_contains_gitlink_or_submodule(dirty_sub_diff));
+        let normal_source_diff = b"diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-Subproject commit 1111111111111111111111111111111111111111\n+Subproject commit 2222222222222222222222222222222222222222\n";
+        assert!(
+            !diff_bytes_contains_gitlink_or_submodule(normal_source_diff),
+            "normal 100644 source file mentioning Subproject commit must NOT be rejected"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "equinox_r35_ver_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Part B (Codex R35 P2 #9 & P1 #3/#4): Automatic syntax verification helper
+        // `run_cmd_with_deadline` uses the supervised runner and kills lingering descendants
+        // (including detached sessions on Linux!) before returning!
+        let sentinel = dir.join("auto_bg_descendant.txt");
+        let outcome = if cfg!(windows) {
+            let escaped = sentinel.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "Start-Process -NoNewWindow -FilePath pwsh -ArgumentList '-NoProfile','-Command','Start-Sleep -Milliseconds 1200; Set-Content -Path ''{escaped}'' -Value late'; exit 0"
+            );
+            run_cmd_with_deadline(
+                "pwsh",
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+                Instant::now() + Duration::from_secs(15),
+            )
+        } else {
+            let script = format!(
+                "python3 -c \"import subprocess; subprocess.Popen(['sh','-c','sleep 1.2 && printf late > {p}'], start_new_session=True)\" 2>/dev/null || (sleep 1.2 && printf late > '{p}') >/dev/null 2>&1 & exit 0",
+                p = sentinel.display()
+            );
+            run_cmd_with_deadline("sh", &["-lc", &script], Instant::now() + Duration::from_secs(15))
+        };
+        assert!(matches!(outcome, AutoCmdOutcome::Completed(true, _)), "got: {outcome:?}");
+        std::thread::sleep(Duration::from_millis(1600));
+        assert!(
+            !sentinel.exists(),
+            "Codex R35 P2 #9 / P1 #3/#4: supervised auto-cmd MUST terminate background/detached descendant before returning!"
+        );
+
+        // Part C (Codex R35 P2 #10): Cross-process checkout verify lease (`<git-dir>/equinox-verify.lock`)
+        // blocks a second verification on the SAME Git checkout even across two separate DBs!
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _ = Command::new("git").arg("init").current_dir(&repo).output().unwrap();
+        let db_a = crate::db::Db::open(&dir.join("a.db")).unwrap();
+        let db_b = crate::db::Db::open(&dir.join("b.db")).unwrap();
+        let wo_lease_a = Arc::new(db_a.try_acquire_work_order_lease("wo_a").unwrap().unwrap());
+        let wo_lease_b = Arc::new(db_b.try_acquire_work_order_lease("wo_b").unwrap().unwrap());
+        let hold_a = acquire_verify_holds_bounded(
+            &db_a,
+            &repo,
+            true,
+            &wo_lease_a,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .expect("hold A must succeed");
+        assert!(
+            db_a.try_acquire_named_lease("verify", "global")
+                .unwrap()
+                .is_none(),
+            "Codex R35 P2 #10: global cross-process verify lease must be held!"
+        );
+        let checkout_vlock = git_dir_canonical(&repo).unwrap().join("equinox-verify.lock");
+        assert!(
+            crate::db::WorkOrderExecutionLease::try_acquire_at_path(checkout_vlock.clone())
+                .unwrap()
+                .is_none(),
+            "Codex R35 P2 #10: checkout <git-dir>/equinox-verify.lock must be held independently of DB!"
+        );
+        let hold_b_blocked = acquire_verify_holds_bounded(
+            &db_b,
+            &repo,
+            true,
+            &wo_lease_b,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .await
+        .unwrap();
+        assert!(
+            hold_b_blocked.is_none(),
+            "Codex R35 P2 #10: concurrent verify on same checkout MUST be serialized across DBs/processes!"
+        );
+        drop(hold_a);
+        let hold_b_ok = acquire_verify_holds_bounded(
+            &db_b,
+            &repo,
+            true,
+            &wo_lease_b,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(hold_b_ok.is_some(), "verify hold B must succeed immediately after hold A drops!");
+        drop(hold_b_ok);
+        drop(wo_lease_a);
+        drop(wo_lease_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_r37_abs_hint_pipe_drain_and_windows_batch_metachar_quoting() {
+        let dir = std::env::temp_dir().join(format!("eq_r37_w_{}", Uuid::new_v4().simple()));
+        let ws = dir.join("ws");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let in_ws_file = ws.join("src").join("ok.txt");
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&in_ws_file, "hello\n").unwrap();
+        std::fs::write(&outside_file, "nope\n").unwrap();
+
+        // 1. Codex R37 P2 #9: Valid absolute `files_hint` inside workspace MUST succeed cleanly
+        // in `capture_peer_in_place_snapshot`, while an out-of-workspace absolute hint MUST fail!
+        let snap_ok = capture_peer_in_place_snapshot(
+            &ws,
+            &[in_ws_file.to_string_lossy().to_string()],
+            false,
+        )
+        .expect("valid absolute in-workspace hint must certify cleanly");
+        assert_eq!(snap_ok.scope, vec!["src/ok.txt".to_string()]);
+        assert!(
+            capture_peer_in_place_snapshot(
+                &ws,
+                &[outside_file.to_string_lossy().to_string()],
+                false,
+            )
+            .is_err(),
+            "out-of-workspace absolute hint must still fail closed!"
+        );
+
+        // 2. Codex R37 P2 #8: Verbose verifier writing >600 KiB to stdout MUST NOT fail with EPIPE!
+        if crate::config::which_binary("node").is_some() {
+            let out = run_shell_in_dir_with_deadline_typed(
+                &ws,
+                None,
+                r#"node -e "process.stdout.write('x'.repeat(620000));""#,
+                Instant::now() + Duration::from_secs(20),
+            );
+            assert!(
+                out.ok,
+                "Codex R37 P2 #8: verifier writing >512 KiB must drain pipe cleanly without EPIPE! out={}",
+                out.output
+            );
+        }
+
+        // 3. Codex R37 P2 #6 + #7 + R38 P2 #6: Windows `.cmd` invocation with `D:\Dev\R&D` AND
+        // `D:\Dev\%NUMBER_OF_PROCESSORS%\project` MUST NOT split on `&` or expand `%VAR%`, AND
+        // `.ps1` wrapper without sibling `.cmd` resolves to `powershell -File`!
+        #[cfg(windows)]
+        {
+            if crate::config::which_binary("node").is_some() {
+                let batch_path = dir.join("echo_args.cmd");
+                let marker_file = dir.join("arg_out.json");
+                std::fs::write(
+                    &batch_path,
+                    format!(
+                        "@echo off\r\nnode -e \"require('fs').writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)))\" \"{}\" %*\r\n",
+                        marker_file.display()
+                    ),
+                )
+                .unwrap();
+                let mut proc = spawn_windows_process_in_job(
+                    &batch_path.to_string_lossy(),
+                    &[r"D:\Dev\R&D", r"D:\Dev\%NUMBER_OF_PROCESSORS%\project"],
+                    Some(&dir),
+                    &[],
+                    None,
+                    false,
+                    None,
+                )
+                .expect("spawn batch with R&D and %VAR% args");
+                let code = proc.wait_blocking().unwrap();
+                assert_eq!(code, 0);
+                let recorded: Vec<String> =
+                    serde_json::from_str(&std::fs::read_to_string(&marker_file).unwrap()).unwrap();
+                assert_eq!(
+                    recorded,
+                    vec![
+                        r"D:\Dev\R&D".to_string(),
+                        r"D:\Dev\%NUMBER_OF_PROCESSORS%\project".to_string(),
+                    ],
+                    "Codex R37/R38 P2 #6: cmd.exe invocation MUST preserve R&D AND %NUMBER_OF_PROCESSORS% literally!"
+                );
+            }
+
+            let ps1_path = dir.join("mock_cli.ps1");
+            std::fs::write(&ps1_path, "Write-Output 'ps1-ok'\n").unwrap();
+            let (resolved_bin, resolved_args) = crate::providers::resolve_windows_cli_invocation(
+                &ps1_path,
+                &["--flag".to_string()],
+            );
+            assert!(
+                resolved_bin
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("powershell"),
+                "Codex R37 P2 #7: .ps1 without sibling .cmd must resolve through powershell! got={:?}",
+                resolved_bin
+            );
+            assert!(resolved_args.iter().any(|a| a == "-File"));
+            assert!(resolved_args.iter().any(|a| a == "--flag"));
+        }
+
+        // 4. Codex R39 P1 #1: Persisted certification fingerprint MUST preserve worktree when an
+        // ignored file inside an ignored directory (`target/post_cert.txt`) is added between
+        // certification and Apply, AND clean up normally when untouched!
+        {
+            let git_base = dir.join("cert_fp_repo");
+            std::fs::create_dir_all(git_base.join("target")).unwrap();
+            let run_g = |cwd: &Path, args: &[&str]| {
+                let o = Command::new("git").arg("-C").arg(cwd).args(args).output().unwrap();
+                assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+            };
+            run_g(&git_base, &["init"]);
+            run_g(&git_base, &["config", "user.email", "test@equinox.local"]);
+            run_g(&git_base, &["config", "user.name", "Equinox"]);
+            std::fs::write(git_base.join(".gitignore"), "target/\n").unwrap();
+            std::fs::write(git_base.join("lib.txt"), "base\n").unwrap();
+            run_g(&git_base, &["add", ".gitignore", "lib.txt"]);
+            run_g(&git_base, &["commit", "--no-verify", "--no-gpg-sign", "-m", "init"]);
+
+            let db = crate::db::Db::open(&dir.join("cert_fp.db")).unwrap();
+            let wo_ign_id = format!("wo_r39_ign_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let wo_clean_id = format!("wo_r39_cln_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt, br) = create_git_worktree(&git_base, &wo_ign_id).unwrap();
+            std::fs::create_dir_all(wt.join("target")).unwrap();
+            std::fs::write(wt.join("target").join("pre.txt"), "pre\n").unwrap();
+            std::fs::write(wt.join("lib.txt"), "patched\n").unwrap();
+            let diff_bytes = capture_full_worktree_diff_bytes(&wt).unwrap();
+            let diff_sha = sha256_bytes(&diff_bytes);
+            persist_worktree_cert_state(&wt, &diff_sha).unwrap();
+
+            // Add a NEW ignored file inside the ALREADY-ignored `target/` directory after certification!
+            std::fs::write(wt.join("target").join("post_cert.txt"), "precious\n").unwrap();
+            let mut wo = WorkOrder {
+                id: wo_ign_id.clone(),
+                title: "Test cert fp".into(),
+                spec: "spec".into(),
+                repo_path: git_base.to_string_lossy().to_string(),
+                files_hint: vec!["lib.txt".into()],
+                verify_cmd: None,
+                use_worktree: true,
+                worktree_path: Some(wt.to_string_lossy().to_string()),
+                branch_name: br.clone(),
+                requested_by: "codex".into(),
+                assigned_engine: "local".into(),
+                escalate_to: None,
+                status: "succeeded".into(),
+                max_steps: 4,
+                steps_taken: 1,
+                local_tokens_in: 10,
+                local_tokens_out: 10,
+                frontier_tokens_saved: 100,
+                verify_passed: Some(true),
+                verify_output: Some("ok".into()),
+                git_diff: Some(String::from_utf8_lossy(&diff_bytes).to_string()),
+                summary: Some("ok".into()),
+                error: None,
+                local_model: "test".into(),
+                local_model_label: None,
+                task_category: "tests".into(),
+                duration_ms: 100,
+                diff_lines_added: 1,
+                diff_lines_removed: 1,
+                tool_errors: 0,
+                quality_score: 90,
+                audit_report: None,
+                verified_patch_sha256: Some(diff_sha),
+                failure_category: None,
+                created_at: Utc::now().to_rfc3339(),
+                started_at: Some(Utc::now().to_rfc3339()),
+                finished_at: Some(Utc::now().to_rfc3339()),
+            };
+            db.insert_work_order(&wo).unwrap();
+            let applied = apply_worktree_to_repo(&db, &wo_ign_id).unwrap();
+            assert_eq!(applied.status, "applied");
+            assert_eq!(std::fs::read_to_string(git_base.join("lib.txt")).unwrap().trim(), "patched");
+            assert!(
+                wt.join("target").join("post_cert.txt").is_file() && applied.worktree_path.is_some(),
+                "Codex R39 P1 #1: adding ignored file inside target/ after certification MUST preserve worktree!"
+            );
+            cleanup_git_worktree(&git_base, &wt, br.as_deref());
+
+            // Now verify an UNMODIFIED certified worktree cleans up cleanly!
+            let (wt2, br2) = create_git_worktree(&git_base, &wo_clean_id).unwrap();
+            assert!(br2.is_none(), "Codex R47 P1 #1: new temporary worktrees MUST be detached!");
+            std::fs::write(wt2.join("lib2.txt"), "patched2\n").unwrap();
+            let diff_bytes2 = capture_full_worktree_diff_bytes(&wt2).unwrap();
+            let diff_sha2 = sha256_bytes(&diff_bytes2);
+            persist_worktree_cert_state(&wt2, &diff_sha2).unwrap();
+            wo.id = wo_clean_id.clone();
+            wo.status = "succeeded".into();
+            wo.worktree_path = Some(wt2.to_string_lossy().to_string());
+            wo.branch_name = br2;
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes2).to_string());
+            wo.verified_patch_sha256 = Some(diff_sha2);
+            db.insert_work_order(&wo).unwrap();
+            let applied2 = apply_worktree_to_repo(&db, &wo_clean_id).unwrap();
+            assert_eq!(applied2.status, "applied");
+            assert_eq!(std::fs::read_to_string(git_base.join("lib2.txt")).unwrap().trim(), "patched2");
+            assert!(applied2.worktree_path.is_none(), "untouched certified worktree must clean up normally!");
+            assert!(!wt2.exists());
+
+            // Codex R40 P1 #1: Marking a tracked file `--assume-unchanged` and editing it after
+            // certification MUST ALSO preserve the worktree instead of destroying the hidden edit!
+            let wo_au_id = format!("wo_r40_au_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt3, br3) = create_git_worktree(&git_base, &wo_au_id).unwrap();
+            std::fs::write(wt3.join("lib3.txt"), "patched3\n").unwrap();
+            let diff_bytes3 = capture_full_worktree_diff_bytes(&wt3).unwrap();
+            let diff_sha3 = sha256_bytes(&diff_bytes3);
+            persist_worktree_cert_state(&wt3, &diff_sha3).unwrap();
+            run_g(&wt3, &["update-index", "--assume-unchanged", ".gitignore"]);
+            std::fs::write(wt3.join(".gitignore"), "target/\n# post-cert hidden edit\n").unwrap();
+            wo.id = wo_au_id.clone();
+            wo.status = "succeeded".into();
+            wo.worktree_path = Some(wt3.to_string_lossy().to_string());
+            wo.branch_name = br3.clone();
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes3).to_string());
+            wo.verified_patch_sha256 = Some(diff_sha3);
+            db.insert_work_order(&wo).unwrap();
+            let applied3 = apply_worktree_to_repo(&db, &wo_au_id).unwrap();
+            assert_eq!(applied3.status, "applied");
+            assert!(
+                applied3.worktree_path.is_some() && wt3.join(".gitignore").is_file(),
+                "Codex R40 P1 #1: --assume-unchanged edit MUST preserve worktree instead of destroying it!"
+            );
+            cleanup_git_worktree(&git_base, &wt3, br3.as_deref());
+
+            // Codex R41 P1 #1: Staging a new file and deleting its working copy after certification
+            // MUST NOT be erased by pre-apply `git add -N` and MUST preserve the worktree!
+            let wo_st_id = format!("wo_r41_st_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt4, br4) = create_git_worktree(&git_base, &wo_st_id).unwrap();
+            std::fs::write(wt4.join("lib4.txt"), "patched4\n").unwrap();
+            let diff_bytes4 = capture_full_worktree_diff_bytes(&wt4).unwrap();
+            let diff_sha4 = sha256_bytes(&diff_bytes4);
+            persist_worktree_cert_state(&wt4, &diff_sha4).unwrap();
+            std::fs::write(wt4.join("staged_only.txt"), "precious staged content\n").unwrap();
+            run_g(&wt4, &["add", "staged_only.txt"]);
+            std::fs::remove_file(wt4.join("staged_only.txt")).unwrap();
+            wo.id = wo_st_id.clone();
+            wo.status = "succeeded".into();
+            wo.worktree_path = Some(wt4.to_string_lossy().to_string());
+            wo.branch_name = br4.clone();
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes4).to_string());
+            wo.verified_patch_sha256 = Some(diff_sha4);
+            db.insert_work_order(&wo).unwrap();
+            let applied4 = apply_worktree_to_repo(&db, &wo_st_id).unwrap();
+            assert_eq!(applied4.status, "applied");
+            assert!(
+                applied4.worktree_path.is_some() && wt4.exists(),
+                "Codex R41 P1 #1: staged-only file with deleted working copy MUST preserve worktree!"
+            );
+            let idx_check = Command::new("git")
+                .arg("-C")
+                .arg(&wt4)
+                .args(["ls-files", "--stage", "staged_only.txt"])
+                .output()
+                .unwrap();
+            assert!(
+                !idx_check.stdout.is_empty(),
+                "Codex R41 P1 #1: read-only pre-apply capture MUST leave staged_only.txt intact in index!"
+            );
+            cleanup_git_worktree(&git_base, &wt4, br4.as_deref());
+
+            // Codex R42 P1 #1: An ignored nested Git repository inside `target/nested_repo` MUST
+            // fail closed on fingerprint and preserve the worktree instead of deleting nested commits!
+            let wo_nest_id = format!("wo_r42_nest_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt5, br5) = create_git_worktree(&git_base, &wo_nest_id).unwrap();
+            let nested = wt5.join("target").join("nested_repo");
+            std::fs::create_dir_all(&nested).unwrap();
+            run_g(&nested, &["init"]);
+            run_g(&nested, &["config", "user.email", "t@e.local"]);
+            run_g(&nested, &["config", "user.name", "T"]);
+            std::fs::write(nested.join("inner.txt"), "precious\n").unwrap();
+            run_g(&nested, &["add", "inner.txt"]);
+            run_g(&nested, &["commit", "--no-verify", "--no-gpg-sign", "-m", "nested"]);
+            std::fs::write(wt5.join("lib5.txt"), "patched5\n").unwrap();
+            let diff_bytes5 = capture_full_worktree_diff_bytes(&wt5).unwrap();
+            let diff_sha5 = sha256_bytes(&diff_bytes5);
+            assert!(
+                matches!(
+                    capture_worktree_cleanup_fingerprint(&wt5, &diff_sha5),
+                    Ok(CleanupFingerprintOutcome::IneligibleForAutoCleanup(_))
+                ),
+                "Codex R42 P1 #1 + R45 P2 #10: unexamined ignored nested Git repo MUST be ineligible for auto-cleanup!"
+            );
+            assert!(
+                matches!(
+                    persist_worktree_cert_state(&wt5, &diff_sha5),
+                    Ok(WorktreeCertStateOutcome::PreserveWorktreeRequired(_))
+                ),
+                "Codex R45 P2 #10: nested repo/submodule must still allow certification while requiring worktree preservation!"
+            );
+            cleanup_git_worktree(&git_base, &wt5, br5.as_deref());
+
+            // Codex R43 P1 #2 + #3: Git-locked worktree MUST NOT be moved or deleted on Apply,
+            // AND targeted cleanup of an unlocked worktree MUST NOT prune an unrelated missing worktree!
+            let wo_lk_id = format!("wo_r43_lk_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt6, br6) = create_git_worktree(&git_base, &wo_lk_id).unwrap();
+            std::fs::write(wt6.join("lib6.txt"), "patched6\n").unwrap();
+            let diff_bytes6 = capture_full_worktree_diff_bytes(&wt6).unwrap();
+            let diff_sha6 = sha256_bytes(&diff_bytes6);
+            persist_worktree_cert_state(&wt6, &diff_sha6).unwrap();
+            run_g(&git_base, &["worktree", "lock", &wt6.to_string_lossy()]);
+            wo.id = wo_lk_id.clone();
+            wo.status = "succeeded".into();
+            wo.worktree_path = Some(wt6.to_string_lossy().to_string());
+            wo.branch_name = br6.clone();
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes6).to_string());
+            wo.verified_patch_sha256 = Some(diff_sha6);
+            db.insert_work_order(&wo).unwrap();
+            let applied6 = apply_worktree_to_repo(&db, &wo_lk_id).unwrap();
+            assert_eq!(applied6.status, "applied");
+            assert!(
+                applied6.worktree_path.is_some() && wt6.exists(),
+                "Codex R43 P1 #2: Git-locked worktree MUST be preserved untouched on Apply!"
+            );
+            run_g(&git_base, &["worktree", "unlock", &wt6.to_string_lossy()]);
+            cleanup_git_worktree(&git_base, &wt6, br6.as_deref());
+
+            // Create an unrelated missing worktree admin entry and verify applying a clean WO
+            // does NOT prune that unrelated worktree!
+            let unrelated_wt_admin = git_common_dir_canonical(&git_base)
+                .unwrap()
+                .join("worktrees")
+                .join("unrelated_offline_wt");
+            std::fs::create_dir_all(&unrelated_wt_admin).unwrap();
+            std::fs::write(
+                unrelated_wt_admin.join("gitdir"),
+                dir.join("unmounted_drive_wt").join(".git").to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let wo_sc_id = format!("wo_r43_sc_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt7, br7) = create_git_worktree(&git_base, &wo_sc_id).unwrap();
+            std::fs::write(wt7.join("lib7.txt"), "patched7\n").unwrap();
+            let diff_bytes7 = capture_full_worktree_diff_bytes(&wt7).unwrap();
+            let diff_sha7 = sha256_bytes(&diff_bytes7);
+            persist_worktree_cert_state(&wt7, &diff_sha7).unwrap();
+            wo.id = wo_sc_id.clone();
+            wo.status = "succeeded".into();
+            wo.worktree_path = Some(wt7.to_string_lossy().to_string());
+            wo.branch_name = br7;
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes7).to_string());
+            wo.verified_patch_sha256 = Some(diff_sha7);
+            db.insert_work_order(&wo).unwrap();
+            let applied7 = apply_worktree_to_repo(&db, &wo_sc_id).unwrap();
+            assert!(applied7.worktree_path.is_none() && !wt7.exists());
+            assert!(
+                unrelated_wt_admin.is_dir(),
+                "Codex R43 P1 #3: targeted worktree cleanup MUST NOT prune unrelated missing worktrees!"
+            );
+            let _ = std::fs::remove_dir_all(&unrelated_wt_admin);
+
+            // Codex R45 P2 #5: Apply MUST reload the authoritative WorkOrder after `finalize_applied_work_order`
+            // so returned `tokens_saved` AND persisted `adaptive_trajectory` savings/ROI are NONZERO
+            // immediately without reopening SQLite!
+            let wo_sav_id = format!("wo_r45_sav_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt8, br8) = create_git_worktree(&git_base, &wo_sav_id).unwrap();
+            std::fs::write(wt8.join("lib8.txt"), "patched8\n").unwrap();
+            let diff_bytes8 = capture_full_worktree_diff_bytes(&wt8).unwrap();
+            let diff_sha8 = sha256_bytes(&diff_bytes8);
+            persist_worktree_cert_state(&wt8, &diff_sha8).unwrap();
+            wo.id = wo_sav_id.clone();
+            wo.status = "succeeded".into();
+            wo.frontier_tokens_saved = 22_000;
+            wo.local_tokens_in = 700;
+            wo.worktree_path = Some(wt8.to_string_lossy().to_string());
+            wo.branch_name = br8;
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_bytes8).to_string());
+            wo.verified_patch_sha256 = Some(diff_sha8);
+            db.insert_work_order(&wo).unwrap();
+            let rep8 = apply_worktree_to_repo_detailed(&db, &wo_sav_id).unwrap();
+            assert!(matches!(rep8.cleanup, WorktreeCleanupOutcome::Cleaned));
+            assert_eq!(
+                rep8.work_order.frontier_tokens_saved, 22_000,
+                "Codex R45 P2 #5: returned applied WorkOrder MUST retain verified nonzero frontier_tokens_saved!"
+            );
+            let trj8 = db
+                .get_adaptive_trajectory_by_wo(&wo_sav_id)
+                .unwrap()
+                .expect("adaptive trajectory must be created on Apply");
+            assert!(trj8.applied);
+            assert!(
+                trj8.gross_saved_usd > 0.0 && trj8.net_roi_usd > 0.0,
+                "Codex R45 P2 #5: adaptive trajectory MUST record nonzero gross_saved_usd & net_roi_usd immediately on Apply: gross={}, net={}",
+                trj8.gross_saved_usd,
+                trj8.net_roi_usd
+            );
+
+            // Codex R45 P1 #1: Deterministic concurrency regressions for Git's `stat -> open(O_CREAT|O_TRUNC)`
+            // worktree lock protocol!
+            let wo_lk_after_id = format!("wo_r45_lka_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_lka, br_lka) = create_git_worktree(&git_base, &wo_lk_after_id).unwrap();
+            std::fs::write(wt_lka.join("lka.txt"), "lka\n").unwrap();
+            let diff_lka = capture_full_worktree_diff_bytes(&wt_lka).unwrap();
+            let sha_lka = sha256_bytes(&diff_lka);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_lka) =
+                persist_worktree_cert_state(&wt_lka, &sha_lka).unwrap()
+            else {
+                panic!("expected fingerprint");
+            };
+            let git_open_err = std::cell::Cell::new(false);
+            let after_cb = |orig_admin: &Path, _q_admin: &Path, _q_dir: &Path| {
+                let res = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(orig_admin.join("locked"));
+                assert!(
+                    matches!(res, Err(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+                    "Codex R45 P1 #1: Git's late O_CREAT|O_TRUNC lock write MUST fail with NotFound after atomic admin quarantine, got: {res:?}"
+                );
+                git_open_err.set(true);
+            };
+            let hooks_a = WorktreeCleanupTestHooks {
+                before_admin_quarantine: None,
+                after_admin_quarantine: Some(&after_cb),
+                remove_q_dir: None,
+            };
+            let out_lka = try_atomic_quarantine_cleanup_worktree_inner(
+                &git_base,
+                &wt_lka,
+                br_lka.as_deref(),
+                &sha_lka,
+                &fp_lka,
+                Some(&hooks_a),
+            );
+            assert!(git_open_err.get());
+            assert!(matches!(out_lka, WorktreeCleanupOutcome::Cleaned));
+
+            // Case B: Git creates `<wt-admin>/locked` immediately BEFORE Equinox renames `wt_admin_dir -> q_admin_dir`
+            let wo_lk_before_id = format!("wo_r45_lkb_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_lkb, br_lkb) = create_git_worktree(&git_base, &wo_lk_before_id).unwrap();
+            std::fs::write(wt_lkb.join("lkb.txt"), "lkb\n").unwrap();
+            let diff_lkb = capture_full_worktree_diff_bytes(&wt_lkb).unwrap();
+            let sha_lkb = sha256_bytes(&diff_lkb);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_lkb) =
+                persist_worktree_cert_state(&wt_lkb, &sha_lkb).unwrap()
+            else {
+                panic!("expected fingerprint");
+            };
+            let lkb_admin = git_dir_canonical(&wt_lkb).unwrap();
+            let before_cb = |orig_admin: &Path| {
+                std::fs::write(orig_admin.join("locked"), b"user-concurrent-lock\n").unwrap();
+            };
+            let hooks_b = WorktreeCleanupTestHooks {
+                before_admin_quarantine: Some(&before_cb),
+                after_admin_quarantine: None,
+                remove_q_dir: None,
+            };
+            let out_lkb = try_atomic_quarantine_cleanup_worktree_inner(
+                &git_base,
+                &wt_lkb,
+                br_lkb.as_deref(),
+                &sha_lkb,
+                &fp_lkb,
+                Some(&hooks_b),
+            );
+            assert!(
+                matches!(out_lkb, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_lkb),
+                "Codex R45 P1 #1: concurrent Git lock before rename MUST restore worktree cleanly: {out_lkb:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(lkb_admin.join("locked")).unwrap(),
+                "user-concurrent-lock\n",
+                "Codex R45 P1 #1: rollback MUST NEVER unlink Git's lock file!"
+            );
+            let _ = std::fs::remove_file(lkb_admin.join("locked"));
+            cleanup_git_worktree(&git_base, &wt_lkb, br_lkb.as_deref());
+
+            // Codex R45 P1 #2 + R46 P2 #8: Partial `remove_dir_all` with a newly created file MUST
+            // NOT retry recursive deletion, MUST preserve the new file on disk, and MUST report ALL
+            // THREE surviving artifact fields (`remaining_worktree`, `remaining_admin_dir`, `remaining_branch`)!
+            let wo_part_id = format!("wo_r45_part_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let wt_part = dir.join(&wo_part_id);
+            let br_part = format!("equinox/{wo_part_id}");
+            run_g(
+                &git_base,
+                &["worktree", "add", &wt_part.to_string_lossy(), "-b", &br_part, "HEAD"],
+            );
+            record_worktree_base_head(&wt_part).unwrap();
+            let wt_part_admin = git_dir_canonical(&wt_part).unwrap();
+            std::fs::write(wt_part.join("part.txt"), "part\n").unwrap();
+            let diff_part = capture_full_worktree_diff_bytes(&wt_part).unwrap();
+            let sha_part = sha256_bytes(&diff_part);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_part) =
+                persist_worktree_cert_state(&wt_part, &sha_part).unwrap()
+            else {
+                panic!("expected fingerprint");
+            };
+            let partial_rm_cb = |q: &Path| -> std::io::Result<()> {
+                let _ = std::fs::remove_file(q.join("part.txt"));
+                std::fs::write(q.join("raced_new_user_file.txt"), "precious-new-data\n")?;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::DirectoryNotEmpty,
+                    "simulated concurrent new file during remove_dir_all",
+                ))
+            };
+            let hooks_part = WorktreeCleanupTestHooks {
+                before_admin_quarantine: None,
+                after_admin_quarantine: None,
+                remove_q_dir: Some(&partial_rm_cb),
+            };
+            let out_part = try_atomic_quarantine_cleanup_worktree_inner(
+                &git_base,
+                &wt_part,
+                Some(&br_part),
+                &sha_part,
+                &fp_part,
+                Some(&hooks_part),
+            );
+            match out_part {
+                WorktreeCleanupOutcome::Incomplete {
+                    remaining_worktree: Some(rem_wt),
+                    remaining_admin_dir: Some(rem_admin),
+                    remaining_branch: Some(rem_br),
+                    ..
+                } => {
+                    assert_eq!(rem_wt, wt_part);
+                    assert_eq!(rem_admin, wt_part_admin);
+                    assert_eq!(rem_br, br_part);
+                    assert_eq!(
+                        std::fs::read_to_string(rem_wt.join("raced_new_user_file.txt")).unwrap(),
+                        "precious-new-data\n",
+                        "Codex R45 P1 #2: newly created file during partial removal MUST NOT be destroyed by retry!"
+                    );
+                    cleanup_git_worktree(&git_base, &rem_wt, Some(&br_part));
+                }
+                other => panic!(
+                    "Codex R45 P1 #2 + R46 P2 #8: partial deletion MUST return Incomplete with ALL three surviving artifacts, got: {other:?}"
+                ),
+            }
+
+            // Codex R46 P1 #1: Concurrent Git `index` replacement AFTER fingerprinting and BEFORE
+            // admin quarantine MUST be detected via quarantined index validation -> restore BOTH dirs
+            // AND preserve the exact newly staged blob OID!
+            let wo_idx_id = format!("wo_r46_idx_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_idx, br_idx) = create_git_worktree(&git_base, &wo_idx_id).unwrap();
+            std::fs::write(wt_idx.join("idx_base.txt"), "idx-base\n").unwrap();
+            let diff_idx = capture_full_worktree_diff_bytes(&wt_idx).unwrap();
+            let sha_idx = sha256_bytes(&diff_idx);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_idx) =
+                persist_worktree_cert_state(&wt_idx, &sha_idx).unwrap()
+            else {
+                panic!("expected fingerprint");
+            };
+            let staged_blob_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&git_base)
+                    .args(["hash-object", "-w", "--stdin"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .and_then(|mut c| {
+                        use std::io::Write;
+                        c.stdin.as_mut().unwrap().write_all(b"precious-staged-only\n")?;
+                        c.wait_with_output()
+                    })
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            let mutate_index_cb = |orig_admin: &Path| {
+                let idx_str = strip_windows_verbatim_prefix(&orig_admin.join("index"));
+                let status = Command::new("git")
+                    .arg("-C")
+                    .arg(&git_base)
+                    .env("GIT_INDEX_FILE", idx_str)
+                    .args([
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("100644,{staged_blob_oid},staged_only_secret.txt"),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            };
+            let hooks_idx = WorktreeCleanupTestHooks {
+                before_admin_quarantine: Some(&mutate_index_cb),
+                after_admin_quarantine: None,
+                remove_q_dir: None,
+            };
+            let out_idx = try_atomic_quarantine_cleanup_worktree_inner(
+                &git_base,
+                &wt_idx,
+                br_idx.as_deref(),
+                &sha_idx,
+                &fp_idx,
+                Some(&hooks_idx),
+            );
+            assert!(
+                matches!(out_idx, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_idx),
+                "Codex R46 P1 #1: concurrent index mutation before admin quarantine MUST restore worktree cleanly: {out_idx:?}"
+            );
+            let staged_after = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_idx)
+                    .args(["ls-files", "--stage"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .to_string();
+            assert!(
+                staged_after.contains("staged_only_secret.txt")
+                    && staged_after.contains(&staged_blob_oid),
+                "Codex R46/R47 P1 #1: newly staged index entry AND exact blob OID must remain intact after rollback: {staged_after}"
+            );
+            cleanup_git_worktree(&git_base, &wt_idx, br_idx.as_deref());
+
+            // Codex R47 P1 #2: Concurrent detached HEAD update BETWEEN fingerprint validation and
+            // admin quarantine MUST be detected against the certified raw HEAD snapshot captured
+            // DURING fingerprinting -> restore BOTH dirs with the new detached HEAD intact!
+            std::fs::write(git_base.join("r47_head_commit.txt"), "r47-head\n").unwrap();
+            run_g(&git_base, &["add", "r47_head_commit.txt"]);
+            run_g(&git_base, &["commit", "-m", "r47-head-commit"]);
+            let alt_head_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&git_base)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            let wo_hd_id = format!("wo_r47_hd_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_hd, br_hd) = create_git_worktree(&git_base, &wo_hd_id).unwrap();
+            let wt_hd_admin = git_dir_canonical(&wt_hd).unwrap();
+            std::fs::write(wt_hd.join("hd.txt"), "hd\n").unwrap();
+            let diff_hd = capture_full_worktree_diff_bytes(&wt_hd).unwrap();
+            let sha_hd = sha256_bytes(&diff_hd);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_hd) =
+                persist_worktree_cert_state(&wt_hd, &sha_hd).unwrap()
+            else {
+                panic!("expected fingerprint");
+            };
+            let new_head_raw = format!("{alt_head_oid}\n");
+            let mutate_head_cb = |orig_admin: &Path| {
+                // Simulate a concurrent detached HEAD update to an uncertified commit OID
+                // immediately after fingerprint validation and before admin quarantine!
+                let prev_oid = std::fs::read_to_string(orig_admin.join("HEAD")).unwrap();
+                assert_ne!(prev_oid.trim(), "0000000000000000000000000000000000000000");
+                let fake_new_detached = "1111111111111111111111111111111111111111\n";
+                std::fs::write(orig_admin.join("HEAD"), fake_new_detached).unwrap();
+            };
+            let hooks_hd = WorktreeCleanupTestHooks {
+                before_admin_quarantine: Some(&mutate_head_cb),
+                after_admin_quarantine: None,
+                remove_q_dir: None,
+            };
+            let out_hd = try_atomic_quarantine_cleanup_worktree_inner(
+                &git_base,
+                &wt_hd,
+                br_hd.as_deref(),
+                &sha_hd,
+                &fp_hd,
+                Some(&hooks_hd),
+            );
+            assert!(
+                matches!(out_hd, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_hd),
+                "Codex R47 P1 #2: concurrent HEAD mutation after fingerprinting MUST preserve worktree: {out_hd:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_hd_admin.join("HEAD")).unwrap(),
+                "1111111111111111111111111111111111111111\n",
+                "Codex R47 P1 #2: mutated detached HEAD must remain intact after rollback!"
+            );
+            std::fs::write(wt_hd_admin.join("HEAD"), &new_head_raw).unwrap();
+            cleanup_git_worktree(&git_base, &wt_hd, br_hd.as_deref());
+
+            // Codex R47 P1 #1: Legacy named-branch worktree removes worktree + admin dir while
+            // conservatively retaining the legacy named branch (preventing any race against
+            // concurrent `git worktree add --no-checkout <branch>`)!
+            let wo_leg_id = format!("wo_r47_leg_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let wt_leg = dir.join(&wo_leg_id);
+            let br_leg = format!("equinox/{wo_leg_id}");
+            run_g(
+                &git_base,
+                &["worktree", "add", &wt_leg.to_string_lossy(), "-b", &br_leg, "HEAD"],
+            );
+            record_worktree_base_head(&wt_leg).unwrap();
+            std::fs::write(wt_leg.join("leg.txt"), "leg\n").unwrap();
+            let diff_leg = capture_full_worktree_diff_bytes(&wt_leg).unwrap();
+            let sha_leg = sha256_bytes(&diff_leg);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_leg) =
+                persist_worktree_cert_state(&wt_leg, &sha_leg).unwrap()
+            else {
+                panic!("expected fingerprint");
+            };
+            let out_leg = try_atomic_quarantine_cleanup_worktree_inner(
+                &git_base,
+                &wt_leg,
+                Some(&br_leg),
+                &sha_leg,
+                &fp_leg,
+                None,
+            );
+            assert!(
+                matches!(
+                    out_leg,
+                    WorktreeCleanupOutcome::Incomplete {
+                        remaining_worktree: None,
+                        remaining_admin_dir: None,
+                        remaining_branch: Some(ref b),
+                        ..
+                    } if b == &br_leg
+                ),
+                "Codex R47 P1 #1: legacy named branch MUST be conservatively retained and reported: {out_leg:?}"
+            );
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&git_base)
+                    .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{br_leg}")])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "Codex R47 P1 #1: retained legacy named branch must still exist!"
+            );
+            run_g(&git_base, &["branch", "-D", &br_leg]);
+
+            // Codex R47 P2 #4: Full peer verification -> apply -> cleanup regression!
+            // Acquiring `acquire_verify_holds_bounded` creates `<wt-admin-dir>/equinox-verify.lock`
+            // which remains on disk after drop; verify active lock blocks cleanup AND released lock
+            // allows full `WorktreeCleanupOutcome::Cleaned`!
+            let wo_pv_id = format!("wo_r47_pv_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_pv, br_pv) = create_git_worktree(&git_base, &wo_pv_id).unwrap();
+            let wt_pv_admin = git_dir_canonical(&wt_pv).unwrap();
+            let pv_exec_lease = Arc::new(db.try_acquire_work_order_lease(&wo_pv_id).unwrap().unwrap());
+            let rt_r47 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let pv_holds = rt_r47
+                .block_on(acquire_verify_holds_bounded(
+                    &db,
+                    &wt_pv,
+                    true,
+                    &pv_exec_lease,
+                    Instant::now() + Duration::from_secs(5),
+                ))
+                .unwrap()
+                .expect("acquire verify holds for peer worktree");
+            assert!(wt_pv_admin.join("equinox-verify.lock").is_file());
+            assert!(
+                dir_has_any_lock_file(&wt_pv_admin).unwrap(),
+                "Codex R47 P2 #4: actively held equinox-verify.lock MUST block cleanup!"
+            );
+            drop(pv_holds);
+            drop(pv_exec_lease);
+            assert!(
+                wt_pv_admin.join("equinox-verify.lock").is_file()
+                    && !dir_has_any_lock_file(&wt_pv_admin).unwrap(),
+                "Codex R47 P2 #4: released persistent equinox-verify.lock MUST NOT block clean peer worktree!"
+            );
+            std::fs::write(wt_pv.join("peer_verified.txt"), "peer-ok\n").unwrap();
+            let diff_pv = capture_full_worktree_diff_bytes(&wt_pv).unwrap();
+            let sha_pv = sha256_bytes(&diff_pv);
+            persist_worktree_cert_state(&wt_pv, &sha_pv).unwrap();
+            wo.id = wo_pv_id.clone();
+            wo.status = "succeeded".into();
+            wo.frontier_tokens_saved = 12_000;
+            wo.worktree_path = Some(wt_pv.to_string_lossy().to_string());
+            wo.branch_name = br_pv;
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_pv).to_string());
+            wo.verified_patch_sha256 = Some(sha_pv);
+            db.insert_work_order(&wo).unwrap();
+            let rep_pv = apply_worktree_to_repo_detailed(&db, &wo_pv_id).unwrap();
+            assert!(
+                matches!(rep_pv.cleanup, WorktreeCleanupOutcome::Cleaned),
+                "Codex R47 P2 #4: peer-verified worktree with released equinox-verify.lock MUST clean up to Cleaned, got: {:?}",
+                rep_pv.cleanup
+            );
+
+            // Codex R46 P2 #7 + R47 strengthened assertion: Reader-thread spawn failure WITH real
+            // `VerifyHoldHandles` MUST return infra_error without panicking AND release verify holds!
+            let wo_pid_id = format!("wo_r47_pid_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let pid_exec_lease = Arc::new(db.try_acquire_work_order_lease(&wo_pid_id).unwrap().unwrap());
+            let pid_holds = rt_r47
+                .block_on(acquire_verify_holds_bounded(
+                    &db,
+                    &git_base,
+                    true,
+                    &pid_exec_lease,
+                    Instant::now() + Duration::from_secs(5),
+                ))
+                .unwrap()
+                .expect("acquire real verify holds before PID exhaustion test");
+            FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.set(true));
+            let pid_exhaust_out = run_shell_in_dir_with_deadline_cancellable(
+                &git_base,
+                None,
+                "echo should-reap-cleanly",
+                Instant::now() + Duration::from_secs(5),
+                None,
+                Some(pid_holds),
+            );
+            FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.set(false));
+            assert!(
+                !pid_exhaust_out.ok && pid_exhaust_out.infra_error,
+                "Codex R46/R47 P2 #7: I/O reader spawn failure must return infra_error without panicking: {pid_exhaust_out:?}"
+            );
+            // Re-acquiring verify holds immediately proves the holds were released after reaping!
+            let pid_holds_reacquired = rt_r47
+                .block_on(acquire_verify_holds_bounded(
+                    &db,
+                    &git_base,
+                    true,
+                    &pid_exec_lease,
+                    Instant::now() + Duration::from_secs(2),
+                ))
+                .unwrap();
+            assert!(
+                pid_holds_reacquired.is_some(),
+                "Codex R47 P2 #7: verify holds MUST be released cleanly after reader-spawn failure reaps child!"
+            );
+            drop(pid_holds_reacquired);
+            drop(pid_exec_lease);
+
+            // Codex R47 P2 #7: Apply reader-spawn failure BEFORE writing any patch bytes MUST
+            // preserve `status=succeeded` AND `verified_patch_sha256` so the order remains retryable!
+            let wo_ap_io_id = format!("wo_r47_apio_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_apio, br_apio) = create_git_worktree(&git_base, &wo_ap_io_id).unwrap();
+            std::fs::write(wt_apio.join("apio.txt"), "apio-retryable\n").unwrap();
+            let diff_apio = capture_full_worktree_diff_bytes(&wt_apio).unwrap();
+            let sha_apio = sha256_bytes(&diff_apio);
+            persist_worktree_cert_state(&wt_apio, &sha_apio).unwrap();
+            wo.id = wo_ap_io_id.clone();
+            wo.status = "succeeded".into();
+            wo.frontier_tokens_saved = 11_000;
+            wo.worktree_path = Some(wt_apio.to_string_lossy().to_string());
+            wo.branch_name = br_apio;
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_apio).to_string());
+            wo.verified_patch_sha256 = Some(sha_apio.clone());
+            db.insert_work_order(&wo).unwrap();
+            FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.set(true));
+            let io_apply_res = apply_worktree_to_repo_detailed(&db, &wo_ap_io_id);
+            FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.set(false));
+            assert!(io_apply_res.is_err());
+            let after_io_err = db.get_work_order(&wo_ap_io_id).unwrap().unwrap();
+            assert_eq!(
+                after_io_err.status, "succeeded",
+                "Codex R47 P2 #7: pre-write Apply reader-spawn failure MUST restore `succeeded`!"
+            );
+            assert_eq!(
+                after_io_err.verified_patch_sha256.as_deref(),
+                Some(sha_apio.as_str()),
+                "Codex R47 P2 #7: pre-write Apply reader-spawn failure MUST preserve verified_patch_sha256!"
+            );
+            let retry_ok = apply_worktree_to_repo_detailed(&db, &wo_ap_io_id).unwrap();
+            assert!(matches!(retry_ok.cleanup, WorktreeCleanupOutcome::Cleaned));
+            assert_eq!(retry_ok.work_order.frontier_tokens_saved, 11_000);
+
+            // Codex R45 P2 #10: Repo containing an unchanged tracked gitlink/submodule directory
+            // MUST allow certifying & applying an unrelated file patch while preserving the worktree!
+            let sub_src = dir.join("sub_origin");
+            std::fs::create_dir_all(&sub_src).unwrap();
+            run_g(&sub_src, &["init"]);
+            run_g(&sub_src, &["config", "user.email", "t@t.dev"]);
+            run_g(&sub_src, &["config", "user.name", "T"]);
+            std::fs::write(sub_src.join("sub.txt"), "sub-v1\n").unwrap();
+            run_g(&sub_src, &["add", "."]);
+            run_g(&sub_src, &["commit", "-m", "sub-init"]);
+            let sub_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&sub_src)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            run_g(
+                &git_base,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{sub_oid},deps/submod"),
+                ],
+            );
+            std::fs::create_dir_all(git_base.join("deps/submod")).unwrap();
+            run_g(&git_base, &["commit", "-m", "add-unchanged-gitlink"]);
+
+            let wo_sub_id = format!("wo_r45_sub_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_sub, br_sub) = create_git_worktree(&git_base, &wo_sub_id).unwrap();
+            std::fs::write(wt_sub.join("unrelated.txt"), "ok-despite-submod\n").unwrap();
+            let diff_sub = capture_full_worktree_diff_bytes(&wt_sub).unwrap();
+            assert!(!diff_bytes_contains_gitlink_or_submodule(&diff_sub));
+            let sha_sub = sha256_bytes(&diff_sub);
+            assert!(
+                matches!(
+                    persist_worktree_cert_state(&wt_sub, &sha_sub),
+                    Ok(WorktreeCertStateOutcome::PreserveWorktreeRequired(_))
+                ),
+                "Codex R45 P2 #10: unchanged gitlink dir MUST allow cert with PreserveWorktreeRequired!"
+            );
+            wo.id = wo_sub_id.clone();
+            wo.status = "succeeded".into();
+            wo.frontier_tokens_saved = 9_000;
+            wo.worktree_path = Some(wt_sub.to_string_lossy().to_string());
+            wo.branch_name = br_sub.clone();
+            wo.git_diff = Some(String::from_utf8_lossy(&diff_sub).to_string());
+            wo.verified_patch_sha256 = Some(sha_sub);
+            db.insert_work_order(&wo).unwrap();
+            let rep_sub = apply_worktree_to_repo_detailed(&db, &wo_sub_id).unwrap();
+            assert_eq!(rep_sub.work_order.status, "applied");
+            assert_eq!(
+                std::fs::read_to_string(git_base.join("unrelated.txt"))
+                    .unwrap()
+                    .trim(),
+                "ok-despite-submod"
+            );
+            assert!(
+                matches!(rep_sub.cleanup, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_sub),
+                "Codex R45 P2 #10: worktree with unchanged submodule must be preserved intact after Apply: {:?}",
+                rep_sub.cleanup
+            );
+            cleanup_git_worktree(&git_base, &wt_sub, br_sub.as_deref());
+
+            // Create clean repo (ZERO submodules!) with tracked `app.txt` for isolated R48 tests
+            let clean_base = dir.join("r48_clean_base");
+            std::fs::create_dir_all(&clean_base).unwrap();
+            run_g(&clean_base, &["init"]);
+            run_g(&clean_base, &["config", "user.email", "t@t.dev"]);
+            run_g(&clean_base, &["config", "user.name", "T"]);
+            std::fs::write(clean_base.join("app.txt"), "v1\n").unwrap();
+            run_g(&clean_base, &["add", "."]);
+            run_g(&clean_base, &["commit", "-m", "init"]);
+
+            // Codex R48 P1 #1: Independently staged content (Stage B + Working-Tree C on tracked
+            // `app.txt` -> `MM`) AND read-only certification diff capture:
+            // 1) `capture_full_worktree_diff_bytes` MUST NOT mutate the worktree's real Git index
+            //    with intent-to-add entries for untracked files.
+            // 2) Staging version B of tracked `app.txt` and then modifying working copy to version C
+            //    MUST yield `PreserveWorktreeRequired` during certification (for staged divergence,
+            //    NOT submodules!), apply C cleanly to `clean_base`, preserve the worktree
+            //    (`PreservedAt`), and keep version B's exact blob OID intact in `ls-files --stage`!
+            let wo_stg_id = format!("wo_r48_stg_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_stg, br_stg) = create_git_worktree(&clean_base, &wo_stg_id).unwrap();
+            std::fs::write(wt_stg.join("untracked_ro_check.txt"), "ro-check\n").unwrap();
+            let _ = capture_full_worktree_diff_bytes(&wt_stg).unwrap();
+            let idx_after_ro = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_stg)
+                    .args(["ls-files", "--stage"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .to_string();
+            assert!(
+                !idx_after_ro.contains("untracked_ro_check.txt"),
+                "Codex R48 P1 #1: capture_full_worktree_diff_bytes MUST NOT mutate real worktree index: {idx_after_ro}"
+            );
+            let _ = std::fs::remove_file(wt_stg.join("untracked_ro_check.txt"));
+
+            std::fs::write(wt_stg.join("app.txt"), "stage-B-precious\n").unwrap();
+            run_g(&wt_stg, &["add", "app.txt"]);
+            let stage_b_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_stg)
+                    .args(["rev-parse", ":app.txt"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            std::fs::write(wt_stg.join("app.txt"), "worktree-C-applied\n").unwrap();
+            let diff_stg = capture_full_worktree_diff_bytes(&wt_stg).unwrap();
+            let sha_stg = sha256_bytes(&diff_stg);
+            match persist_worktree_cert_state(&wt_stg, &sha_stg).unwrap() {
+                WorktreeCertStateOutcome::PreserveWorktreeRequired(reason) => {
+                    assert!(
+                        reason.contains("staged"),
+                        "Codex R48 P1 #1: expected staged-content preservation reason, got: {reason}"
+                    );
+                }
+                other => panic!(
+                    "Codex R48 P1 #1: Stage B + Working-Tree C (`MM`) MUST certify with PreserveWorktreeRequired, got: {other:?}"
+                ),
+            }
+            let mut wo_stg = wo.clone();
+            wo_stg.id = wo_stg_id.clone();
+            wo_stg.repo_path = clean_base.to_string_lossy().to_string();
+            wo_stg.status = "succeeded".into();
+            wo_stg.frontier_tokens_saved = 8_500;
+            wo_stg.worktree_path = Some(wt_stg.to_string_lossy().to_string());
+            wo_stg.branch_name = br_stg.clone();
+            wo_stg.git_diff = Some(String::from_utf8_lossy(&diff_stg).to_string());
+            wo_stg.verified_patch_sha256 = Some(sha_stg);
+            db.insert_work_order(&wo_stg).unwrap();
+            let rep_stg = apply_worktree_to_repo_detailed(&db, &wo_stg_id).unwrap();
+            assert_eq!(rep_stg.work_order.status, "applied");
+            assert_eq!(
+                std::fs::read_to_string(clean_base.join("app.txt"))
+                    .unwrap()
+                    .trim(),
+                "worktree-C-applied"
+            );
+            assert!(
+                matches!(rep_stg.cleanup, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_stg),
+                "Codex R48 P1 #1: worktree with independent staged version B MUST be preserved after Apply: {:?}",
+                rep_stg.cleanup
+            );
+            let stg_ls_after = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_stg)
+                    .args(["ls-files", "--stage", "app.txt"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .to_string();
+            assert!(
+                stg_ls_after.contains(&stage_b_oid),
+                "Codex R48 P1 #1: staged version B blob OID `{stage_b_oid}` MUST remain intact in worktree index: {stg_ls_after}"
+            );
+            cleanup_git_worktree(&clean_base, &wt_stg, br_stg.as_deref());
+            run_g(&clean_base, &["checkout", "--", "app.txt"]);
+
+            // Codex R48 P1 #2: Private worktree ref (`refs/worktree/rescue`) pointing to an
+            // unreachable commit created right before admin quarantine MUST trigger full rollback
+            // (`PreservedAt`) keeping the private ref and commit OID intact!
+            let clean_tree_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&clean_base)
+                    .args(["rev-parse", "HEAD^{tree}"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            let clean_rescue_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&clean_base)
+                    .args(["commit-tree", &clean_tree_oid, "-m", "r48-rescue"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            let wo_ref_id = format!("wo_r48_ref_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_ref, br_ref) = create_git_worktree(&clean_base, &wo_ref_id).unwrap();
+            let wt_ref_admin = git_dir_canonical(&wt_ref).unwrap();
+            std::fs::write(wt_ref.join("ref_patch.txt"), "ok\n").unwrap();
+            let diff_ref = capture_full_worktree_diff_bytes(&wt_ref).unwrap();
+            let sha_ref = sha256_bytes(&diff_ref);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_ref) =
+                persist_worktree_cert_state(&wt_ref, &sha_ref).unwrap()
+            else {
+                panic!("expected clean detached worktree fingerprint");
+            };
+            let create_private_ref_cb = |orig_admin: &Path| {
+                let rescue_dir = orig_admin.join("refs").join("worktree");
+                std::fs::create_dir_all(&rescue_dir).unwrap();
+                std::fs::write(
+                    rescue_dir.join("rescue"),
+                    format!("{clean_rescue_oid}\n"),
+                )
+                .unwrap();
+            };
+            let hooks_ref = WorktreeCleanupTestHooks {
+                before_admin_quarantine: Some(&create_private_ref_cb),
+                after_admin_quarantine: None,
+                remove_q_dir: None,
+            };
+            let out_ref = try_atomic_quarantine_cleanup_worktree_inner(
+                &clean_base,
+                &wt_ref,
+                br_ref.as_deref(),
+                &sha_ref,
+                &fp_ref,
+                Some(&hooks_ref),
+            );
+            assert!(
+                matches!(out_ref, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_ref),
+                "Codex R48 P1 #2: private ref `refs/worktree/rescue` MUST trigger rollback PreservedAt: {out_ref:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_ref_admin.join("refs").join("worktree").join("rescue"))
+                    .unwrap()
+                    .trim(),
+                clean_rescue_oid,
+                "Codex R48 P1 #2: private worktree ref OID MUST survive rollback intact!"
+            );
+            // Also verify detached reflog (`logs/HEAD`) / `ORIG_HEAD` containing an orphaned commit
+            // before certification marks the worktree `PreserveWorktreeRequired`!
+            let wo_rl_id = format!("wo_r48_rl_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_rl, br_rl) = create_git_worktree(&clean_base, &wo_rl_id).unwrap();
+            std::fs::write(wt_rl.join("orphan.txt"), "orphan-commit\n").unwrap();
+            run_g(&wt_rl, &["add", "orphan.txt"]);
+            run_g(&wt_rl, &["commit", "-m", "temp-detached-commit"]);
+            run_g(&wt_rl, &["reset", "--hard", "HEAD~1"]);
+            std::fs::write(wt_rl.join("after_reset.txt"), "patch\n").unwrap();
+            let diff_rl = capture_full_worktree_diff_bytes(&wt_rl).unwrap();
+            let sha_rl = sha256_bytes(&diff_rl);
+            assert!(
+                matches!(
+                    persist_worktree_cert_state(&wt_rl, &sha_rl),
+                    Ok(WorktreeCertStateOutcome::PreserveWorktreeRequired(_))
+                ),
+                "Codex R48 P1 #2: orphaned detached commit in logs/HEAD / ORIG_HEAD MUST require preserving worktree!"
+            );
+            cleanup_git_worktree(&clean_base, &wt_rl, br_rl.as_deref());
+            cleanup_git_worktree(&clean_base, &wt_ref, br_ref.as_deref());
+
+            // Codex R48 P2 #3: Fault-inject SQLite failure on `release_applying_claim_to_succeeded`
+            // during pre-write Apply reader-spawn failure -> row MUST remain `applying_pre` (NEVER
+            // `applying_post` or `failed`), preserving `verified_patch_sha256`, and subsequent retry
+            // MUST recover via `reconcile_abandoned_apply_under_lease` and succeed (`Cleaned`)!
+            let wo_r48_sql_id = format!("wo_r48_sql_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_sql, br_sql) = create_git_worktree(&clean_base, &wo_r48_sql_id).unwrap();
+            std::fs::write(wt_sql.join("sql_retry.txt"), "retry-after-sqlite-fault\n").unwrap();
+            let diff_sql = capture_full_worktree_diff_bytes(&wt_sql).unwrap();
+            let sha_sql = sha256_bytes(&diff_sql);
+            persist_worktree_cert_state(&wt_sql, &sha_sql).unwrap();
+            let mut wo_sql = wo.clone();
+            wo_sql.id = wo_r48_sql_id.clone();
+            wo_sql.repo_path = clean_base.to_string_lossy().to_string();
+            wo_sql.status = "succeeded".into();
+            wo_sql.frontier_tokens_saved = 7_700;
+            wo_sql.worktree_path = Some(wt_sql.to_string_lossy().to_string());
+            wo_sql.branch_name = br_sql;
+            wo_sql.git_diff = Some(String::from_utf8_lossy(&diff_sql).to_string());
+            wo_sql.verified_patch_sha256 = Some(sha_sql.clone());
+            db.insert_work_order(&wo_sql).unwrap();
+
+            let fault_conn = rusqlite::Connection::open(dir.join("cert_fp.db")).unwrap();
+            fault_conn
+                .execute_batch(
+                    "CREATE TRIGGER eqx_r48_fail_release
+                     BEFORE UPDATE ON work_orders
+                     WHEN OLD.status = 'applying_pre' AND NEW.status = 'succeeded'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated SQLITE_BUSY on release_applying_claim_to_succeeded');
+                     END;",
+                )
+                .unwrap();
+            FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.set(true));
+            let sql_fault_res = apply_worktree_to_repo_detailed(&db, &wo_r48_sql_id);
+            FORCE_IO_THREAD_SPAWN_FAIL.with(|c| c.set(false));
+            assert!(
+                sql_fault_res.is_err(),
+                "Codex R48 P2 #3: injected reader-spawn failure must return Err"
+            );
+            let stuck_row = db.get_work_order(&wo_r48_sql_id).unwrap().unwrap();
+            assert_eq!(
+                stuck_row.status, "applying_pre",
+                "Codex R48 P2 #3: failed pre-write release MUST leave row in `applying_pre` (NEVER `applying_post`/`failed`!)"
+            );
+            assert_eq!(
+                stuck_row.verified_patch_sha256.as_deref(),
+                Some(sha_sql.as_str()),
+                "Codex R48 P2 #3: verified_patch_sha256 MUST stay intact while in `applying_pre`!"
+            );
+            fault_conn
+                .execute_batch("DROP TRIGGER eqx_r48_fail_release;")
+                .unwrap();
+            drop(fault_conn);
+            let recovered_ok = apply_worktree_to_repo_detailed(&db, &wo_r48_sql_id).unwrap();
+            assert_eq!(recovered_ok.work_order.status, "applied");
+            assert!(
+                matches!(recovered_ok.cleanup, WorktreeCleanupOutcome::Cleaned),
+                "Codex R48 P2 #3: retry after SQLite fault recovery MUST succeed and clean up: {:?}",
+                recovered_ok.cleanup
+            );
+            assert_eq!(recovered_ok.work_order.frontier_tokens_saved, 7_700);
+
+            // Codex R49 P1 #1: Detached commit B + `git reset --mixed HEAD` (so `ORIG_HEAD == HEAD`)
+            // + unstaged edit C MUST certify with `PreserveWorktreeRequired` (NOT `Fingerprinted`),
+            // apply A->C cleanly, preserve the worktree (`PreservedAt`), and keep commit B reachable!
+            let wo_r49_det_id = format!("wo_r49_det_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_det, br_det) = create_git_worktree(&clean_base, &wo_r49_det_id).unwrap();
+            std::fs::write(wt_det.join("app.txt"), "commit-B-precious\n").unwrap();
+            run_g(&wt_det, &["add", "app.txt"]);
+            run_g(&wt_det, &["commit", "-m", "detached-commit-B"]);
+            let commit_b_oid = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_det)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            run_g(&wt_det, &["reset", "--mixed", "HEAD"]);
+            std::fs::write(wt_det.join("app.txt"), "worktree-C-final\n").unwrap();
+            let diff_det = capture_full_worktree_diff_bytes(&wt_det).unwrap();
+            let sha_det = sha256_bytes(&diff_det);
+            assert!(
+                matches!(
+                    persist_worktree_cert_state(&wt_det, &sha_det).unwrap(),
+                    WorktreeCertStateOutcome::PreserveWorktreeRequired(_)
+                ),
+                "Codex R49 P1 #1: detached commit B beyond equinox_base_head MUST require preserving worktree!"
+            );
+            let mut wo_det = wo.clone();
+            wo_det.id = wo_r49_det_id.clone();
+            wo_det.repo_path = clean_base.to_string_lossy().to_string();
+            wo_det.status = "succeeded".into();
+            wo_det.frontier_tokens_saved = 6_200;
+            wo_det.worktree_path = Some(wt_det.to_string_lossy().to_string());
+            wo_det.branch_name = br_det.clone();
+            wo_det.git_diff = Some(String::from_utf8_lossy(&diff_det).to_string());
+            wo_det.verified_patch_sha256 = Some(sha_det);
+            db.insert_work_order(&wo_det).unwrap();
+            let rep_det = apply_worktree_to_repo_detailed(&db, &wo_r49_det_id).unwrap();
+            assert_eq!(rep_det.work_order.status, "applied");
+            assert_eq!(
+                std::fs::read_to_string(clean_base.join("app.txt"))
+                    .unwrap()
+                    .trim(),
+                "worktree-C-final"
+            );
+            assert!(
+                matches!(rep_det.cleanup, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_det),
+                "Codex R49 P1 #1: detached commit B worktree MUST be preserved after Apply: {:?}",
+                rep_det.cleanup
+            );
+            let det_head_after = String::from_utf8_lossy(
+                &Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_det)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_string();
+            assert_eq!(
+                det_head_after, commit_b_oid,
+                "Codex R49 P1 #1: detached commit B must stay intact as worktree HEAD!"
+            );
+            cleanup_git_worktree(&clean_base, &wt_det, br_det.as_deref());
+            run_g(&clean_base, &["checkout", "--", "app.txt"]);
+
+            // Codex R49 P2 #3: Equinox's own hydration manifests (`equinox_hydrated_links.json` and
+            // `equinox_hydrated_files.json`) inside `<wt-admin-dir>` MUST be allowed by the strict
+            // admin allowlist so hydrated worktrees still auto-clean cleanly to `Cleaned`!
+            let wo_r49_hyd_id = format!("wo_r49_hyd_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_hyd, br_hyd) = create_git_worktree(&clean_base, &wo_r49_hyd_id).unwrap();
+            let wt_hyd_admin = git_dir_canonical(&wt_hyd).unwrap();
+            std::fs::write(wt_hyd_admin.join("equinox_hydrated_links.json"), "[]\n").unwrap();
+            std::fs::write(wt_hyd_admin.join("equinox_hydrated_files.json"), "{}\n").unwrap();
+            std::fs::write(wt_hyd.join("hyd_clean.txt"), "hydrated-ok\n").unwrap();
+            let diff_hyd = capture_full_worktree_diff_bytes(&wt_hyd).unwrap();
+            let sha_hyd = sha256_bytes(&diff_hyd);
+            assert!(
+                matches!(
+                    persist_worktree_cert_state(&wt_hyd, &sha_hyd).unwrap(),
+                    WorktreeCertStateOutcome::Fingerprinted(_)
+                ),
+                "Codex R49 P2 #3: Equinox hydration manifests MUST NOT block clean auto-cleanup fingerprinting!"
+            );
+            let mut wo_hyd = wo.clone();
+            wo_hyd.id = wo_r49_hyd_id.clone();
+            wo_hyd.repo_path = clean_base.to_string_lossy().to_string();
+            wo_hyd.status = "succeeded".into();
+            wo_hyd.frontier_tokens_saved = 5_100;
+            wo_hyd.worktree_path = Some(wt_hyd.to_string_lossy().to_string());
+            wo_hyd.branch_name = br_hyd;
+            wo_hyd.git_diff = Some(String::from_utf8_lossy(&diff_hyd).to_string());
+            wo_hyd.verified_patch_sha256 = Some(sha_hyd);
+            db.insert_work_order(&wo_hyd).unwrap();
+            let rep_hyd = apply_worktree_to_repo_detailed(&db, &wo_r49_hyd_id).unwrap();
+            assert!(
+                matches!(rep_hyd.cleanup, WorktreeCleanupOutcome::Cleaned),
+                "Codex R49 P2 #3: hydrated worktree with Equinox manifests MUST auto-clean to Cleaned: {:?}",
+                rep_hyd.cleanup
+            );
+
+            // Codex R51 P2 #5: Linux `/proc/<pid>/stat` PF_FORKNOEXEC (0x40) parser regression
+            assert_eq!(
+                linux_parse_proc_stat_forknoexec(
+                    b"12345 (git (helper)) Z 12344 12345 12344 0 -1 4194368 0 0"
+                ),
+                Some(true),
+                "Codex R51 P2 #5: PF_FORKNOEXEC (0x40) set on pre-exec zombie must parse Some(true)"
+            );
+            assert_eq!(
+                linux_parse_proc_stat_forknoexec(
+                    b"12345 (git) S 12344 12345 12344 0 -1 4194304 0 0"
+                ),
+                Some(false),
+                "Codex R51 P2 #5: PF_FORKNOEXEC cleared after execve must parse Some(false)"
+            );
+
+            // Codex R52 P2 #4: `finalize_applied_work_order` failure (e.g., SQLite trigger aborting
+            // `applying_post -> applied`) MUST NOT have already deleted the worktree on disk!
+            let wo_r52_fin_id = format!("wo_r52_fin_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_fin, br_fin) = create_git_worktree(&clean_base, &wo_r52_fin_id).unwrap();
+            std::fs::write(wt_fin.join("fin_guard.txt"), "keep-until-finalized\n").unwrap();
+            let diff_fin = capture_full_worktree_diff_bytes(&wt_fin).unwrap();
+            let sha_fin = sha256_bytes(&diff_fin);
+            persist_worktree_cert_state(&wt_fin, &sha_fin).unwrap();
+            let mut wo_fin = wo.clone();
+            wo_fin.id = wo_r52_fin_id.clone();
+            wo_fin.repo_path = clean_base.to_string_lossy().to_string();
+            wo_fin.status = "succeeded".into();
+            wo_fin.frontier_tokens_saved = 4_400;
+            wo_fin.worktree_path = Some(wt_fin.to_string_lossy().to_string());
+            wo_fin.branch_name = br_fin.clone();
+            wo_fin.git_diff = Some(String::from_utf8_lossy(&diff_fin).to_string());
+            wo_fin.verified_patch_sha256 = Some(sha_fin);
+            db.insert_work_order(&wo_fin).unwrap();
+            let fin_conn = rusqlite::Connection::open(dir.join("cert_fp.db")).unwrap();
+            fin_conn
+                .execute_batch(
+                    "CREATE TRIGGER eqx_r52_abort_applied
+                     BEFORE UPDATE ON work_orders
+                     WHEN NEW.status = 'applied'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated SQLite failure finalizing applied');
+                     END;",
+                )
+                .unwrap();
+            let fin_res = apply_worktree_to_repo_detailed(&db, &wo_r52_fin_id);
+            fin_conn
+                .execute_batch("DROP TRIGGER eqx_r52_abort_applied;")
+                .unwrap();
+            drop(fin_conn);
+            assert!(
+                fin_res.is_err(),
+                "Codex R52 P2 #4: aborted finalize_applied_work_order must return Err"
+            );
+            assert!(
+                wt_fin.exists() && wt_fin.join("fin_guard.txt").is_file(),
+                "Codex R52 P2 #4: worktree MUST remain intact on disk when finalize_applied_work_order fails!"
+            );
+            cleanup_git_worktree(&clean_base, &wt_fin, br_fin.as_deref());
+            let _ = std::fs::remove_file(clean_base.join("fin_guard.txt"));
+
+            // Codex R52 P2 #7 (Windows NTFS): Alternate Data Stream added AFTER certification
+            // (e.g., `app.txt:precious`) MUST be detected by `FindFirstStreamW` during cleanup
+            // and preserve BOTH the worktree AND the named stream intact!
+            #[cfg(windows)]
+            {
+                let wo_r52_ads_id =
+                    format!("wo_r52_ads_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let (wt_ads, br_ads) = create_git_worktree(&clean_base, &wo_r52_ads_id).unwrap();
+                std::fs::write(wt_ads.join("ads_patch.txt"), "ads-ok\n").unwrap();
+                let diff_ads = capture_full_worktree_diff_bytes(&wt_ads).unwrap();
+                let sha_ads = sha256_bytes(&diff_ads);
+                let WorktreeCertStateOutcome::Fingerprinted(fp_ads) =
+                    persist_worktree_cert_state(&wt_ads, &sha_ads).unwrap()
+                else {
+                    panic!("expected clean fingerprint before adding NTFS ADS");
+                };
+                let ads_stream_path = format!("{}:precious", wt_ads.join("app.txt").display());
+                if std::fs::write(&ads_stream_path, b"keep-ntfs-ads").is_ok() {
+                    let out_ads = try_atomic_quarantine_cleanup_worktree_inner(
+                        &clean_base,
+                        &wt_ads,
+                        br_ads.as_deref(),
+                        &sha_ads,
+                        &fp_ads,
+                        None,
+                    );
+                    assert!(
+                        matches!(out_ads, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_ads),
+                        "Codex R52 P2 #7: post-certification NTFS Alternate Data Stream MUST preserve worktree: {out_ads:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&ads_stream_path).unwrap(),
+                        "keep-ntfs-ads",
+                        "Codex R52 P2 #7: NTFS Alternate Data Stream content MUST survive intact!"
+                    );
+                    // Pre-certification ADS must ALSO return PreserveWorktreeRequired!
+                    assert!(
+                        matches!(
+                            persist_worktree_cert_state(&wt_ads, &sha_ads).unwrap(),
+                            WorktreeCertStateOutcome::PreserveWorktreeRequired(_)
+                        ),
+                        "Codex R52 P2 #7: pre-existing NTFS Alternate Data Stream MUST require preserving worktree!"
+                    );
+                }
+                cleanup_git_worktree(&clean_base, &wt_ads, br_ads.as_deref());
+            }
+
+            // Codex R50 P1 #2 + R51 P1 #1: File written into `.eqx_cleanup_*` (`q_dir`) AFTER
+            // `validated_quarantine` (via `after_admin_quarantine`) MUST mismatch `certified_fs_tree_digest`
+            // (bound inside `expected_cert_fp`!) -> rollback BOTH dirs (`PreservedAt`) and preserve
+            // `precious.txt` intact!
+            let wo_r50_post_id = format!("wo_r50_post_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_post, br_post) = create_git_worktree(&clean_base, &wo_r50_post_id).unwrap();
+            std::fs::write(wt_post.join("post_patch.txt"), "patch\n").unwrap();
+            let diff_post = capture_full_worktree_diff_bytes(&wt_post).unwrap();
+            let sha_post = sha256_bytes(&diff_post);
+            let WorktreeCertStateOutcome::Fingerprinted(fp_post) =
+                persist_worktree_cert_state(&wt_post, &sha_post).unwrap()
+            else {
+                panic!("expected clean fingerprint");
+            };
+            let write_after_fp_cb = |_orig_admin: &Path, _q_admin: &Path, q_dir: &Path| {
+                std::fs::write(q_dir.join("precious.txt"), "written-after-fingerprint\n").unwrap();
+            };
+            let hooks_post = WorktreeCleanupTestHooks {
+                before_admin_quarantine: None,
+                after_admin_quarantine: Some(&write_after_fp_cb),
+                remove_q_dir: None,
+            };
+            let out_post = try_atomic_quarantine_cleanup_worktree_inner(
+                &clean_base,
+                &wt_post,
+                br_post.as_deref(),
+                &sha_post,
+                &fp_post,
+                Some(&hooks_post),
+            );
+            assert!(
+                matches!(out_post, WorktreeCleanupOutcome::PreservedAt { ref path, .. } if path == &wt_post),
+                "Codex R50 P1 #2: write into `.eqx_cleanup_*` after fingerprinting MUST rollback to PreservedAt: {out_post:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_post.join("precious.txt")).unwrap(),
+                "written-after-fingerprint\n",
+                "Codex R50 P1 #2: `precious.txt` written after fingerprinting MUST survive intact!"
+            );
+            cleanup_git_worktree(&clean_base, &wt_post, br_post.as_deref());
+
+            // Live smoke fix regression: `overlay_dirty_workspace_baseline_into_worktree` commits
+            // a dirty baseline into the detached worktree and MUST remove its own synthetic
+            // `COMMIT_EDITMSG` so `persist_worktree_cert_state` returns `Fingerprinted` and Apply
+            // cleans up to `WorktreeCleanupOutcome::Cleaned`!
+            std::fs::write(clean_base.join("app.txt"), "dirty-uncommitted-baseline\n").unwrap();
+            let wo_ovc_id = format!("wo_r52_ovc_{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let (wt_ovc, br_ovc) = create_git_worktree(&clean_base, &wo_ovc_id).unwrap();
+            let synced = overlay_dirty_workspace_baseline_into_worktree(
+                &clean_base,
+                &clean_base,
+                &wt_ovc,
+                &wt_ovc,
+                &["ovc_target.txt".to_string()],
+            )
+            .unwrap();
+            assert!(
+                synced.iter().any(|s| s == "app.txt"),
+                "expected dirty tracked app.txt to be overlaid into baseline: {synced:?}"
+            );
+            assert!(
+                !git_dir_canonical(&wt_ovc).unwrap().join("COMMIT_EDITMSG").exists(),
+                "synthetic Equinox COMMIT_EDITMSG must be cleaned up after baseline overlay commit"
+            );
+            std::fs::write(wt_ovc.join("ovc_target.txt"), "ovc-patch\n").unwrap();
+            let diff_ovc = capture_full_worktree_diff_bytes(&wt_ovc).unwrap();
+            let sha_ovc = sha256_bytes(&diff_ovc);
+            let ovc_cert = persist_worktree_cert_state(&wt_ovc, &sha_ovc).unwrap();
+            assert!(
+                matches!(ovc_cert, WorktreeCertStateOutcome::Fingerprinted(_)),
+                "dirty-baseline overlaid worktree MUST certify as Fingerprinted for clean auto-cleanup, got: {ovc_cert:?}"
+            );
+            let mut wo_ovc = wo.clone();
+            wo_ovc.id = wo_ovc_id.clone();
+            wo_ovc.repo_path = clean_base.to_string_lossy().to_string();
+            wo_ovc.status = "succeeded".into();
+            wo_ovc.frontier_tokens_saved = 5_500;
+            wo_ovc.worktree_path = Some(wt_ovc.to_string_lossy().to_string());
+            wo_ovc.branch_name = br_ovc;
+            wo_ovc.git_diff = Some(String::from_utf8_lossy(&diff_ovc).to_string());
+            wo_ovc.verified_patch_sha256 = Some(sha_ovc);
+            db.insert_work_order(&wo_ovc).unwrap();
+            let rep_ovc = apply_worktree_to_repo_detailed(&db, &wo_ovc_id).unwrap();
+            assert!(
+                matches!(rep_ovc.cleanup, WorktreeCleanupOutcome::Cleaned),
+                "dirty-baseline overlaid worktree MUST clean up to Cleaned after Apply: {:?}",
+                rep_ovc.cleanup
+            );
+            run_g(&clean_base, &["checkout", "--", "app.txt"]);
+            let _ = std::fs::remove_file(clean_base.join("ovc_target.txt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
