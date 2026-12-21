@@ -2238,3 +2238,102 @@ html.js-reveal [data-reveal]:not(.in) { opacity: 0; transform: translateY(16px);
   font-size: 0.78rem;
   color: var(--ink-2);
 }
+
+/* Glass-Box Privacy, Open Source & Empirical Benchmark Pledge */
+.gb-pledge {
+  margin-top: 40px;
+  padding: 28px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.gb-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--line-2);
+}
+.gb-kicker {
+  font: 600 0.7rem / 1.2 var(--font-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  margin: 0 0 8px;
+}
+.gb-title {
+  font: 500 1.45rem / 1.2 var(--font-display, Georgia, serif);
+  color: var(--ink);
+  margin: 0 0 10px;
+  max-width: 34ch;
+}
+.gb-lede {
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--ink-2);
+  max-width: 68ch;
+  margin: 0;
+}
+.gb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.gb-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  padding: 22px 0;
+}
+.gb-col-label {
+  font: 600 0.72rem / 1.2 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  margin-bottom: 12px;
+}
+.gb-col-label.gb-ok {
+  color: #5ee39a;
+}
+.gb-col-label.gb-no {
+  color: #f38a8a;
+}
+.gb-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+.gb-list strong {
+  color: var(--ink);
+}
+.gb-sample {
+  border-top: 1px solid var(--line-2);
+  padding-top: 16px;
+}
+.gb-sample summary {
+  cursor: pointer;
+  font: 500 0.82rem / 1.4 var(--font-mono);
+  color: var(--ink);
+}
+.gb-code {
+  margin: 12px 0 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  font: 400 0.75rem / 1.55 var(--font-mono);
+  color: var(--ink-2);
+  overflow-x: auto;
+}
+@media (max-width: 820px) {
+  .gb-pledge { padding: 20px; }
+  .gb-grid { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+}

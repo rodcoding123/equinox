@@ -6345,6 +6345,10 @@ pub async fn run_onboard_cli(
         "Summary  : Connected {} client(s). Launch Studio with `equinox serve --open` or undo cleanly with `equinox uninstall --restore`.",
         connected.len()
     ));
+    lines.push(
+        "Open Bench: Telemetry is OFF by default. When Studio opens, you can inspect your exact JSON payload (numbers & enums only, zero code/paths) and opt in to help build the open eqx-bench/v1 AI benchmark."
+            .to_string(),
+    );
     Ok(lines.join("\n"))
 }
 

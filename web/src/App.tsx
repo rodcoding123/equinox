@@ -38,6 +38,7 @@ import {
   prefetchTab,
 } from './cache';
 import { Overlay } from './components/Overlay';
+import { BetaWelcomeModal } from './components/BetaWelcomeModal';
 import { hasActiveFocusTrap, registerNonModalOverlay } from './hooks/useFocusTrap';
 import { useLocale } from './i18n';
 import {
@@ -176,7 +177,7 @@ export default function App() {
   }, [locale]);
 
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
-  const [betaConsentVisible, setBetaConsentVisible] = useState(false);
+  const [betaWelcomeOpen, setBetaWelcomeOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -184,7 +185,7 @@ export default function App() {
       .telemetryConfig()
       .then((cfg) => {
         if (active && !cfg.prompted_beta_consent && cfg.level === 'off') {
-          setBetaConsentVisible(true);
+          setBetaWelcomeOpen(true);
         }
       })
       .catch(() => {});
@@ -658,7 +659,7 @@ export default function App() {
       }
       // Suspend global single-key navigation (`1`/`2`/`3`/`?`) whenever ANY modal, drawer, palette, or menu holds focus!
       const tag = (e.target as HTMLElement | null)?.tagName;
-      const modalActive = cmdOpen || Boolean(settingsTab) || qrOpen || menuOpen || scopeMenuOpen || hasActiveFocusTrap();
+      const modalActive = cmdOpen || Boolean(settingsTab) || betaWelcomeOpen || qrOpen || menuOpen || scopeMenuOpen || hasActiveFocusTrap();
       if (
         e.metaKey ||
         e.ctrlKey ||
@@ -686,7 +687,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cmdOpen, settingsTab, qrOpen, menuOpen, scopeMenuOpen, shortcutsOpen]);
+  }, [cmdOpen, settingsTab, betaWelcomeOpen, qrOpen, menuOpen, scopeMenuOpen, shortcutsOpen]);
 
   useEffect(() => {
     loadCore(refreshTick > 0);
@@ -1170,84 +1171,6 @@ export default function App() {
 
       {/* Main Content */}
       <main className="st-main">
-        {betaConsentVisible && (
-          <div
-            className="st-panel"
-            role="region"
-            aria-label={t('Convite de diagnósticos do Beta', 'Beta diagnostics invite')}
-            style={{
-              marginBottom: 14,
-              padding: '12px 16px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-              borderColor: 'var(--eq-line)',
-            }}
-          >
-            <div style={{ minWidth: 220, flex: '1 1 320px' }}>
-              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--eq-ink)' }}>
-                {t(
-                  'Ajude a calibrar GPUs reais e construir um benchmark empírico de IA',
-                  'Help calibrate real GPUs & build an empirical AI benchmark'
-                )}
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--eq-ink-2)', marginTop: 2 }}>
-                {t(
-                  'Desligado por padrão. Compartilhe apenas métricas anônimas de hardware, carga e verificação (zero código, prompts ou nomes de projetos).',
-                  'Off by default. Share anonymous hardware, system load & verification metrics only (zero code, prompts, or project names).'
-                )}
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="eq-btn primary sm"
-                onClick={async () => {
-                  try {
-                    await api.telemetryUpdateConfig({
-                      level: 'beta_diagnostics',
-                      prompted_beta_consent: true,
-                    });
-                    setBetaConsentVisible(false);
-                    showToast(
-                      t(
-                        'Diagnóstico do Beta ativado. Você pode ver o JSON ou desligar a qualquer hora em Ajustes.',
-                        'Beta diagnostics enabled. Inspect the exact JSON or turn off anytime in Settings.'
-                      )
-                    );
-                  } catch {
-                    showToast(t('Falha ao salvar preferência.', 'Failed to save preference.'));
-                  }
-                }}
-              >
-                {t('Ativar Beta Diagnóstico', 'Enable Beta Diagnostics')}
-              </button>
-              <button
-                type="button"
-                className="eq-btn soft sm"
-                onClick={() => {
-                  setBetaConsentVisible(false);
-                  setSettingsTab('privacy');
-                }}
-              >
-                {t('Ver JSON primeiro', 'Inspect JSON first')}
-              </button>
-              <button
-                type="button"
-                className="eq-btn ghost sm"
-                onClick={async () => {
-                  setBetaConsentVisible(false);
-                  await api.telemetryUpdateConfig({ prompted_beta_consent: true }).catch(() => {});
-                }}
-              >
-                {t('Manter desligado', 'Keep off')}
-              </button>
-            </div>
-          </div>
-        )}
-
         {projectScope && (
           <div className="st-scope-banner" role="region" aria-label={t('Filtro de projeto ativo', 'Active project scope')}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
@@ -1360,6 +1283,14 @@ export default function App() {
           </ViewErrorBoundary>
         )}
       </main>
+
+      {/* First-run Glass-Box Welcome Modal (shown once when telemetry is off & unprompted) */}
+      <BetaWelcomeModal
+        open={betaWelcomeOpen && !settingsTab}
+        onComplete={() => setBetaWelcomeOpen(false)}
+        onDismissOffline={() => setBetaWelcomeOpen(false)}
+        onToast={showToast}
+      />
 
       {/* Settings Modal Sheet (rendered inside <Overlay> portal) */}
       {settingsTab && (

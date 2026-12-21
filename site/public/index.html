@@ -6,7 +6,7 @@
     <title>Equinox — One local hub for Claude Code, Codex, Gemini &amp; your GPU</title>
     <meta
       name="description"
-      content="An 18 MB Rust daemon on localhost. Claude Code, Codex, and Gemini share one memory, file leases, and handoffs; small jobs run on your own GPU for $0 in API fees. MIT source, no account, no daemon telemetry."
+      content="An 18 MB Rust daemon on localhost. Claude Code, Codex, and Gemini share one memory, file leases, and handoffs; small jobs run on your own GPU for $0 in API fees. MIT source, no account, telemetry off by default (Glass-Box opt-in)."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://equinox.outfight.studio/" />
@@ -36,7 +36,7 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,400..700&family=Instrument+Sans:wdth,wght@75..100,400..700&family=M+PLUS+1+Code:wght@400..700&display=swap"
     />
-    <link rel="stylesheet" href="/styles.css?v=5.16.5" />
+    <link rel="stylesheet" href="/styles.css?v=5.16.6" />
   </head>
   <body>
     <header class="topbar">
@@ -227,7 +227,7 @@
 
         <div class="trust">
           <p data-tone="day" data-tone-m="night">MIT source · 18 MB binary · 30–40 MB RAM</p>
-          <p data-tone="night">No account · no daemon telemetry · Ed25519 key verified offline</p>
+          <p data-tone="night">No account · telemetry off by default (<a href="#glass-box">Glass-Box opt-in</a>) · Ed25519 key verified offline</p>
         </div>
       </section>
 
@@ -669,6 +669,60 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
           <p class="lb-footnote">
             Most rows are a 2-task smoke test. It tells you a model can make a surgical edit, not that it always will.
           </p>
+
+          <!-- GLASS-BOX PRIVACY, OPEN SOURCE & EMPIRICAL BENCHMARK PLEDGE -->
+          <div class="gb-pledge" id="glass-box" data-reveal>
+            <div class="gb-head">
+              <div>
+                <p class="gb-kicker">MIT Open Source · Glass-Box Telemetry Pledge</p>
+                <h3 class="gb-title">Help replace synthetic AI benchmarks with real, verified engineering data.</h3>
+                <p class="gb-lede">
+                  Public AI benchmarks suffer from data contamination and toy prompts. Equinox is 100% MIT and free for personal use — if you opt in during setup, your machine shares anonymous hardware &amp; verification statistics (<code>eqx-bench/v1</code>) so everyone gets honest, open CSV/JSON rankings stratified by GPU, language, complexity, and real test passes. <strong>Off by default — inspect your exact JSON before a single byte leaves.</strong>
+                </p>
+              </div>
+              <div class="gb-actions">
+                <a class="btn btn-sm" href="#onboard">Install &amp; Join the Benchmark</a>
+                <a class="btn btn-sm btn-line" href="https://github.com/rodcoding123/equinox/blob/main/src/telemetry_upload.rs" target="_blank" rel="noopener noreferrer">Audit PII Firewall (Rust)</a>
+                <a class="btn btn-sm btn-line" href="https://github.com/rodcoding123/equinox/blob/main/site/server.mjs" target="_blank" rel="noopener noreferrer">Audit Server Ingest (Node)</a>
+              </div>
+            </div>
+
+            <div class="gb-grid">
+              <div class="gb-col">
+                <div class="gb-col-label gb-ok">What opt-in sends (numbers &amp; strict enums only)</div>
+                <ul class="gb-list">
+                  <li><strong>Hardware &amp; OS:</strong> OS family, arch, CPU cores, RAM, normalized GPU model &amp; VRAM tier.</li>
+                  <li><strong>Applied outcome:</strong> canonical model &amp; quant, task category, language family, complexity (L0–L4), verification tier (<code>unit_test_suite</code> vs <code>syntax_only</code>), applied &amp; rework flags, net ROI, tok/s.</li>
+                  <li><strong>Beta diagnostics (optional tier):</strong> p50/p95 CPU/RAM/VRAM load, RAM/WDDM guard counters, categorized error-code counts, and crate-internal panic <code>src/file.rs:line</code>.</li>
+                  <li><strong>Statistical integrity:</strong> Wilson 95% CI, N≥30 across ≥5 installs for official quorum, 50 obs/day/install cap, and open CSV/JSON downloads.</li>
+                </ul>
+              </div>
+              <div class="gb-col">
+                <div class="gb-col-label gb-no">Blocked in code (never leaves your machine)</div>
+                <ul class="gb-list">
+                  <li><strong>Zero code or prompts:</strong> no source files, git diffs, specs, comments, or command stdout.</li>
+                  <li><strong>Zero identity or paths:</strong> no repo/project names, file paths (<code>C:\</code>, <code>/Users/</code>, <code>/home/</code>), hostnames, emails, or stored IPs.</li>
+                  <li><strong>Zero secrets:</strong> dual fail-closed PII &amp; secret firewall runs in Rust locally <em>and</em> again on the ingestion server (HTTP 400 on violation).</li>
+                  <li><strong>Full control:</strong> disabled by default, live JSON preview inside Settings &amp; Welcome Wizard, 1-click turn off, and 1-click anonymous ID rotation.</li>
+                </ul>
+              </div>
+            </div>
+
+            <details class="gb-sample">
+              <summary>Inspect an exact <code>eqx-bench/v1</code> observation payload</summary>
+              <pre class="gb-code"><code>{
+  "schema_version": "eqx-bench/v1",
+  "install_id": "inst_95548c0426d5454b",
+  "hardware": { "os_family": "windows", "gpu_model_norm": "NVIDIA GeForce RTX 4080 SUPER", "vram_total_gb": 16, "ram_total_gb": 32 },
+  "work_order_observations": [{
+    "engine_kind": "local", "backend": "magnitude", "model_canonical": "qwen4-35b-a3b", "quantization": "iq2_s",
+    "task_category": "unit_test", "language_family": "rust", "complexity_level": 1,
+    "verification_tier": "unit_test_suite", "verify_passed": true, "applied": true, "rework_detected": false,
+    "duration_ms": 18400, "tok_per_sec": 36.9, "net_roi_usd": 0.19, "system_load_level": "calm"
+  }]
+}</code></pre>
+            </details>
+          </div>
         </div>
       </section>
 
@@ -700,7 +754,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
                 <li>Claude Code, Codex, and Gemini MCP + CLI hub</li>
                 <li>Shared SQLite brain, file leases, and zero-GPU filter</li>
                 <li>Ollama, LM Studio, and llama-server local offload</li>
-                <li>No account. No daemon telemetry.</li>
+                <li>No account. Telemetry off by default (<a href="#glass-box">Glass-Box opt-in</a>).</li>
               </ul>
               <a class="btn btn-line btn-full" href="#quickstart">Build from source</a>
             </article>
@@ -948,6 +1002,7 @@ equinox license status</code></pre>
               <li><a href="#architecture">Capabilities</a></li>
               <li><a href="#estimate">Estimator</a></li>
               <li><a href="#leaderboard">Leaderboard</a></li>
+              <li><a href="#glass-box">Glass-Box Privacy</a></li>
               <li><a href="#pricing">Pricing</a></li>
               <li><a href="#faq">FAQ</a></li>
             </ul>
@@ -968,6 +1023,7 @@ equinox license status</code></pre>
               <li><a href="/llms.txt">llms.txt</a></li>
               <li><a href="/api/health">Health JSON</a></li>
               <li><a href="/api/benchmarks">Leaderboard API</a></li>
+              <li><a href="/api/benchmarks/v1/index">Empirical Index JSON</a></li>
               <li><a href="mailto:licensing@outfight.studio">licensing@outfight.studio</a></li>
             </ul>
           </div>
