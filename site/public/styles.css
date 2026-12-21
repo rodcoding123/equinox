@@ -2192,3 +2192,49 @@ html.js-reveal [data-reveal]:not(.in) { opacity: 0; transform: translateY(16px);
   .qs-grid, .faq-grid, .closing-inner, .footer-top, .receipt-grid { grid-template-columns: minmax(0, 1fr); }
   .receipt-grid > div:nth-last-child(2) { border-bottom: 1px solid var(--line); }
 }
+
+/* Empirical Applied AI Index (`eqx-bench/v1`, strict CSP — zero inline styles) */
+.emp-panel {
+  margin-bottom: 32px;
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+}
+.emp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line-2);
+}
+.emp-title {
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--ink);
+}
+.emp-sub {
+  font-size: 0.78rem;
+  color: var(--ink-3);
+  margin-top: 3px;
+}
+.emp-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.emp-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.emp-frontier-strip {
+  padding: 12px 18px;
+  border-top: 1px solid var(--line-2);
+  font-size: 0.78rem;
+  color: var(--ink-2);
+}

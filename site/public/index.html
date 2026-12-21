@@ -526,15 +526,15 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
           </div>
 
           <!-- Empirical Applied AI Index (`eqx-bench/v1`) -->
-          <div class="table-wrap" id="empirical-index-panel" data-reveal style="margin-bottom:28px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.08);">
+          <div class="table-wrap emp-panel" id="empirical-index-panel" data-reveal>
+            <div class="emp-head">
               <div>
-                <div style="font-weight:600;font-size:15px;">Equinox Empirical AI Index (<code>eqx-bench/v1</code>)</div>
-                <div id="emp-summary-line" style="font-size:12.5px;opacity:0.75;margin-top:2px;">
+                <div class="emp-title">Equinox Empirical AI Index (<code>eqx-bench/v1</code>)</div>
+                <div id="emp-summary-line" class="emp-sub">
                   Loading stratified applied benchmark index…
                 </div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div class="emp-controls">
                 <select id="emp-cat" class="under-field" aria-label="Filter task category">
                   <option value="all">Category: All</option>
                   <option value="unit_test">Unit Tests</option>
@@ -563,7 +563,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
                   <option value="linter">Linter</option>
                   <option value="syntax_only">Syntax Only</option>
                 </select>
-                <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:0.85;cursor:pointer;">
+                <label class="emp-checkbox">
                   <input id="emp-low-n" type="checkbox" checked />
                   Include early Beta samples
                 </label>
@@ -571,7 +571,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
                 <a class="btn btn-sm btn-line" href="/api/benchmarks/v1/export?format=json">JSON</a>
               </div>
             </div>
-            <table class="lb-table">
+            <table class="lb-table emp-table">
               <thead>
                 <tr>
                   <th>Model &amp; Backend</th>
@@ -586,7 +586,7 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
                 <tr><td colspan="6" class="empty-cell">Loading empirical index…</td></tr>
               </tbody>
             </table>
-            <div id="emp-frontier-strip" style="padding:10px 16px;border-top:1px solid rgba(255,255,255,0.08);font-size:12px;opacity:0.82;display:none;"></div>
+            <div id="emp-frontier-strip" class="emp-frontier-strip hidden"></div>
           </div>
 
           <div class="lb-controls" data-reveal>

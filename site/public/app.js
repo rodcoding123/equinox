@@ -262,9 +262,9 @@
             .map((p) => `${p.provider} (${p.model_canonical}): Q ${p.avg_quality_score}/100 · ${p.avg_cache_hit_pct}% cache · ${p.total_tasks} tasks`)
             .join('  |  ');
           fStrip.textContent = `Frontier telemetry rollups: ${items}`;
-          fStrip.style.display = 'block';
+          fStrip.classList.remove('hidden');
         } else {
-          fStrip.style.display = 'none';
+          fStrip.classList.add('hidden');
         }
       }
     } catch (err) {
