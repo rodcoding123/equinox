@@ -3006,12 +3006,36 @@ export function FlowView({
                     className="eq-btn soft sm"
                     onClick={async () => {
                       const res = await api.tasksImport();
-                      onToast(
-                        t(
-                          `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} do Claude/Codex.`,
-                          `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} from Claude/Codex.`
-                        )
-                      );
+                      const synced = res.synced ?? 0;
+                      if (res.imported > 0 && synced > 0) {
+                        onToast(
+                          t(
+                            `${tn(res.imported, ['nova rotina importada', 'novas rotinas importadas'], ['new routine imported', 'new routines imported'])} · ${tn(synced, ['existente preservada', 'existentes preservadas'], ['existing preserved', 'existing preserved'])}.`,
+                            `${tn(res.imported, ['nova rotina importada', 'novas rotinas importadas'], ['new routine imported', 'new routines imported'])} · ${tn(synced, ['existente preservada', 'existentes preservadas'], ['existing preserved', 'existing preserved'])}.`
+                          )
+                        );
+                      } else if (res.imported > 0) {
+                        onToast(
+                          t(
+                            `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} do Claude/Codex.`,
+                            `${tn(res.imported, ['rotina importada', 'rotinas importadas'], ['routine imported', 'routines imported'])} from Claude/Codex.`
+                          )
+                        );
+                      } else if (synced > 0) {
+                        onToast(
+                          t(
+                            `Nenhuma rotina nova · ${tn(synced, ['existente preservada', 'existentes preservadas'], ['existing preserved', 'existing preserved'])}.`,
+                            `No new routines · ${tn(synced, ['existente preservada', 'existentes preservadas'], ['existing preserved', 'existing preserved'])}.`
+                          )
+                        );
+                      } else {
+                        onToast(
+                          t(
+                            'Nenhuma rotina encontrada no Claude/Codex.',
+                            'No routines found in Claude/Codex.'
+                          )
+                        );
+                      }
                       invalidateCachedPrefix('tasks');
                       await loadAll(true);
                     }}
@@ -3036,6 +3060,21 @@ export function FlowView({
               ) : (
                 visibleTasks.map((task) => {
                   const isFailed = task.last_status === 'failed' || task.last_status === 'error';
+                  const taskPillClass = (status: string): string => {
+                    if (status === 'failed' || status === 'error') return 'red';
+                    if (status === 'ok' || status === 'succeeded') return 'green';
+                    if (status === 'escalated') return 'amber';
+                    if (status === 'running') return 'blue';
+                    return 'gray'; // skipped / unknown
+                  };
+                  const taskStatusLabel = (status: string): string => {
+                    if (status === 'succeeded' || status === 'ok') return t('Concluída', 'Succeeded');
+                    if (status === 'failed' || status === 'error') return t('Falhou', 'Failed');
+                    if (status === 'escalated') return t('Escalada', 'Escalated');
+                    if (status === 'skipped') return t('Adiada', 'Skipped');
+                    if (status === 'running') return t('Rodando', 'Running');
+                    return status;
+                  };
                   // R2-P2-04 + R3-P2-04: Merge dedicated per-task history WITH overview runs by ID,
                   // preferring the fresher/terminal snapshot so an older overview `running` row
                   // can NEVER overwrite a completed `failed`/`succeeded` row!
@@ -3085,12 +3124,10 @@ export function FlowView({
                               <span>{task.name}</span>
                               {task.last_status && (
                                 <span
-                                  className={`eq-pill ${
-                                    isFailed ? 'red' : task.last_status === 'ok' || task.last_status === 'succeeded' ? 'green' : 'gray'
-                                  }`}
+                                  className={`eq-pill ${taskPillClass(task.last_status)}`}
                                   style={{ fontSize: 10 }}
                                 >
-                                  {task.last_status}
+                                  {taskStatusLabel(task.last_status)}
                                 </span>
                               )}
                             </div>
@@ -3263,8 +3300,8 @@ export function FlowView({
                                 >
                                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
                                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                                      <span className={`eq-pill ${runErr ? 'red' : 'green'}`} style={{ fontSize: 10 }}>
-                                        {run.status}
+                                      <span className={`eq-pill ${taskPillClass(run.status)}`} style={{ fontSize: 10 }}>
+                                        {taskStatusLabel(run.status)}
                                       </span>
                                       <span style={{ fontWeight: 500 }}>{providerName(run.provider_used, locale)}</span>
                                       <span style={{ color: 'var(--eq-ink-3)' }}>

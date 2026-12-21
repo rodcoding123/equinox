@@ -4428,7 +4428,52 @@ pub fn is_cryptic_or_generic_project_name(name: &str) -> bool {
     if is_iso_date_segment(trimmed) {
         return true;
     }
-    lower.starts_with("eq_smoke_") || lower.starts_with("tmp_") || lower.starts_with("temp_")
+    is_ephemeral_scratch_name(&lower)
+}
+
+/// Returns true when a folder/project label is an ephemeral smoke-test or temp scratch identifier
+/// (e.g. `eq_smoke_*`, `smoke_wo_*`, `equinox_test_*`, `tmp_*`).
+pub fn is_ephemeral_scratch_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("eq_smoke_")
+        || lower.starts_with("smoke_wo_")
+        || lower.starts_with("equinox_smoke_")
+        || lower.starts_with("equinox_test_")
+        || lower.starts_with("equinox_sched_")
+        || lower.starts_with("equinox_wo_")
+        || lower.starts_with("tmp_")
+        || lower.starts_with("temp_")
+        || lower == "scratch · smoke test"
+}
+
+/// Returns true when `repo_path` points to an ephemeral scratch, OS temp, isolated worktree,
+/// or smoke-test directory that should NEVER be promoted as a real user Project in Agora.
+pub fn is_ephemeral_scratch_repo(repo_path: &str) -> bool {
+    let norm = repo_path
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if norm.contains("/ai-storage/scratch/")
+        || norm.ends_with("/ai-storage/scratch")
+        || norm.contains("/scratch/")
+        || norm.ends_with("/scratch")
+        || norm.contains("/appdata/local/temp/")
+        || norm.starts_with("/tmp/")
+        || norm == "/tmp"
+        || norm.starts_with("/private/tmp/")
+        || norm.starts_with("/var/folders/")
+        || norm.contains("/.equinox/worktrees/")
+        || norm.contains("/ai-storage/equinox/worktrees/")
+    {
+        return true;
+    }
+    norm.rsplit('/')
+        .next()
+        .is_some_and(is_ephemeral_scratch_name)
 }
 
 fn parse_toml_name_value(content: &str, section: Option<&str>) -> Option<String> {
@@ -4552,7 +4597,11 @@ pub fn human_project_name(raw: &str, repo_path: Option<&str>) -> String {
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
         if let Some(&leaf) = parts.last() {
-            if leaf.to_ascii_lowercase().starts_with("eq_smoke_") {
+            let leaf_lower = leaf.to_ascii_lowercase();
+            if leaf_lower.starts_with("eq_smoke_")
+                || leaf_lower.starts_with("smoke_wo_")
+                || leaf_lower.starts_with("equinox_smoke_")
+            {
                 return "Scratch · Smoke test".to_string();
             }
 

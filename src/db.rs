@@ -1256,6 +1256,7 @@ impl Db {
                 repo_path TEXT,
                 last_run_at TEXT,
                 last_status TEXT,
+                last_scheduled_minute TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1273,7 +1274,8 @@ impl Db {
                 frontier_tokens_saved INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 started_at TEXT NOT NULL,
-                finished_at TEXT
+                finished_at TEXT,
+                owner_pid INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -1765,6 +1767,8 @@ impl Db {
             ("message_delivery_rearms", "rearmed_at_ns", "ALTER TABLE message_delivery_rearms ADD COLUMN rearmed_at_ns INTEGER"),
             ("message_delivery_rearms", "rearmed_generation", "ALTER TABLE message_delivery_rearms ADD COLUMN rearmed_generation INTEGER NOT NULL DEFAULT 0"),
             ("known_checkouts", "had_own_git_root_source", "ALTER TABLE known_checkouts ADD COLUMN had_own_git_root_source TEXT NOT NULL DEFAULT 'unknown'"),
+            ("scheduled_tasks", "last_scheduled_minute", "ALTER TABLE scheduled_tasks ADD COLUMN last_scheduled_minute TEXT"),
+            ("task_runs", "owner_pid", "ALTER TABLE task_runs ADD COLUMN owner_pid INTEGER"),
         ] {
             let added = ensure_column(table, col, ddl)?;
             if table == "spawned_sessions" && col == "claim_token" && added {
@@ -4329,6 +4333,128 @@ impl Db {
         Ok(())
     }
 
+    /// Non-destructive upsert for external Claude/Codex automation imports:
+    /// - Inserts new routines (paused by default so Equinox never double-fires alongside Claude/Codex).
+    /// - Preserves user customizations (`enabled`, `name`, `tier`, `provider`, `escalate_provider`,
+    ///   `notify_policy`, `prompt`, `command`, and any non-manual `schedule`) on re-import,
+    ///   while opportunistically backfilling missing `source_path`/`rrule_raw`/`repo_path` or
+    ///   upgrading a placeholder `'manual'` schedule when real cron metadata is discovered.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already present.
+    pub fn upsert_imported_task(&self, task: &ScheduledTask) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT schedule, repo_path, source_path, rrule_raw FROM scheduled_tasks WHERE id = ?1",
+                params![task.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((cur_schedule, cur_repo, cur_source_path, cur_rrule)) = existing {
+            let new_schedule = if cur_schedule.trim() == "manual" && task.schedule.trim() != "manual" {
+                task.schedule.as_str()
+            } else {
+                cur_schedule.as_str()
+            };
+            let cur_repo_missing = cur_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none();
+            let new_repo = if cur_repo_missing {
+                task.repo_path.as_deref()
+            } else {
+                cur_repo.as_deref()
+            };
+            let new_source_path = task.source_path.as_deref().or(cur_source_path.as_deref());
+            let new_rrule = task.rrule_raw.as_deref().or(cur_rrule.as_deref());
+
+            let changed = new_schedule != cur_schedule
+                || new_repo != cur_repo.as_deref()
+                || new_source_path != cur_source_path.as_deref()
+                || new_rrule != cur_rrule.as_deref();
+            if changed {
+                conn.execute(
+                    "UPDATE scheduled_tasks
+                     SET schedule = ?1,
+                         repo_path = ?2,
+                         source_path = ?3,
+                         rrule_raw = ?4,
+                         updated_at = ?5
+                     WHERE id = ?6",
+                    params![
+                        new_schedule,
+                        new_repo,
+                        new_source_path,
+                        new_rrule,
+                        task.updated_at,
+                        task.id
+                    ],
+                )?;
+            }
+            return Ok(false);
+        }
+
+        conn.execute(
+            "INSERT INTO scheduled_tasks (
+                id, name, description, source, source_path, tier, provider, escalate_provider,
+                schedule, rrule_raw, enabled, notify_policy, command, prompt, repo_path,
+                last_run_at, last_status, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            params![
+                task.id,
+                task.name,
+                task.description,
+                task.source,
+                task.source_path,
+                task.tier,
+                task.provider,
+                task.escalate_provider,
+                task.schedule,
+                task.rrule_raw,
+                if task.enabled { 1 } else { 0 },
+                task.notify_policy,
+                task.command,
+                task.prompt,
+                task.repo_path,
+                task.last_run_at,
+                task.last_status,
+                task.created_at,
+                task.updated_at
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Atomically claims a `(task_id, minute_key)` scheduled slot in SQLite so daemon restarts
+    /// or overlapping ticks NEVER fire the same cron routine twice in the same minute, and never
+    /// overlap while a previous run for this task is still `'running'`.
+    pub fn try_claim_scheduled_minute(
+        &self,
+        task_id: &str,
+        minute_key: &str,
+        utc_minute_prefix: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE scheduled_tasks
+             SET last_scheduled_minute = ?1
+             WHERE id = ?2
+               AND enabled = 1
+               AND (last_scheduled_minute IS NULL OR last_scheduled_minute <> ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_runs
+                   WHERE task_id = ?2
+                     AND (
+                         status = 'running'
+                         OR substr(started_at, 1, 16) = ?3
+                     )
+               )",
+            params![minute_key, task_id, utc_minute_prefix],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn list_tasks(&self) -> Result<Vec<ScheduledTask>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -4410,7 +4536,8 @@ impl Db {
             "UPDATE scheduled_tasks SET
                 name = ?1, schedule = ?2, notify_policy = ?3, tier = ?4, provider = ?5,
                 escalate_provider = CASE WHEN ?6 = 1 THEN ?7 ELSE escalate_provider END,
-                command = ?8, prompt = ?9, repo_path = ?10, updated_at = ?11
+                command = ?8, prompt = ?9, repo_path = ?10, updated_at = ?11,
+                last_scheduled_minute = CASE WHEN schedule <> ?2 THEN NULL ELSE last_scheduled_minute END
              WHERE id = ?12",
             params![
                 name,
@@ -4446,10 +4573,14 @@ impl Db {
     }
 
     pub fn insert_task_run(&self, run: &TaskRun) -> Result<()> {
+        self.insert_task_run_with_pid(run, Some(std::process::id() as i64))
+    }
+
+    pub fn insert_task_run_with_pid(&self, run: &TaskRun, owner_pid: Option<i64>) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO task_runs (id, task_id, tier_used, provider_used, status, escalated, silent, output, local_tokens, frontier_tokens_saved, duration_ms, started_at, finished_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            "INSERT INTO task_runs (id, task_id, tier_used, provider_used, status, escalated, silent, output, local_tokens, frontier_tokens_saved, duration_ms, started_at, finished_at, owner_pid)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 run.id,
                 run.task_id,
@@ -4463,10 +4594,104 @@ impl Db {
                 run.frontier_tokens_saved,
                 run.duration_ms,
                 run.started_at,
-                run.finished_at
+                run.finished_at,
+                owner_pid
             ],
         )?;
         Ok(())
+    }
+
+    /// Reaps `task_runs` orphaned in `'running'` state after a daemon crash or restart.
+    /// Uses `owner_pid` liveness checks (ensuring the PID still belongs to an Equinox binary)
+    /// so live runs triggered by a sibling `equinox mcp` process are never mistakenly reaped.
+    pub fn reap_orphaned_task_runs(&self) -> Result<usize> {
+        let candidates: Vec<(String, String, String, String, Option<i64>)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, started_at, output, owner_pid
+                 FROM task_runs
+                 WHERE status = 'running'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let current_pid = std::process::id();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let mut sys = sysinfo::System::new();
+        let mut reaped = 0usize;
+
+        for (run_id, task_id, started_at, output, owner_pid) in candidates {
+            let is_orphan = match owner_pid.and_then(|p| u32::try_from(p).ok()) {
+                Some(pid) if pid == current_pid => false,
+                Some(pid) => {
+                    let spid = sysinfo::Pid::from_u32(pid);
+                    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[spid]), true);
+                    match sys.process(spid) {
+                        None => true,
+                        Some(proc_info) => {
+                            let pname = proc_info.name().to_string_lossy().to_ascii_lowercase();
+                            !pname.contains("equinox")
+                        }
+                    }
+                }
+                None => {
+                    // Legacy row without owner_pid: only reap once older than 180s.
+                    chrono::DateTime::parse_from_rfc3339(&started_at)
+                        .map(|dt| (now_dt - dt.with_timezone(&Utc)).num_seconds() >= 180)
+                        .unwrap_or(true)
+                }
+            };
+            if !is_orphan {
+                continue;
+            }
+
+            let new_output = if output.trim().is_empty() {
+                "Equinox daemon foi reiniciado durante a execução desta rotina.".to_string()
+            } else {
+                format!(
+                    "{}\n\n[interrompido: Equinox daemon foi reiniciado durante a execução]",
+                    output.trim_end()
+                )
+            };
+
+            let conn = self.conn.lock().unwrap();
+            let updated = conn.execute(
+                "UPDATE task_runs
+                 SET status = 'failed',
+                     output = ?1,
+                     finished_at = ?2
+                 WHERE id = ?3 AND status = 'running'",
+                params![new_output, now, run_id],
+            )?;
+            if updated > 0 {
+                reaped += 1;
+                // Sync task's `last_status` only if no newer run exists for this task.
+                let latest_run_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM task_runs WHERE task_id = ?1 ORDER BY started_at DESC, id DESC LIMIT 1",
+                        params![task_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if latest_run_id.as_deref() == Some(run_id.as_str()) {
+                    let _ = conn.execute(
+                        "UPDATE scheduled_tasks SET last_run_at = ?1, last_status = 'failed', updated_at = ?1 WHERE id = ?2",
+                        params![now, task_id],
+                    );
+                }
+            }
+        }
+        Ok(reaped)
     }
 
     pub fn update_task_run(&self, run: &TaskRun) -> Result<()> {

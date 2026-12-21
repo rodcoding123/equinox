@@ -2521,7 +2521,7 @@ export const api = {
     repo_path?: string;
   }) => req<ScheduledTask>('/api/tasks', { method: 'POST', body: JSON.stringify(body) }),
   tasksImport: () =>
-    req<{ imported: number; tasks: ScheduledTask[] }>('/api/tasks/import', {
+    req<{ imported: number; synced?: number; tasks: ScheduledTask[] }>('/api/tasks/import', {
       method: 'POST',
       body: '{}',
     }),
@@ -3282,15 +3282,44 @@ export function fmtCronHuman(cron: string, locale: 'pt' | 'en' = 'pt'): string {
   const parts = cron.trim().split(/\s+/);
   if (parts.length !== 5) return cron;
   const [min, hour, dom, mon, dow] = parts;
-  if (dom === '*' && mon === '*' && dow === '*' && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
-    return en
-      ? `Daily at ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`
-      : `Todo dia às ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`;
+  if (dom === '*' && mon === '*' && dow === '*') {
+    if (min === '*' && hour === '*') {
+      return en ? 'Every minute' : 'A cada minuto';
+    }
+    const minStep = min.match(/^\*\/(\d+)$/);
+    if (minStep && hour === '*') {
+      return en ? `Every ${minStep[1]} min` : `A cada ${minStep[1]} min`;
+    }
+    const hourStep = hour.match(/^\*\/(\d+)$/);
+    if (hourStep && /^\d+$/.test(min)) {
+      return en
+        ? `Every ${hourStep[1]}h (:${min.padStart(2, '0')})`
+        : `A cada ${hourStep[1]}h (min ${min.padStart(2, '0')})`;
+    }
+    if (/^\d+$/.test(hour) && /^\d+$/.test(min)) {
+      return en
+        ? `Daily at ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`
+        : `Todo dia às ${hour.padStart(2, '0')}:${min.padStart(2, '0')}`;
+    }
+    if (hour === '*' && /^\d+$/.test(min)) {
+      return en
+        ? `Hourly (minute ${min.padStart(2, '0')})`
+        : `A cada hora (minuto ${min.padStart(2, '0')})`;
+    }
   }
-  if (hour === '*' && dom === '*' && mon === '*' && dow === '*' && /^\d+$/.test(min)) {
-    return en
-      ? `Hourly (minute ${min.padStart(2, '0')})`
-      : `A cada hora (minuto ${min.padStart(2, '0')})`;
+  if (dom === '*' && mon === '*' && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
+    const hhmm = `${hour.padStart(2, '0')}:${min.padStart(2, '0')}`;
+    if (dow === '1-5') {
+      return en ? `Weekdays at ${hhmm}` : `Seg–Sex às ${hhmm}`;
+    }
+    const dayNames = en
+      ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+      : ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    const dayTokens = dow.split(',').map((d) => d.trim());
+    if (dayTokens.length > 0 && dayTokens.every((d) => /^[0-7]$/.test(d))) {
+      const labels = dayTokens.map((d) => dayNames[Number(d) % 7]);
+      return en ? `${labels.join(', ')} at ${hhmm}` : `${labels.join(', ')} às ${hhmm}`;
+    }
   }
   return cron;
 }

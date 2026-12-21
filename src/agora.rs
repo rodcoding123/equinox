@@ -216,6 +216,11 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     let coordinated_set: std::collections::HashSet<String> =
         radar.coordinated_repos.iter().cloned().collect();
     for mut hf in handoffs {
+        if crate::config::is_ephemeral_scratch_repo(&hf.repo_path)
+            || crate::config::is_ephemeral_scratch_name(&hf.project)
+        {
+            continue;
+        }
         // Strip heavy resume_prompt / git_diff_stat blobs from /api/agora (fetched live via handoffClaim!)
         hf.resume_prompt = String::new();
         hf.git_diff_stat = None;
@@ -233,23 +238,40 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     }
     // H7: Unresolved non-safe reviews ALWAYS take precedence over newer safe cards (zero hidden blockers!)
     for rv in unresolved_reviews {
+        if crate::config::is_ephemeral_scratch_repo(&rv.repo_path)
+            || crate::config::is_ephemeral_scratch_name(&rv.project)
+        {
+            continue;
+        }
         let b = ensure_bucket(&mut buckets, &rv.project, Some(rv.repo_path.clone()));
         if b.review.is_none() {
             b.review = Some(rv);
         }
     }
     for rv in recent_reviews {
+        if crate::config::is_ephemeral_scratch_repo(&rv.repo_path)
+            || crate::config::is_ephemeral_scratch_name(&rv.project)
+        {
+            continue;
+        }
         let b = ensure_bucket(&mut buckets, &rv.project, Some(rv.repo_path.clone()));
         if b.review.is_none() {
             b.review = Some(rv);
         }
     }
     for wo in deliveries {
+        // Never promote ephemeral scratch, temp, or smoke-test Work Orders as real Projects.
+        if crate::config::is_ephemeral_scratch_repo(&wo.repo_path) {
+            continue;
+        }
         let proj = std::path::Path::new(&wo.repo_path)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Projeto")
             .to_string();
+        if crate::config::is_ephemeral_scratch_name(&proj) {
+            continue;
+        }
         let b = ensure_bucket(&mut buckets, &proj, Some(wo.repo_path.clone()));
         if b.deliveries.len() < 3 {
             // Strip heavy git_diff / spec / verify_output blobs so /api/agora stays lightweight (<20 KB)
@@ -268,6 +290,16 @@ pub fn build_agora_snapshot(db: &Db, cfg: &EquinoxConfig) -> AgoraSnapshot {
     for (key, mut b) in buckets {
         // Hide generic "Sessões gerais" if it has no running/attention work and other named projects exist
         if key == "sessões gerais" && b.sessions.iter().all(|s| s.state == "ready") && b.handoff.is_none() {
+            continue;
+        }
+        // Never surface ephemeral scratch/temp/smoke-test directories in the Projects list
+        // when no active live AI session is working in them.
+        if b.sessions.is_empty()
+            && (crate::config::is_ephemeral_scratch_name(&b.display_name)
+                || b.repo_path
+                    .as_deref()
+                    .is_some_and(crate::config::is_ephemeral_scratch_repo))
+        {
             continue;
         }
         // H16-04: Never suppress an active collision already emitted by `radar.collisions`!
@@ -1136,5 +1168,36 @@ mod tests {
         assert_eq!(clean_short_line("Refactor Vec<String> parser", 80), "Refactor Vec<String> parser");
         assert_eq!(clean_short_line("Run <heartbeat>ok</heartbeat> now", 80), "Run ok now");
         assert!(headline.contains("4 arquivos"));
+    }
+
+    #[test]
+    fn ephemeral_scratch_and_smoke_runs_never_appear_as_projects() {
+        assert!(crate::config::is_ephemeral_scratch_repo(
+            r"D:\Dev\ai-storage\scratch\smoke_wo_prod_20261221_0755"
+        ));
+        assert!(crate::config::is_ephemeral_scratch_repo(
+            r"D:\Dev\ai-storage\scratch\smoke_wo_warm_20261221_0815"
+        ));
+        assert!(crate::config::is_ephemeral_scratch_repo(
+            r"C:\Users\Specter\AppData\Local\Temp\equinox_test_1234"
+        ));
+        assert!(crate::config::is_ephemeral_scratch_repo(
+            "/tmp/equinox_wo_abc"
+        ));
+        assert!(crate::config::is_ephemeral_scratch_name("smoke_wo_prod_20261221_0755"));
+        assert!(crate::config::is_ephemeral_scratch_name("Scratch · Smoke test"));
+
+        // Real user repositories MUST never be filtered out.
+        assert!(!crate::config::is_ephemeral_scratch_repo(
+            r"D:\Dev\outfight\Equinox"
+        ));
+        assert!(!crate::config::is_ephemeral_scratch_repo(
+            r"D:\Dev\games\Hearthbar"
+        ));
+        assert!(!crate::config::is_ephemeral_scratch_repo(
+            r"D:\Dev\games\Tactical Chess"
+        ));
+        assert!(!crate::config::is_ephemeral_scratch_name("Equinox"));
+        assert!(!crate::config::is_ephemeral_scratch_name("DIVISA"));
     }
 }

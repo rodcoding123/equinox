@@ -374,6 +374,11 @@ async fn main() -> Result<()> {
                     tracing::info!("Reaped {reaped} orphaned Work Order(s) left from a previous daemon session");
                 }
             }
+            if let Ok(reaped_runs) = db.reap_orphaned_task_runs() {
+                if reaped_runs > 0 {
+                    tracing::info!("Reaped {reaped_runs} orphaned scheduled Task Run(s) left from a previous daemon session");
+                }
+            }
             let reconciled = adaptive::reconcile_adaptive_trajectories_in_db(&db, &cfg);
             if reconciled > 0 {
                 tracing::info!("Reconciled {reconciled} historical adaptive_trajectory row(s) to canonical accounting.");
@@ -1160,8 +1165,8 @@ async fn main() -> Result<()> {
             let db = Db::open(&EquinoxConfig::db_path())?;
             let summary = scheduler::import_external_tasks(&db)?;
             println!(
-                "Imported {} task(s) from Claude/Codex (paused by default):",
-                summary.imported
+                "Imported {} new task(s) from Claude/Codex ({} existing preserved, paused by default):",
+                summary.imported, summary.synced
             );
             for t in summary.tasks {
                 println!(
