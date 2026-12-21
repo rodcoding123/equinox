@@ -342,9 +342,9 @@
 
   const ONBOARD_MODES = {
     prompt: {
-      cmd: 'Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).',
+      cmd: 'Install https://equinox.outfight.studio',
       btn: 'Copy Prompt',
-      note: 'Paste straight into Claude Code, Codex, or Antigravity — zero manual JSON editing, SHA-256 verified, immutable .equinox.orig.bak backups.',
+      note: 'Just say this in Claude Code, Codex, or Antigravity — the URL serves the verified SHA-256 install protocol directly to AI agents & CLIs, previews every edit, keeps immutable .equinox.orig.bak backups, and opens Studio.',
     },
     source: {
       cmd: 'git clone https://github.com/rodcoding123/equinox.git && cd equinox && npm --prefix web ci && npm --prefix web run build && cargo build --release --locked && ./target/release/equinox onboard',

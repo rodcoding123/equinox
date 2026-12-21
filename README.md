@@ -19,11 +19,13 @@ Stop burning paid weekly frontier quotas on noisy terminal logs, duplicate explo
 
 ## 1-Prompt Safe Setup (Zero Manual JSON Editing)
 
-Paste this straight into **Claude Code**, **OpenAI Codex**, or **Antigravity / Gemini**:
+Just say this in **Claude Code**, **OpenAI Codex**, or **Antigravity / Gemini**:
 
 ```text
-Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).
+Install https://equinox.outfight.studio
 ```
+
+The root URL auto-negotiates the verified SHA-256 install protocol directly for AI agents & CLIs (`Accept: text/markdown` / `text/plain` / `curl`, or via [`/prompt`](https://equinox.outfight.studio/prompt)) while serving the full web page to browsers:
 
 - **Read-only dry run first:** `equinox onboard` writes **zero files** (not even `~/.equinox/`) and prints every planned edit.
 - **SHA-256 verified official binaries** (or compile from MIT source).

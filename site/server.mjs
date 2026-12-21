@@ -838,15 +838,100 @@ export function createApp(options = {}) {
     const mime = MIME_TYPES[ext] || 'application/octet-stream';
     const isHtml = ext === '.html';
     setSecurityHeaders(res, { isHtml, noReferrer: isSuccessPage });
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': mime,
       'Cache-Control': isHtml ? 'no-store' : 'public, max-age=300',
-    });
+    };
+    if (isHtml && (pathname === '/' || pathname === '')) {
+      headers.Vary = 'Accept, User-Agent';
+      headers.Link = `<${publicUrl}/prompt>; rel="describedby"; type="text/plain", <${publicUrl}/llms.txt>; rel="alternate"; type="text/plain"`;
+    }
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') {
       res.end();
       return;
     }
     fs.createReadStream(fullPath).pipe(res);
+  }
+
+  function wantsAgentProtocol(req) {
+    const accept = String(req.headers.accept || '').toLowerCase();
+    const ua = String(req.headers['user-agent'] || '').toLowerCase();
+    const hasHtml = accept.includes('text/html') || accept.includes('application/xhtml+xml');
+    const hasMd = accept.includes('text/markdown');
+    const hasPlain = accept.includes('text/plain');
+
+    if (hasMd) {
+      if (!hasHtml) return 'text/markdown; charset=utf-8';
+      const qOf = (mime) => {
+        const m = accept.match(new RegExp(`${mime.replace('/', '\\/')}\\s*(?:;[^,]*?q=([0-9.]+))?`));
+        if (!m) return 0;
+        return m[1] !== undefined ? Number(m[1]) : 1;
+      };
+      if (qOf('text/markdown') >= qOf('text/html')) return 'text/markdown; charset=utf-8';
+    }
+    if (hasPlain && !hasHtml) {
+      return 'text/plain; charset=utf-8';
+    }
+    if (!hasHtml && /^(?:curl|wget|httpie|windowspowershell|powershell)\//.test(ua)) {
+      return 'text/markdown; charset=utf-8';
+    }
+    return null;
+  }
+
+  function buildInstallProtocol() {
+    return [
+      `# Equinox Zero-Friction Safe Install Protocol (v${SITE_VERSION})`,
+      `# Triggered when a human asks: "Install ${publicUrl}" (or "Instala o ${publicUrl}").`,
+      '# Works in Claude Code, OpenAI Codex, Gemini / Antigravity, Cursor, and Windsurf.',
+      '# Security rules: NEVER run unverified shell pipes (no curl|sh, no irm|iex).',
+      '# Always verify SHA256SUMS.txt before extracting, preview edits with `equinox onboard`, and keep *.equinox.orig.bak backups.',
+      '',
+      'Step 1 — Check if Equinox is already installed:',
+      '  Run `equinox --version`.',
+      `  If already at v${SITE_VERSION}, skip directly to Step 3.`,
+      '',
+      'Step 2 — Install safely (verified official binary OR MIT source):',
+      '  Option A — Official pre-built binary (recommended, ~7-8 MB):',
+      '    Release base URL: https://github.com/rodcoding123/equinox/releases/latest/download/',
+      '    Pick the archive matching the host OS & CPU architecture:',
+      '      - Windows x64           : equinox-windows-x86_64.zip   -> install to %LOCALAPPDATA%\\Equinox\\bin\\equinox.exe (add to user PATH)',
+      '      - macOS Apple Silicon   : equinox-macos-arm64.tar.gz   -> install to $HOME/.local/bin/equinox (chmod +x, ensure on PATH)',
+      '      - macOS Intel (x86_64)  : equinox-macos-x86_64.tar.gz  -> install to $HOME/.local/bin/equinox (chmod +x, ensure on PATH)',
+      '      - Linux x86_64          : equinox-linux-x86_64.tar.gz  -> install to $HOME/.local/bin/equinox (chmod +x, ensure on PATH)',
+      '      - Linux arm64           : equinox-linux-arm64.tar.gz   -> install to $HOME/.local/bin/equinox (chmod +x, ensure on PATH)',
+      '    Download BOTH the matching archive AND `SHA256SUMS.txt` into a temp folder:',
+      '      - Windows PowerShell : compare `(Get-FileHash <archive> -Algorithm SHA256).Hash` against the matching line in `SHA256SUMS.txt` BEFORE `Expand-Archive`.',
+      '      - macOS              : run `shasum -a 256 -c SHA256SUMS.txt --ignore-missing` (or compare `shasum -a 256 <archive>`) BEFORE `tar -xzf`.',
+      '      - Linux              : run `sha256sum -c SHA256SUMS.txt --ignore-missing` BEFORE `tar -xzf`.',
+      '    Abort immediately if the SHA-256 hash does not match.',
+      '  Option B — Build from MIT source (free forever, requires Rust stable + Node.js 24):',
+      '    git clone https://github.com/rodcoding123/equinox.git && cd equinox',
+      '    npm --prefix web ci && npm --prefix web run build && cargo build --release --locked',
+      '    (Use `./target/release/equinox` or `.\\target\\release\\equinox.exe` below if not on PATH.)',
+      '',
+      'Step 3 — Preview detected AI clients & exact config edits (100% READ-ONLY DRY RUN first):',
+      '  Run `equinox onboard` (or `./target/release/equinox onboard`) — writes ZERO files (not even ~/.equinox/).',
+      '  Show the human the planned edits summary. If they asked you to install Equinox and your policy requires confirmation, ask once; otherwise proceed cleanly with write-once backups.',
+      '',
+      'Step 4 — Wire MCP, hooks, protocol rules & Dual-Lane local GPU with immutable backups:',
+      '  Run `equinox onboard --apply` (creates immutable `*.equinox.orig.bak` backups once; wires Claude Code, Claude Desktop, Codex, Antigravity/Gemini MCP, PreToolUse/PreInvocation hooks, zero-GPU RTK filter, fenced CLAUDE.md/AGENTS.md/GEMINI.md protocol blocks, and Ollama `:11434` + bundled Magnitude `:10100` Dual-Lane when factory default).',
+      '',
+      'Step 5 — Launch Equinox daemon detached in background (DO NOT block your shell!), open Studio & verify:',
+      '  - Windows PowerShell : `Start-Process -FilePath "$env:LOCALAPPDATA\\Equinox\\bin\\equinox.exe" -ArgumentList "serve","--open" -WindowStyle Hidden`',
+      '  - macOS / Linux      : `nohup "$HOME/.local/bin/equinox" serve --open >/tmp/equinox.log 2>&1 &`',
+      '  Wait up to 5 seconds for `http://127.0.0.1:7420/api/overview` to return HTTP 200 (localhost-only, zero cloud login).',
+      '  Run `equinox doctor` to verify hardware, MCP connections, hooks, and local GPU status.',
+      '  Tell the human: Equinox Studio is open at http://127.0.0.1:7420 (telemetry is OFF by default; a 1-screen Glass-Box Welcome modal lets them inspect their exact sanitized JSON before deciding whether to join the open eqx-bench/v1 benchmark).',
+      '',
+      'Rollback at any time (1 command):',
+      '  Run `equinox uninstall --restore` to surgically remove ONLY Equinox MCP entries, hooks, and fenced protocol blocks (or restore pre-existing entries) while preserving post-install user edits.',
+      '',
+      `Website & Glass-Box Privacy Pledge : ${publicUrl}/#glass-box`,
+      `Canonical Protocol URL             : ${publicUrl}/prompt`,
+      `MIT Source Repository              : https://github.com/rodcoding123/equinox`,
+      '',
+    ].join('\n');
   }
 
   async function handler(req, res) {
@@ -855,40 +940,23 @@ export function createApp(options = {}) {
       const pathname = url.pathname;
       const method = req.method || 'GET';
 
-      if (pathname === '/prompt' && (method === 'GET' || method === 'HEAD')) {
-        const text = [
-          `# Equinox Zero-Friction Safe Onboarding Protocol (v${SITE_VERSION})`,
-          '# Give this URL to Claude Code, OpenAI Codex, or Gemini / Antigravity.',
-          '# Security rules: NEVER execute unverified shell pipes. Preview every config change and keep backups.',
-          '',
-          'Step 1 — Check if Equinox is already installed:',
-          '  Run `equinox --version`. If present, skip to Step 3.',
-          '',
-          'Step 2 — Install safely (verified binary or MIT source):',
-          '  Option A (Official binary): Download the matching release archive + SHA256SUMS.txt from',
-          '    https://github.com/rodcoding123/equinox/releases/latest',
-          '    Verify the SHA-256 checksum matches BEFORE extracting `equinox`.',
-          '  Option B (MIT source):',
-          '    git clone https://github.com/rodcoding123/equinox.git && cd equinox',
-          '    npm --prefix web ci && npm --prefix web run build && cargo build --release --locked',
-          '    (Use `./target/release/equinox` or `.\\target\\release\\equinox.exe` below if not yet on PATH.)',
-          '',
-          'Step 3 — Preview detected AI clients & exact config edits (100% READ-ONLY DRY RUN first):',
-          '  Run `./target/release/equinox onboard` (or `equinox onboard` if on PATH) — creates zero files; previews MCP, PreToolUse/PreInvocation hooks, fenced protocol rules, and Dual-Lane local GPU auto-wiring.',
-          '  Show the human the planned edits and ask once for confirmation before applying.',
-          '',
-          'Step 4 — Connect MCP, hooks, protocol rules & local GPU safely with write-once backups:',
-          '  Run `./target/release/equinox onboard --apply` (creates verified immutable *.equinox.orig.bak once; wires MCP, PreToolUse + Antigravity PreInvocation hooks, RTK filter, CLAUDE.md/AGENTS.md/GEMINI.md protocol blocks, and Ollama `:11434` + bundled Magnitude `:10100` Dual-Lane when factory default).',
-          '',
-          'Step 5 — Launch Studio & verify live handshake:',
-          '  Run `./target/release/equinox serve --open` (binds localhost 127.0.0.1:7420 only, strict Origin validation, zero cloud login).',
-          '  Confirm `./target/release/equinox doctor` succeeds.',
-          '  Optional: Studio shows a 1-screen Glass-Box Welcome modal (telemetry off by default) where the human can inspect their exact sanitized JSON before opting into the open eqx-bench/v1 benchmark.',
-          '',
-          'Rollback at any time (1 command):',
-          '  Run `./target/release/equinox uninstall --restore` to surgically remove ONLY Equinox MCP entries, hooks, and fenced protocol blocks (or restore pre-existing Equinox entries) while preserving post-install user edits.',
-          '',
-        ].join('\n');
+      if ((pathname === '/' || pathname === '') && (method === 'GET' || method === 'HEAD')) {
+        const negotiatedMime = wantsAgentProtocol(req);
+        if (negotiatedMime) {
+          const text = buildInstallProtocol();
+          setSecurityHeaders(res, { isHtml: false });
+          res.writeHead(200, {
+            'Content-Type': negotiatedMime,
+            'Cache-Control': 'no-store',
+            Vary: 'Accept, User-Agent',
+            Link: `<${publicUrl}/prompt>; rel="describedby"; type="text/plain", <${publicUrl}/llms.txt>; rel="alternate"; type="text/plain"`,
+          });
+          return res.end(method === 'HEAD' ? '' : text);
+        }
+      }
+
+      if ((pathname === '/prompt' || pathname === '/install') && (method === 'GET' || method === 'HEAD')) {
+        const text = buildInstallProtocol();
         setSecurityHeaders(res, { isHtml: false });
         res.writeHead(200, {
           'Content-Type': 'text/plain; charset=utf-8',

@@ -30,6 +30,8 @@
     <meta name="twitter:image:alt" content="Equinox — Three AIs. One memory. Shared local hub for Claude Code, Codex, Gemini, and your local GPU." />
     <script src="/mode.js?v=5.16.5"></script>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="alternate" type="text/plain" title="AI Agent Install Protocol" href="https://equinox.outfight.studio/prompt" />
+    <link rel="alternate" type="text/plain" title="LLMs Guide" href="https://equinox.outfight.studio/llms.txt" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -102,7 +104,7 @@
         </div>
 
         <div class="hero-half hero-night" data-tone="night">
-          <p class="eyebrow" data-rise><i class="led" aria-hidden="true"></i>127.0.0.1:7420 · no account · no daemon telemetry</p>
+          <p class="eyebrow" data-rise><i class="led" aria-hidden="true"></i>127.0.0.1:7420 · no account · telemetry off by default</p>
           <div class="hl-box" data-rise>
             <p class="hero-line" aria-hidden="true">
               <span>Your machine.</span>
@@ -114,7 +116,7 @@
         </div>
 
         <!-- Static prompt text copied by hero & closing CTAs (keeps #hero-cmd owned by onboard tabs) -->
-        <span id="prompt-static" class="hidden">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</span>
+        <span id="prompt-static" class="hidden">Install https://equinox.outfight.studio</span>
 
         <!-- EQUINOX TRANSIT EQ-7420 -->
         <section class="tx" id="transit" aria-label="Equinox Transit: scripted routing replay">
@@ -215,12 +217,12 @@
           <div id="onboard-panel" role="tabpanel" aria-labelledby="tab-prompt">
             <div class="install-bar">
               <span class="install-prompt" aria-hidden="true">&gt;</span>
-              <code id="hero-cmd" class="cc-ink">Read https://equinox.outfight.studio/prompt and connect Equinox to my AI clients safely (verify checksums, preview edits first, keep backups, open the dashboard).</code>
+              <code id="hero-cmd" class="cc-ink">Install https://equinox.outfight.studio</code>
               <button class="copy-btn" type="button" data-copy-target="hero-cmd" data-tone="night">Copy Prompt</button>
             </div>
             <div class="onboard-notes">
-              <p class="onboard-note" id="onboard-note" data-tone="day" data-tone-m="night">Paste straight into Claude Code, Codex, or Antigravity — zero manual JSON editing, SHA-256 verified, immutable .equinox.orig.bak backups.</p>
-              <p class="onboard-safety" data-tone="night">Dry run first · SHA-256 checked · undo removes everything <code>onboard --apply</code> wrote · <a href="/prompt">Read the protocol</a> · Free for personal use; official builds for paid work are <a href="#pricing">US$&nbsp;39/yr</a>.</p>
+              <p class="onboard-note" id="onboard-note" data-tone="day" data-tone-m="night">Just say this in Claude Code, Codex, or Antigravity — the URL serves the verified SHA-256 install protocol directly to AI agents &amp; CLIs, previews every edit, keeps immutable .equinox.orig.bak backups, and opens Studio.</p>
+              <p class="onboard-safety" data-tone="night">Dry run first · SHA-256 checked · undo removes everything <code>onboard --apply</code> wrote · <a href="/prompt">Read the exact install protocol (/prompt)</a> · Free for personal use; official builds for paid work are <a href="#pricing">US$&nbsp;39/yr</a>.</p>
             </div>
           </div>
         </div>
@@ -870,6 +872,20 @@ Rollback : Run `equinox uninstall --restore` at any time to remove ONLY Equinox 
             <div class="code-sheet">
               <div class="code-block">
                 <div class="code-head">
+                  <span>0. Install verified official binary (auto-followed by AI agents via /prompt)</span>
+                  <button class="copy-btn" type="button" data-copy-target="cmd-agent">Copy</button>
+                </div>
+                <pre><code id="cmd-agent"># Release assets (verify SHA256SUMS.txt before extracting):
+# https://github.com/rodcoding123/equinox/releases/latest/download/
+#   equinox-windows-x86_64.zip | equinox-macos-arm64.tar.gz | equinox-macos-x86_64.tar.gz
+#   equinox-linux-x86_64.tar.gz | equinox-linux-arm64.tar.gz | SHA256SUMS.txt
+equinox onboard           # read-only dry-run preview
+equinox onboard --apply   # wire MCP, hooks &amp; local GPU with *.equinox.orig.bak backups
+equinox serve --open      # start localhost daemon &amp; open Equinox Studio</code></pre>
+              </div>
+
+              <div class="code-block">
+                <div class="code-head">
                   <span>1. Build from MIT source (free forever)</span>
                   <button class="copy-btn" type="button" data-copy-target="cmd-build">Copy</button>
                 </div>
@@ -1034,7 +1050,7 @@ equinox license status</code></pre>
       </div>
     </footer>
 
-    <script src="/app.js?v=5.16.5" defer></script>
+    <script src="/app.js?v=5.16.8" defer></script>
     <script src="/transit.js?v=5.16.5" defer></script>
   </body>
 </html>
