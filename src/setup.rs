@@ -2971,8 +2971,17 @@ async fn ensure_ollama_running_at(bin: &PathBuf, ollama_base: &str) -> Result<()
     // F-H02: Bind `OLLAMA_HOST` explicitly to the verified loopback `ollama_base`!
     cmd.env("OLLAMA_HOST", base)
         .arg("serve")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(models_dir) = crate::llm::resolve_ollama_models_dir() {
+        cmd.env("OLLAMA_MODELS", models_dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 | 0x00000008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    }
     let _ = cmd.spawn();
     for _ in 0..16 {
         tokio::time::sleep(Duration::from_millis(500)).await;

@@ -4213,6 +4213,7 @@ impl LocalEngineManager {
             }
         }
 
+        let ollama_models_dir = resolve_ollama_models_dir();
         let mut spawned = false;
         for bin in candidates {
             let mut cmd = std::process::Command::new(&bin);
@@ -4221,6 +4222,9 @@ impl LocalEngineManager {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
+            if let Some(ref models_dir) = ollama_models_dir {
+                cmd.env("OLLAMA_MODELS", models_dir);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -7492,9 +7496,89 @@ fn parse_function_xml_tool_calls(content: &str) -> Vec<ParsedToolCall> {
     calls
 }
 
+/// Parses `reg.exe query <key> /v <name>` stdout for a `REG_SZ` or `REG_EXPAND_SZ` value.
+pub(crate) fn parse_windows_reg_env_value(stdout: &str, var_name: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Format: `OLLAMA_MODELS    REG_SZ    D:\Dev\models\ollama` (tabs or 4+ spaces)
+        let mut parts = trimmed.splitn(3, |c: char| c.is_whitespace());
+        let name = parts.next()?.trim();
+        if !name.eq_ignore_ascii_case(var_name) {
+            continue;
+        }
+        let rest = trimmed[name.len()..].trim_start();
+        let mut rest_parts = rest.splitn(2, |c: char| c.is_whitespace());
+        let reg_type = rest_parts.next()?.trim();
+        if !reg_type.eq_ignore_ascii_case("REG_SZ")
+            && !reg_type.eq_ignore_ascii_case("REG_EXPAND_SZ")
+        {
+            continue;
+        }
+        let value = rest_parts.next().unwrap_or("").trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves `OLLAMA_MODELS` for spawned `ollama serve` daemons:
+/// 1. Uses the current process environment if non-empty.
+/// 2. On Windows, falls back to reading `HKCU\Environment` and `HKLM\...\Environment`
+///    via `reg.exe query` so autostart/VBS/service boots (where Windows may omit user env
+///    vars when `HKCU\Environment\Path` is oversized) still point Ollama at the user's models drive.
+pub(crate) fn resolve_ollama_models_dir() -> Option<String> {
+    if let Ok(v) = std::env::var("OLLAMA_MODELS") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        for key in [
+            r"HKCU\Environment",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ] {
+            let mut cmd = std::process::Command::new("reg.exe");
+            cmd.args(["query", key, "/v", "OLLAMA_MODELS"])
+                .stdin(Stdio::null())
+                .creation_flags(0x08000000); // CREATE_NO_WINDOW
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(val) = parse_windows_reg_env_value(&text, "OLLAMA_MODELS") {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_windows_reg_ollama_models_value() {
+        let sample = "\r\nHKEY_CURRENT_USER\\Environment\r\n    OLLAMA_MODELS    REG_SZ    D:\\Dev\\models\\ollama\r\n\r\n";
+        assert_eq!(
+            parse_windows_reg_env_value(sample, "OLLAMA_MODELS").as_deref(),
+            Some(r"D:\Dev\models\ollama")
+        );
+        let with_spaces = "HKEY_CURRENT_USER\\Environment\n    OLLAMA_MODELS    REG_EXPAND_SZ    D:\\My Models\\ollama dir  \n";
+        assert_eq!(
+            parse_windows_reg_env_value(with_spaces, "OLLAMA_MODELS").as_deref(),
+            Some(r"D:\My Models\ollama dir")
+        );
+        assert_eq!(parse_windows_reg_env_value("ERROR: The system was unable to find the specified registry key", "OLLAMA_MODELS"), None);
+    }
 
     #[test]
     fn parses_qwen_xml_tool_calls() {
