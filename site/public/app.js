@@ -207,7 +207,7 @@
           fill.style.width = `${Math.max(4, Math.min(100, rate))}%`;
 
           const quorumBadge = el('span', {
-            className: r.quorum_met ? 'badge badge-official' : 'badge badge-community',
+            className: r.quorum_met ? 'tag tag-emerald' : 'tag tag-amber',
             textContent: r.quorum_met ? 'Verified Quorum' : 'Early Beta Sample',
           });
           const roiNum = Number(r.avg_net_roi_usd || 0);
