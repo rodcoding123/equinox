@@ -1456,16 +1456,11 @@ html[data-mode="night"] .ms-thumb { background: var(--obsidian); box-shadow: ins
 .under-field::placeholder { color: var(--ink-3); }
 .under-field:focus { outline: none; border-bottom-color: var(--lume-ink); }
 select.under-field {
+  appearance: auto;
   min-width: 155px;
-  padding: 0 22px 0 4px;
+  padding: 0 8px 0 4px;
   line-height: 38px;
   cursor: pointer;
-  background-image:
-    linear-gradient(45deg, transparent 50%, var(--ink-2) 50%),
-    linear-gradient(135deg, var(--ink-2) 50%, transparent 50%);
-  background-position: calc(100% - 10px) 52%, calc(100% - 5px) 52%;
-  background-size: 5px 5px, 5px 5px;
-  background-repeat: no-repeat;
 }
 select.under-field option { background: var(--obsidian); color: var(--daylight); }
 

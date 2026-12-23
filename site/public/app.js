@@ -181,8 +181,10 @@
       const m = data.methodology || {};
       const sumLine = document.getElementById('emp-summary-line');
       if (sumLine) {
+        const installs = s.unique_installs ?? 0;
+        const models = s.unique_models ?? 0;
         sumLine.textContent =
-          `${s.total_observations ?? 0} applied observations · ${s.unique_installs ?? 0} machines · ${s.unique_models ?? 0} models · Wilson 95% CI · Quorum: N≥${m.quorum_min_observations ?? 30} across ≥${m.quorum_min_installs ?? 5} installs (daily cap ${m.daily_install_cap ?? 50}/install)`;
+          `${s.total_observations ?? 0} applied observations · ${installs} ${installs === 1 ? 'machine' : 'machines'} · ${models} ${models === 1 ? 'model' : 'models'} · Wilson 95% CI · Quorum: N≥${m.quorum_min_observations ?? 30} across ≥${m.quorum_min_installs ?? 5} installs (daily cap ${m.daily_install_cap ?? 50}/install)`;
       }
 
       tbody.replaceChildren();
