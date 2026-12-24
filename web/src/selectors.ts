@@ -329,6 +329,7 @@ export interface ReconciledSavings {
   reviewReworkUsd: number;
   powerUsd: number;
   cliFilterUsd: number;
+  shadowAndSharedUsd: number;
   localNetLedgerUsd: number;
   /** M13-06: Minor-unit reconciled values ALREADY scaled to display currency (pass usdToBrl=1 to fmtMoney). */
   displayTotal: number;
@@ -336,6 +337,7 @@ export interface ReconciledSavings {
   displayReviewRework: number;
   displayPower: number;
   displayCliFilter: number;
+  displayShadowAndShared: number;
   isReconciled: boolean;
   windowDays: number;
 }
@@ -359,6 +361,9 @@ export function savedUsd(
   const cliUsdRaw = econMatchesWindow ? economics?.savings.cli_and_context_savings_usd ?? 0 : 0;
   const cliC = Math.round(cliUsdRaw * 100);
   const cliDispC = Math.round(cliUsdRaw * fx * 100);
+  const shUsdRaw = econMatchesWindow ? economics?.savings.shadow_and_shared_savings_usd ?? 0 : 0;
+  const shC = Math.round(shUsdRaw * 100);
+  const shDispC = Math.round(shUsdRaw * fx * 100);
 
   const reconcileCents = (grossRaw: number, revRaw: number, pwrRaw: number, netRaw: number, mult: number) => {
     let gC = Math.round(grossRaw * mult * 100);
@@ -398,17 +403,19 @@ export function savedUsd(
       fx
     );
     return {
-      totalSavedUsd: (u.nC + cliC) / 100,
+      totalSavedUsd: (u.nC + cliC + shC) / 100,
       localGrossUsd: u.gC / 100,
       reviewReworkUsd: u.rC / 100,
       powerUsd: u.pC / 100,
       cliFilterUsd: cliC / 100,
+      shadowAndSharedUsd: shC / 100,
       localNetLedgerUsd: u.nC / 100,
-      displayTotal: (d.nC + cliDispC) / 100,
+      displayTotal: (d.nC + cliDispC + shDispC) / 100,
       displayLocalGross: d.gC / 100,
       displayReviewRework: d.rC / 100,
       displayPower: d.pC / 100,
       displayCliFilter: cliDispC / 100,
+      displayShadowAndShared: shDispC / 100,
       isReconciled: true,
       windowDays,
     };
@@ -422,17 +429,19 @@ export function savedUsd(
   const pwrDC = Math.round(pwrUsdRaw * fx * 100);
   const netLocalDC = grossDC - pwrDC;
   return {
-    totalSavedUsd: (netLocalC + cliC) / 100,
+    totalSavedUsd: (netLocalC + cliC + shC) / 100,
     localGrossUsd: grossC / 100,
     reviewReworkUsd: 0,
     powerUsd: pwrC / 100,
     cliFilterUsd: cliC / 100,
+    shadowAndSharedUsd: shC / 100,
     localNetLedgerUsd: netLocalC / 100,
-    displayTotal: (netLocalDC + cliDispC) / 100,
+    displayTotal: (netLocalDC + cliDispC + shDispC) / 100,
     displayLocalGross: grossDC / 100,
     displayReviewRework: 0,
     displayPower: pwrDC / 100,
     displayCliFilter: cliDispC / 100,
+    displayShadowAndShared: shDispC / 100,
     isReconciled: false,
     windowDays,
   };

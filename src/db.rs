@@ -10697,6 +10697,40 @@ impl Db {
         Ok((cnt, saved.max(0)))
     }
 
+    /// Tokens saved by background Shadow Copilot (`shadow_review`, `shadow_digest`, `shadow_test_draft`)
+    /// and Shared Brain / Handoffs / Automations / MCP Gateway (`mcp_call`, `handoff`, `task_run`, `mcp_gateway`)
+    /// since `since_iso`, grouped by UTC calendar day for exact daily chart reconciliation.
+    /// Disjoint from `offload`, `cli_filter`, `context_compress`, and `context_blobs` (zero double-counting).
+    pub fn shadow_and_shared_savings_since(&self, since_iso: &str) -> Result<(i64, i64, Vec<(String, i64, i64)>)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT substr(created_at, 1, 10) AS day,
+                    COALESCE(SUM(CASE WHEN kind IN ('shadow_review','shadow_digest','shadow_test_draft') THEN tokens_saved ELSE 0 END), 0) AS shadow_tok,
+                    COALESCE(SUM(CASE WHEN kind IN ('mcp_call','handoff','task_run','mcp_gateway') THEN tokens_saved ELSE 0 END), 0) AS shared_tok
+             FROM events
+             WHERE created_at >= ?1
+               AND tokens_saved > 0
+               AND kind IN ('shadow_review','shadow_digest','shadow_test_draft','mcp_call','handoff','task_run','mcp_gateway')
+             GROUP BY substr(created_at, 1, 10)",
+        )?;
+        let rows = stmt
+            .query_map(params![since_iso], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0),
+                    r.get::<_, i64>(2)?.max(0),
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut total_shadow = 0i64;
+        let mut total_shared = 0i64;
+        for (_, sh, sb) in &rows {
+            total_shadow += *sh;
+            total_shared += *sb;
+        }
+        Ok((total_shadow, total_shared, rows))
+    }
+
     // ---------- INGESTED SESSIONS (PASSIVE AUTO-MEM / LLM WIKI) ----------
 
     pub fn is_session_ingested(&self, session_key: &str, last_active_at: &str) -> bool {

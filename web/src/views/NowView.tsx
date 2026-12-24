@@ -1859,6 +1859,12 @@ export function NowView({
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Pequenas tarefas feitas na sua GPU', 'Small jobs done on your own GPU')}</span>
                 <strong className="mono">{fmtMoney(savings.displayLocalGross, currency, 1, { decimals: 2 })}</strong>
               </div>
+              {savings.displayShadowAndShared > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: 'var(--eq-ink-2)' }}>{t('Shadow Copilot & memória compartilhada', 'Shadow Copilot & shared memory')}</span>
+                  <strong className="mono">{fmtMoney(savings.displayShadowAndShared, currency, 1, { decimals: 2 })}</strong>
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--eq-ink-2)' }}>{t('Menos ruído enviado às suas IAs', 'Less noise sent to your AIs')}</span>
                 <strong className="mono">{fmtMoney(savings.displayCliFilter, currency, 1, { decimals: 2 })}</strong>

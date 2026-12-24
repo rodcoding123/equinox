@@ -168,6 +168,8 @@ pub struct SavingsBreakdown {
     pub local_gpu_savings_usd: f64,
     pub local_gpu_power_usd: f64,
     pub cli_and_context_savings_usd: f64,
+    #[serde(default)]
+    pub shadow_and_shared_savings_usd: f64,
     pub cache_savings_usd: f64,
     pub direct_equinox_saved_usd: f64,
     pub total_value_protected_usd: f64,
@@ -302,6 +304,16 @@ pub(crate) fn facet_cost_breakdown(f: &SessionFacet) -> (f64, f64, f64, f64) {
     (input_usd, cache_read_usd, output_usd, cache_savings_usd)
 }
 
+const SHADOW_COPILOT_USD_PER_MTOK: f64 = 2.0;
+const SHARED_BRAIN_USD_PER_MTOK: f64 = 3.0;
+
+pub(crate) fn compute_shadow_and_shared_savings_usd(shadow_tok: i64, shared_tok: i64) -> f64 {
+    round2(
+        (shadow_tok.max(0) as f64 / 1_000_000.0) * SHADOW_COPILOT_USD_PER_MTOK
+            + (shared_tok.max(0) as f64 / 1_000_000.0) * SHARED_BRAIN_USD_PER_MTOK,
+    )
+}
+
 pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) -> EconomicsReport {
     let days = window_days.clamp(1, 90);
     let now = Utc::now();
@@ -315,6 +327,9 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let (_, ctx_blob_tok_saved) = db.context_blob_stats_since(&cutoff_iso).unwrap_or((0, 0));
     let (_, ctx_compress_tok_saved) = db.context_compress_savings_since(&cutoff_iso).unwrap_or((0, 0));
     let ctx_tok_saved = ctx_blob_tok_saved + ctx_compress_tok_saved;
+    let (shadow_tok_saved, shared_tok_saved, shadow_shared_daily) = db
+        .shadow_and_shared_savings_since(&cutoff_iso)
+        .unwrap_or((0, 0, Vec::new()));
     let gw = mcp_gateway::get_gateway_overview(db).ok();
 
     let mut total_input_usd = 0.0;
@@ -460,9 +475,23 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
 
     let cli_and_context_savings_usd =
         round2(((filter_tok_saved + ctx_tok_saved).max(0) as f64 / 1_000_000.0) * 5.0);
+    // Conservative attribution for passive background Shadow Copilot ($2/Mtok) and active Shared Brain / Handoffs / Automations ($3/Mtok)
+    let shadow_and_shared_savings_usd =
+        compute_shadow_and_shared_savings_usd(shadow_tok_saved, shared_tok_saved);
+    for (day, sh_tok, sb_tok) in &shadow_shared_daily {
+        let day_usd = (*sh_tok as f64 / 1_000_000.0) * SHADOW_COPILOT_USD_PER_MTOK
+            + (*sb_tok as f64 / 1_000_000.0) * SHARED_BRAIN_USD_PER_MTOK;
+        if day_usd > 0.0
+            && let Some(dp) = daily_map.get_mut(day)
+        {
+            dp.saved_usd += day_usd;
+        }
+    }
     // Honestly deduct estimated local GPU electricity cost without hiding net drag below zero
-    let direct_equinox_saved_usd =
-        round2(local_gpu_savings_usd + cli_and_context_savings_usd - local_gpu_power_usd);
+    let direct_equinox_saved_usd = round2(
+        local_gpu_savings_usd + shadow_and_shared_savings_usd + cli_and_context_savings_usd
+            - local_gpu_power_usd,
+    );
 
     // Per-Provider ROI & Plan Advisor
     let scale_to_30d = 30.0 / (days as f64);
@@ -860,7 +889,8 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
     let mut daily: Vec<DailyCostPoint> = daily_map.into_values().collect();
     // Hamilton exact-cent allocation on BOTH daily saved_usd AND daily total_usd so sums reconcile to $0.00!
     let raw_daily_saved: Vec<f64> = daily.iter().map(|d| d.saved_usd).collect();
-    let target_saved_cents = (round2(local_gpu_savings_usd) * 100.0).round() as i64;
+    let target_saved_cents =
+        (round2(local_gpu_savings_usd + shadow_and_shared_savings_usd) * 100.0).round() as i64;
     let alloc_daily_saved = allocate_exact_cents(&raw_daily_saved, target_saved_cents);
 
     let raw_daily_total: Vec<f64> = daily.iter().map(|d| d.total_usd).collect();
@@ -986,6 +1016,7 @@ pub fn compute_economics_report(db: &Db, cfg: &EquinoxConfig, window_days: u32) 
             local_gpu_savings_usd: round2(local_gpu_savings_usd),
             local_gpu_power_usd,
             cli_and_context_savings_usd,
+            shadow_and_shared_savings_usd,
             cache_savings_usd: round2(total_cache_savings_usd),
             direct_equinox_saved_usd,
             total_value_protected_usd: round2(direct_equinox_saved_usd + total_cache_savings_usd),
@@ -1144,5 +1175,37 @@ mod tests {
         assert_eq!(display, "Equinox");
         prefer_display_project_name(&mut display, "equinox");
         assert_eq!(display, "Equinox");
+    }
+
+    #[test]
+    fn shadow_and_shared_brain_events_contribute_conservatively_without_double_counting() {
+        let dir = std::env::temp_dir().join(format!("eqx_econ_shadow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        // `db.log_event(kind, provider, title, detail, tokens_local, tokens_saved)`
+        // Record 500k shadow_review ($1.00 @ $2/M), 1M mcp_call ($3.00 @ $3/M), plus 200k cli_filter ($1.00 @ $5/M)
+        let _ = db.log_event("shadow_review", "claude", "Shadow Pre-Review", "ok", 10_000, 500_000);
+        let _ = db.log_event("mcp_call", "codex", "Context digest", "ok", 0, 1_000_000);
+        let _ = db.log_event("cli_filter", "local", "Filter test output", "ok", 0, 200_000);
+        // `offload` and `context_compress` events must NOT be double-counted in shadow_and_shared_savings_since
+        let _ = db.log_event("offload", "local", "WO offload", "ok", 50_000, 900_000);
+        let _ = db.log_event("context_compress", "local", "Compress", "ok", 5_000, 400_000);
+
+        let cutoff = (Utc::now() - Duration::days(30)).to_rfc3339();
+        let (sh_tok, sb_tok, per_day) = db.shadow_and_shared_savings_since(&cutoff).unwrap();
+        assert_eq!(sh_tok, 500_000);
+        assert_eq!(sb_tok, 1_000_000);
+        assert_eq!(per_day.len(), 1);
+        assert_eq!(per_day[0].1, 500_000);
+        assert_eq!(per_day[0].2, 1_000_000);
+
+        let shadow_shared_usd = compute_shadow_and_shared_savings_usd(sh_tok, sb_tok);
+        assert!((shadow_shared_usd - 4.00).abs() < 0.001);
+        let (_, cli_tok) = db.filter_savings_stats(30).unwrap();
+        assert_eq!(cli_tok, 200_000);
+        let (_, cmp_tok) = db.context_compress_savings_since(&cutoff).unwrap();
+        assert_eq!(cmp_tok, 400_000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

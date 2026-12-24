@@ -1208,6 +1208,16 @@ export function HealthView({
                 {fmtMoney(reconciled.displayLocalGross, cur, 1, { decimals: 2 })}
               </span>
             </div>
+            {reconciled.displayShadowAndShared > 0 && (
+              <div className="st-row">
+                <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>
+                  {t('Shadow Copilot & memória compartilhada', 'Shadow Copilot & shared memory')}
+                </span>
+                <span className="mono" style={{ fontSize: 13, fontWeight: 500 }}>
+                  {fmtMoney(reconciled.displayShadowAndShared, cur, 1, { decimals: 2 })}
+                </span>
+              </div>
+            )}
             <div className="st-row">
               <span style={{ fontSize: 13, color: 'var(--eq-ink-2)' }}>
                 {t('Menos ruído enviado às suas IAs', 'Less noise sent to your AIs')}

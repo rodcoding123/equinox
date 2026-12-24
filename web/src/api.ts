@@ -2097,6 +2097,7 @@ export interface SavingsBreakdown {
   local_gpu_savings_usd: number;
   local_gpu_power_usd: number;
   cli_and_context_savings_usd: number;
+  shadow_and_shared_savings_usd?: number;
   cache_savings_usd: number;
   direct_equinox_saved_usd: number;
   total_value_protected_usd: number;

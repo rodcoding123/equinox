@@ -279,7 +279,11 @@ export function EconomicsPanel({
           </div>
           <div className="st-cell-foot" style={{ marginTop: 4 }}>
             <span>
-              GPU {fmtMoney(effectiveReconciled.displayLocalGross, cur, 1, { decimals: 2 })} · {t('Filtro', 'Filter')}{' '}
+              GPU {fmtMoney(effectiveReconciled.displayLocalGross, cur, 1, { decimals: 2 })}
+              {effectiveReconciled.displayShadowAndShared > 0
+                ? ` · Shadow ${fmtMoney(effectiveReconciled.displayShadowAndShared, cur, 1, { decimals: 2 })}`
+                : ''}{' '}
+              · {t('Filtro', 'Filter')}{' '}
               {fmtMoney(effectiveReconciled.displayCliFilter, cur, 1, { decimals: 2 })}
               {effectiveReconciled.displayReviewRework > 0
                 ? ` · ${t('Rev.', 'Rework')} −${fmtMoney(effectiveReconciled.displayReviewRework, cur, 1, { decimals: 2 })}`
